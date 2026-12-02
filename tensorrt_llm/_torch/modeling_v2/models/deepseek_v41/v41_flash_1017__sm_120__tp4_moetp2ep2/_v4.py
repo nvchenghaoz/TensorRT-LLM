@@ -55,13 +55,13 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
-from ..attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
-from ..attention.mla import MLA
-from ..custom_ops import router_logit_partials as router_partials
-from ..custom_ops.router_logit_partials import RouterLogitPartials
-from ..custom_ops.torch_custom_ops import router_gemm_autotuned
-from ..distributed import (
+from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.mla import MLA
+from tensorrt_llm._torch.custom_ops import router_logit_partials as router_partials
+from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+from tensorrt_llm._torch.custom_ops.torch_custom_ops import router_gemm_autotuned
+from tensorrt_llm._torch.distributed import (
     AllReduce,
     AllReduceFusionOp,
     AllReduceParams,
@@ -69,22 +69,22 @@ from ..distributed import (
     MoEAllReduceParams,
     allgather,
 )
-from ..mmap_utils import pageout_file_backed_regions
-from ..model_config import ModelConfig
-from ..modules.decoder_layer import DecoderLayer
-from ..modules.embedding import Embedding
-from ..modules.engram import Engram, EngramConfig, EngramHashProvider
-from ..modules.gated_mlp import GatedMLP
-from ..modules.linear import Linear, TensorParallelMode, WeightsLoadingConfig
-from ..modules.mhc.hyper_connection import HCHead, HCState, mHC
-from ..modules.multi_stream_utils import (
+from tensorrt_llm._torch.mmap_utils import pageout_file_backed_regions
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+from tensorrt_llm._torch.modules.embedding import Embedding
+from tensorrt_llm._torch.modules.engram import Engram, EngramConfig, EngramHashProvider
+from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode, WeightsLoadingConfig
+from tensorrt_llm._torch.modules.mhc.hyper_connection import HCHead, HCState, mHC
+from tensorrt_llm._torch.modules.multi_stream_utils import (
     do_multi_stream,
     forks_now,
     maybe_execute_in_parallel,
     maybe_execute_in_parallel_and_combine,
 )
-from ..modules.rms_norm import RMSNorm
-from ..moe.fused_moe import (
+from tensorrt_llm._torch.modules.rms_norm import RMSNorm
+from tensorrt_llm._torch.moe.fused_moe import (
     DEFAULT_MOE_ACTIVATION,
     DeepSeekV4MoeRoutingMethod,
     MoE,
@@ -94,12 +94,12 @@ from ..moe.fused_moe import (
     create_moe,
     is_moe_weight_owner,
 )
-from ..moe.fused_moe.mega_moe import MegaMoECuteDsl
-from ..moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
-from ..peft.lora.layer import LoraLayer
-from ..pyexecutor.runtime_hooks import RuntimeHooks
-from ..speculative import SpecMetadata, get_num_extra_kv_tokens
-from ..utils import (
+from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
+from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
+from tensorrt_llm._torch.peft.lora.layer import LoraLayer
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.speculative import SpecMetadata, get_num_extra_kv_tokens
+from tensorrt_llm._torch.utils import (
     AuxStreamType,
     EventType,
     Fp4QuantizedTensor,
@@ -107,13 +107,12 @@ from ..utils import (
     decode_stream_priority,
     replace_parameter_and_save_metadata,
 )
-from .modeling_speculative import SpecDecOneEngineForCausalLM
-from .modeling_utils import (
+from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import (
     DecoderModel,
     EagerFusionConfig,
     filter_weights,
     layerwise_moe_quant_config,
-    register_auto_model,
 )
 
 
@@ -1713,8 +1712,8 @@ def full_tp_shared_expert_forward(
     x: torch.Tensor, weights, swiglu_limit: Optional[float]
 ) -> torch.Tensor:
     """One rank's piece of the shared expert: its unscaled share of the TP all-reduce's sum."""
-    from ..modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
-    from ..modules.swiglu import swiglu
+    from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
+    from tensorrt_llm._torch.modules.swiglu import swiglu
 
     w13, s13, w2, s2 = weights
     sm107_fusion = (
@@ -1805,7 +1804,7 @@ class DeepseekV4MoE(nn.Module):
         override_quant_config: Optional[QuantConfig] = None,
         layer_idx: Optional[int] = None,
     ):
-        from ..distributed import AllReduce
+        from tensorrt_llm._torch.distributed import AllReduce
 
         super().__init__()
         config = model_config.pretrained_config
@@ -1895,7 +1894,7 @@ class DeepseekV4MoE(nn.Module):
         self._full_tp_shared_piece = None
         self._full_tp_shared_weights = None
         if self.shared_output_scale is not None:
-            from ..modules.low_m_gemm import lowm_fp8_supported
+            from tensorrt_llm._torch.modules.low_m_gemm import lowm_fp8_supported
 
             if lowm_fp8_supported():
                 self._full_tp_shared_piece = (
@@ -1924,7 +1923,7 @@ class DeepseekV4MoE(nn.Module):
 
         shared_mlp_cls = GatedMLP
         if use_fused_fc12:
-            from ..modules.megamoe_shared_mlp import MegaMoESharedMLP
+            from tensorrt_llm._torch.modules.megamoe_shared_mlp import MegaMoESharedMLP
 
             shared_mlp_cls = MegaMoESharedMLP
 
@@ -3563,7 +3562,6 @@ _DEEPSEEK_V4_SPEC_RUNTIME_HOOKS = RuntimeHooks(
 )
 
 
-@register_auto_model("DeepseekV4ForCausalLM")
 class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, PretrainedConfig]):
     # Subclass hooks, so a variant can swap the model / logits path without
     # duplicating the CP-remap, quant-normalization and MTP wiring in __init__.

@@ -30,22 +30,22 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from ..autotuner import AutoTuner
-from ..custom_ops.torch_custom_ops import MXFP8GemmRunner
-from ..modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
-from ..modules.mhc.hyper_connection import HCState
-from ..modules.multi_stream_utils import eager_forks_in_capture, no_eager_forks
-from ..moe.fused_moe.moe_comm_timeout_guard import moe_comm_serving_timeouts
-from ..pyexecutor.breakable_cuda_graph import (
+from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
+from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
+from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
+from tensorrt_llm._torch.modules.multi_stream_utils import eager_forks_in_capture, no_eager_forks
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import moe_comm_serving_timeouts
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
     enable_breakable_cuda_graph,
 )
-from ..utils import make_weak_ref
+from tensorrt_llm._torch.utils import make_weak_ref
 
 if TYPE_CHECKING:
-    from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
-    from ..speculative.dspark import DSparkSpecMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 
 # Token buckets of the encoder pass. A replay pads every rank to its bucket, and padding rows cost
 # MoE work or EP traffic, so a step with more padding on a rank than ENCODER_MAX_PAD runs eagerly
