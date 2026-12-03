@@ -490,6 +490,11 @@
 # DeepSeek and GPT-OSS examples retain the Modeling V2 team ownership above.
 # Other model implementations and their tests belong to their submitting authors.
 
+# DeepSeek-V4.1
+/tensorrt_llm/_torch/modeling_v2/models/deepseek_v41 @nvchenghaoz
+/tests/unittest/_torch/modeling_v2/models/deepseek_v41 @nvchenghaoz
+/tests/integration/defs/accuracy/modeling_v2/deepseek_v41 @nvchenghaoz
+
 # Qwen4
 /tensorrt_llm/_torch/modeling_v2/models/qwen4_exp @Wanli-Jiang
 /tests/unittest/_torch/modeling_v2/models/qwen4_exp @Wanli-Jiang
