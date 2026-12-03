@@ -28,8 +28,6 @@ from typing import TYPE_CHECKING, Callable, Iterator, Optional, Sequence
 
 import torch
 
-from tensorrt_llm.logger import logger
-
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
 from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
@@ -42,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     enable_breakable_cuda_graph,
 )
 from tensorrt_llm._torch.utils import make_weak_ref
+from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata

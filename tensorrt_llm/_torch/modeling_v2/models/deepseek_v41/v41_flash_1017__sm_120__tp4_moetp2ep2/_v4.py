@@ -47,16 +47,10 @@ from transformers import PretrainedConfig
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 from tensorrt_llm._ipc_utils import can_access_peer
-from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f, is_sm_120f
-from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
-from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization.mode import QuantAlgo
-
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
-from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import (
+    DeepseekV4TrtllmAttentionMetadata,
+)
 from tensorrt_llm._torch.attention.mla import MLA
 from tensorrt_llm._torch.custom_ops import router_logit_partials as router_partials
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
@@ -71,6 +65,14 @@ from tensorrt_llm._torch.distributed import (
 )
 from tensorrt_llm._torch.mmap_utils import pageout_file_backed_regions
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
+from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import (
+    DecoderModel,
+    EagerFusionConfig,
+    filter_weights,
+    layerwise_moe_quant_config,
+)
 from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.engram import Engram, EngramConfig, EngramHashProvider
@@ -107,13 +109,12 @@ from tensorrt_llm._torch.utils import (
     decode_stream_priority,
     replace_parameter_and_save_metadata,
 )
-from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
-from tensorrt_llm._torch.models.modeling_utils import (
-    DecoderModel,
-    EagerFusionConfig,
-    filter_weights,
-    layerwise_moe_quant_config,
-)
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f, is_sm_120f
+from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
+from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 @triton.jit
