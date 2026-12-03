@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CSA2 attention module for integration into the causal encoder/decoder."""
+"""CSA2 attention module for integration into the causal encoder/decoder.
+
+A copy of the shared ``tensorrt_llm/_torch/attention/backends/sparse/csa2/module.py`` with
+absolute imports. Candidate consumers (Reindex layers with a candidate source) get this
+ModelCore's ``CandidateConsumerIndexer`` instead of the shared SM100-only requirement.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +17,27 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import (
+    CSA2Compressor,
+    bf16_projection,
+)
+from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+    PREFETCH_STREAM,
+    ROW_PUBLISH_STREAM,
+    CSA2TrtllmMetadata,
+    csa2_side_stream,
+)
+from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+    CSA2BackendForwardArgs,
+    CSA2ForwardState,
+    CSA2Layout,
+    CSA2Mode,
+    CSA2Params,
+    RowTransform,
+)
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.module import (
+    project_sparse_attn_output,
+)
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
 from tensorrt_llm._torch.distributed import AllReduceStrategy
@@ -33,18 +59,6 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-
-from ..deepseek_v4.module import project_sparse_attn_output
-from .compressor import CSA2Compressor, bf16_projection
-from .metadata import PREFETCH_STREAM, ROW_PUBLISH_STREAM, CSA2TrtllmMetadata, csa2_side_stream
-from .params import (
-    CSA2BackendForwardArgs,
-    CSA2ForwardState,
-    CSA2Layout,
-    CSA2Mode,
-    CSA2Params,
-    RowTransform,
-)
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
 # 384 rows; below, a native config is faster.
@@ -248,18 +262,6 @@ class DeepseekV41Attention(nn.Module):
         self.mapping = mapping
         self.num_groups = num_groups
         self.layer = layout.layer(layer_idx)
-        if self.layer.consumes_candidates:
-            from .indexer import candidate_consumer_requirement
-
-            missing = candidate_consumer_requirement(
-                index_heads, index_head_dim, layout.candidate_block_size
-            )
-            if missing is not None:
-                raise ValueError(
-                    f"CSA2 layer {layer_idx} reindexes the candidates of layer "
-                    f"{self.layer.candidate_source} (candidate_source_layer_id) with DeepGEMM "
-                    f"sparse MQA logits, which need {missing}"
-                )
         self.num_heads_tp = num_heads // mapping.tp_size
         self.qk_head_dim = self.v_head_dim = head_dim
         self.qk_rope_head_dim = rope_head_dim
@@ -281,7 +283,18 @@ class DeepseekV41Attention(nn.Module):
             # formats are fixed and never requantized.
             kv_cache_dtype=kv_cache_dtype,
         )
-        from .backend import CSA2FlashInfer, CSA2FlashMLA
+        if self.layer.consumes_candidates:
+            # The shared indexer scores candidate consumers with DeepGEMM's sparse MQA logits,
+            # which are SM100-family only; this ModelCore scores them with the dense SM120 path.
+            from .csa2_indexer import CandidateConsumerIndexer
+
+            self.backend.indexer = CandidateConsumerIndexer(
+                layout, layer_idx, index_heads, index_head_dim, options=sparse_params
+            )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import (
+            CSA2FlashInfer,
+            CSA2FlashMLA,
+        )
 
         self._flash_attention = (
             CSA2FlashMLA(self.backend)
@@ -470,7 +483,9 @@ class DeepseekV41Attention(nn.Module):
 
     def load_hf_weights(self, weights: dict[str, torch.Tensor], prefix: str = "") -> None:
         """Load one HF attention with validated FP8 scales and global TP shapes."""
-        from .weights import load_attention_weights
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.weights import (
+            load_attention_weights,
+        )
 
         load_attention_weights(
             self,
@@ -500,7 +515,9 @@ class DeepseekV41Attention(nn.Module):
             self._fused_qkv_weight, self._fused_qkv_scale = weight, scale
         self._o_a_mxfp8_scale = None
         if self._o_a_fp8_block128 and is_sm_100f():
-            from .projection import mxfp8_weight_scale
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+                mxfp8_weight_scale,
+            )
 
             self._o_a_mxfp8_scale = mxfp8_weight_scale(self.o_a_proj_scale)
 
@@ -591,9 +608,10 @@ class DeepseekV41Attention(nn.Module):
                 q = self.wq_b(qr)
             return qr, q, None
 
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            projection_backends,
+        )
         from tensorrt_llm._torch.custom_ops.torch_custom_ops import mxfp8_quantize_gemm_autotuned
-
-        from .projection import projection_backends
 
         backends = projection_backends(hidden_states.shape[0], self.wq_a.mxfp8_allowed_backends)
         width = hidden_states.shape[1]
@@ -607,7 +625,10 @@ class DeepseekV41Attention(nn.Module):
                 quantized=(prequantized.fp8_tensor, prequantized.scaling_factor),
             )
         elif width % 128 == 0 and width <= 8192:
-            from .projection import mxfp8_quantize_rows, mxfp8_query_gemm
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+                mxfp8_quantize_rows,
+                mxfp8_query_gemm,
+            )
 
             # The row quantizer beats the native one at every step size. A small step's QKV-A
             # GEMM is latency bound: its weights head for L2 while the hidden states are quantized.
@@ -646,7 +667,9 @@ class DeepseekV41Attention(nn.Module):
         smem_carveout: int = 0,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         """``(qr, q, swa)`` of a decode step from its Q-A latent, on ``query_stream`` if given."""
-        from .query_projection import fp8_query_single_tile_row
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+            fp8_query_single_tile_row,
+        )
 
         if (
             query_stream is not None
@@ -692,16 +715,17 @@ class DeepseekV41Attention(nn.Module):
         )
 
     def _small_m(self, rows: int) -> bool:
-        from .projection import SMALL_M_ROWS
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import SMALL_M_ROWS
 
         return getattr(self, "_small_m_projection", False) and 0 < rows <= SMALL_M_ROWS
 
     def _lowm_projects(self, linear: Linear, rows: int) -> bool:
         """Whether a decode-graph small step projects ``rows`` BF16 rows through ``linear`` on
         the small-M warp-MMA kernel, which reads the MXFP8 weights and their swizzled scales."""
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            LOWM_MAX_WEIGHT_BYTES,
+        )
         from tensorrt_llm._torch.modules.low_m_gemm import lowm_fp8_mma_fits
-
-        from .projection import LOWM_MAX_WEIGHT_BYTES
 
         method = linear.quant_method
         return (
@@ -734,7 +758,11 @@ class DeepseekV41Attention(nn.Module):
         ``latent_mxfp8`` (and the fused norm), ``qr`` is the normalized latent's MXFP8
         values and scales, as the index-Q projection consumes it, instead of BF16.
         """
-        from .projection import dense_or_native_mxfp8_gemm, native_mxfp8_gemm, rms_norm_mxfp8
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            dense_or_native_mxfp8_gemm,
+            native_mxfp8_gemm,
+            rms_norm_mxfp8,
+        )
 
         quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
         combined = native_mxfp8_gemm(
@@ -756,7 +784,9 @@ class DeepseekV41Attention(nn.Module):
             if latent_mxfp8:
                 qr = quantized, scales
             if positions is not None and fp8_only:
-                from .query_projection import fp8_query_gemm
+                from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+                    fp8_query_gemm,
+                )
 
                 if not fp8_query_gemm(
                     quantized,
@@ -773,7 +803,9 @@ class DeepseekV41Attention(nn.Module):
                     )
                 q = None
             elif positions is not None:
-                from .query_projection import query_gemm_rope
+                from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+                    query_gemm_rope,
+                )
 
                 q, _ = query_gemm_rope(
                     quantized,
@@ -820,14 +852,18 @@ class DeepseekV41Attention(nn.Module):
             qr = None
             inputs = (latent,)
         elif small_m:
-            from .projection import rms_norm_mxfp8
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import rms_norm_mxfp8
 
             qr, _, _ = rms_norm_mxfp8(
                 latent, self.q_norm.weight, self.q_norm.variance_epsilon, quantize=False
             )
             inputs = (qr,)
         elif fused:
-            from .projection import mxfp8_query_gemm, projection_backends, rms_norm_mxfp8
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+                mxfp8_query_gemm,
+                projection_backends,
+                rms_norm_mxfp8,
+            )
 
             # A small step's Q-B GEMM is latency bound: its weights head for L2 under the norm.
             prefetch = (
@@ -850,7 +886,9 @@ class DeepseekV41Attention(nn.Module):
                 fp8_query.quant_q.record_stream(late_stream)
         with torch.cuda.stream(late_stream):
             if fused and fp8_query is not None and not tune:
-                from .query_projection import fp8_query_gemm
+                from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+                    fp8_query_gemm,
+                )
 
                 fp8_query.applied = fp8_query_gemm(
                     quantized,
@@ -957,7 +995,9 @@ class DeepseekV41Attention(nn.Module):
             and q.is_contiguous()
             and positions.is_contiguous()
         ):
-            from .projection import gptj_rope_small_m
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+                gptj_rope_small_m,
+            )
 
             gptj_rope_small_m(q, positions, self.rotary_emb.rotary_cos_sin, amax)
             return q, amax is not None
@@ -989,7 +1029,7 @@ class DeepseekV41Attention(nn.Module):
             # sizes the grid and keeps every load live.
             ctas = 512 if get_sm_version() == 107 else 64
             self._touch_sink = torch.zeros(ctas, dtype=torch.int32, device=linear.weight.device)
-        from .projection import l2_touch
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import l2_touch
 
         l2_touch((self.o_a_proj, linear.weight, linear.weight_scale), self._touch_sink)
         self._touch_done.record()
@@ -1019,7 +1059,9 @@ class DeepseekV41Attention(nn.Module):
         """Prefetch the O-A and O-B weights into L2 on a side stream from the fused decode's launch
         (``_prefetch_events[0]``, recorded by the backend) on; the model stream joins
         ``_prefetch_events[1]`` after the output projection."""
-        from .projection import prefetch_output_weights
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            prefetch_output_weights,
+        )
 
         decode_start, done = self._prefetch_events
         with torch.cuda.stream(csa2_side_stream(self.o_a_proj.device, PREFETCH_STREAM)):
@@ -1223,7 +1265,9 @@ class DeepseekV41Attention(nn.Module):
         if self.layer.mode not in (CSA2Mode.FULL, CSA2Mode.REINDEX):
             return None, None
         if isinstance(qr, tuple):
-            from .projection import mxfp8_linear_quantized
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+                mxfp8_linear_quantized,
+            )
 
             query = mxfp8_linear_quantized(self.index_wq_b, *qr)
             query = query.reshape(-1, self.index_heads, self.index_head_dim)
@@ -1234,7 +1278,9 @@ class DeepseekV41Attention(nn.Module):
                     torch.empty((0, self.index_heads, 64), dtype=torch.int8, device=qr.device),
                     torch.empty((0, self.index_heads), dtype=torch.int32, device=qr.device),
                 )
-            from .kernel import csa2_indexer_q_gemm_rope_fp4
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
+                csa2_indexer_q_gemm_rope_fp4,
+            )
 
             packed, scale = csa2_indexer_q_gemm_rope_fp4(
                 qr,
@@ -1281,9 +1327,10 @@ class DeepseekV41Attention(nn.Module):
     def _lowm_o_a(self, rows: int) -> bool:
         """Whether a decode-graph small step's O-A runs on the small-M warp-MMA kernel, which
         rotates each head's RoPE channels back as it loads them."""
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            LOWM_MAX_WEIGHT_BYTES,
+        )
         from tensorrt_llm._torch.modules.low_m_gemm import default_k_warps, lowm_fp8_mma_fits
-
-        from .projection import LOWM_MAX_WEIGHT_BYTES
 
         groups, rank, depth = self.o_a_proj.shape
         # The kernel multiplies FP8 weights by their block scales in BF16, which is exact only
@@ -1363,7 +1410,7 @@ class DeepseekV41Attention(nn.Module):
             if rotated_back:
                 raise ValueError("CSA2 rotated-back attention output needs the small-M O-A")
             return None
-        from .projection import (
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
             inverse_rope_block128_small_m,
             mxfp8_linear_quantized,
             projection_backends,
@@ -1446,7 +1493,9 @@ class DeepseekV41Attention(nn.Module):
             and positions.numel() == rows
         ):
             return None
-        from .projection import grouped_output_mxfp8
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            grouped_output_mxfp8,
+        )
 
         # Without a TP reduction, O-B consumes the latent quantized in the O-A epilogue.
         linear = self.o_b_proj
@@ -1472,7 +1521,10 @@ class DeepseekV41Attention(nn.Module):
             return None
         if not quantize:
             return self._o_b(o_lora)
-        from .projection import mxfp8_linear_quantized, projection_backends
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            mxfp8_linear_quantized,
+            projection_backends,
+        )
 
         return mxfp8_linear_quantized(
             linear,
@@ -1506,7 +1558,10 @@ class DeepseekV41Attention(nn.Module):
             and is_sm_100f()
         ):
             return None
-        from .projection import grouped_output_block128_mxfp8, mxfp8_linear_quantized
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            grouped_output_block128_mxfp8,
+            mxfp8_linear_quantized,
+        )
 
         o_lora = grouped_output_block128_mxfp8(
             data, scale, self.o_a_proj, self.o_a_proj_scale.contiguous()

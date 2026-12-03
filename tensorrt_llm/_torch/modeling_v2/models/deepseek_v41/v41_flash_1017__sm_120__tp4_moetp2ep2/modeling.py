@@ -26,12 +26,6 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, mpi_disabled
-from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
-
 from tensorrt_llm._torch.attention.backends.sparse.csa2.ced import prepare_ced_global_kv
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
     DecoderReplayPlan,
@@ -43,7 +37,6 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
     scatter_replayed_rows,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
-from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
 from tensorrt_llm._torch.configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
@@ -57,6 +50,8 @@ from tensorrt_llm._torch.configs.deepseek_v41 import (
 )
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, AllReduceStrategy, allgather
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import ANY_MOE_IMPL, disable_v2_by_default
+from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.modules.engram import (
     Engram,
     EngramPreReplayHook,
@@ -78,20 +73,20 @@ from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
 from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import routes_padding_nowhere
-from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.utils import AuxStreamType, MxFp8QuantizedTensor, decode_stream_priority
-from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._torch.modeling_v2._router_index import ANY_MOE_IMPL, disable_v2_by_default
-from .decoder_graph import (
-    ENCODER_MAX_PAD,
-    DecoderPassGraph,
-    EncoderPassGraph,
-    PassGraphPool,
-    PassRows,
-)
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, mpi_disabled
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
+
 from ._v4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
@@ -102,12 +97,19 @@ from ._v4 import (
     _remap_deepseek_v4_checkpoint_keys,
     weight_dequant,
 )
+from .csa2_module import DeepseekV41Attention as CSA2Attention
+from .decoder_graph import (
+    ENCODER_MAX_PAD,
+    DecoderPassGraph,
+    EncoderPassGraph,
+    PassGraphPool,
+    PassRows,
+)
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
-
     from tensorrt_llm._torch.distributed.ll_allgather import LowLatencyAllGather
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 
 def _engram_history_text_mask(request: "LlmRequest", start: int, end: int) -> list[bool] | None:
@@ -1074,10 +1076,9 @@ class DeepseekV41Engram(Engram):
 def _shared_expert_takes_fp8_1x128(mlp: nn.Module) -> bool:
     """Whether the shared expert's first projection quantizes its BF16 input with
     ``fp8_quantize_1x128_packed_ue8m0`` for DeepGEMM, so it can take those bytes prequantized."""
-    from tensorrt_llm._utils import is_sm_100f
-
     from tensorrt_llm._torch.custom_ops.torch_custom_ops import _USE_FUSED_FP8_QUANT_PACK
     from tensorrt_llm._torch.modules.linear import FP8BlockScalesLinearMethod
+    from tensorrt_llm._utils import is_sm_100f
 
     shared = getattr(mlp, "shared_experts", None)
     proj = getattr(shared, "gate_up_proj", None)
@@ -1947,7 +1948,9 @@ class DeepseekV41Model(DeepseekV4Model):
         if isinstance(spec_metadata, DSparkSpecMetadata):
             spec_metadata.context_capture_lens = attn_metadata.csa2_decoder_capture_lens
         if requests and self.encoder_replay_enabled:
-            from tensorrt_llm._torch.attention.backends.sparse.csa2.ced import complete_encoder_replay
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.ced import (
+                complete_encoder_replay,
+            )
 
             complete_encoder_replay(requests)
         return output
