@@ -386,6 +386,36 @@ def test_deepseek_v4_base_checkpoint_detection(
     assert ModelConfig._is_deepseek_v4_base_checkpoint(str(tmp_path)) is expected_is_base
 
 
+@pytest.mark.parametrize(
+    "architecture, quant_algo, sm_version, expected",
+    [
+        # ModelOpt NVFP4 export: MIXED_PRECISION globally, NVFP4 experts per layer.
+        ("Qwen3_5MoeForConditionalGeneration", QuantAlgo.MIXED_PRECISION, 120, "CUTEDSL"),
+        ("Qwen3_5MoeForCausalLM", QuantAlgo.NVFP4, 121, "CUTEDSL"),
+        ("Qwen3_5MoeForConditionalGeneration", QuantAlgo.NVFP4, 100, "CUTLASS"),
+        ("Qwen3_5MoeForConditionalGeneration", QuantAlgo.FP8, 120, "CUTLASS"),
+        # The architecture-only hint used while parsing quant configs.
+        ("Qwen3_5MoeForConditionalGeneration", None, 120, "CUTLASS"),
+        ("Qwen3_5ForConditionalGeneration", QuantAlgo.NVFP4, 120, "CUTLASS"),
+    ],
+)
+def test_auto_moe_backend_for_qwen3_5_moe_nvfp4_on_sm120(
+    monkeypatch: pytest.MonkeyPatch,
+    architecture: str,
+    quant_algo: QuantAlgo | None,
+    sm_version: int,
+    expected: str,
+) -> None:
+    """AUTO runs Qwen3.5/3.6 MoE NVFP4 experts on the CUTEDSL family on SM120/121, whose
+    b12x leaf takes decode and CUTLASS takes prefill; everything else keeps CUTLASS."""
+    from tensorrt_llm._torch import model_config as model_config_module
+
+    monkeypatch.setattr(model_config_module, "get_sm_version", lambda: sm_version)
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    quant_config = None if quant_algo is None else QuantConfig(quant_algo=quant_algo)
+    assert ModelConfig.resolve_moe_backend("AUTO", architecture, quant_config) == expected
+
+
 def test_nvfp4_plus_override_selects_only_the_cutedsl_moe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under the override AUTO resolves to CUTEDSL, while another explicit backend
     and a checkpoint that names NVFP4_PLUS are rejected as the config loads.
