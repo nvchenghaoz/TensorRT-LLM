@@ -46,13 +46,19 @@ def _llm_args(mode: str, **kwargs) -> TorchLlmArgs:
 
 
 def _flash_config(architecture="DeepseekV41ForConditionalGeneration", **text_overrides):
-    """The config DeepSeek-V4.1-Flash-1017's config.json declares, cut to the routed fields."""
+    """The config DeepSeek-V4.1-Flash-1017's config.json declares, cut to the routed fields.
+
+    The engine's config loader builds ``text_config`` as a config object (``DeepseekV41Config``),
+    not a dict, so the synthetic config does the same.
+    """
     text_config = dict(
         model_type="deepseek_v41_text", num_hidden_layers=40, hidden_size=5120, n_routed_experts=384
     )
     text_config.update(text_overrides)
     return PretrainedConfig(
-        architectures=[architecture], model_type="deepseek_v41", text_config=text_config
+        architectures=[architecture],
+        model_type="deepseek_v41",
+        text_config=PretrainedConfig(**text_config),
     )
 
 
