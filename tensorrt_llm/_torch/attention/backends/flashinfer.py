@@ -33,7 +33,7 @@ import torch
 from flashinfer.jit.core import check_cuda_arch
 from typing_extensions import Self
 
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import get_sm_version, is_sm_120f, nvtx_range
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -99,31 +99,25 @@ def _softmax_scale(head_dim: int, q_scaling: Optional[float]) -> float:
 _PRIMS_PREFILL_BACKEND = "cute-dsl-prims"
 
 
-@functools.cache
-def _prims_prefill_available() -> bool:
-    """Whether FlashInfer's SM120 FP8 paged prefill (``cute-dsl-prims``) can
-    run here: an SM120/121 device and a FlashInfer that ships the backend."""
-    if not torch.cuda.is_available():
-        return False
-    if torch.cuda.get_device_capability()[0] != 12:
-        return False
-    try:
-        from flashinfer.attention.cute_dsl.sm120_fmha import \
-            SM120PrimsBatchPrefillBackend  # noqa: F401
-    except ImportError:
-        return False
-    return True
+def _is_sm120_prims_prefill_arch() -> bool:
+    """Whether this GPU is SM120/121, the only arch FlashInfer's
+    ``cute-dsl-prims`` FP8 paged prefill (flashinfer-ai/flashinfer#6393,
+    FlashInfer >= 0.7.3) is built for."""
+    return is_sm_120f(get_sm_version())
 
 
 def _use_prims_fp8_prefill(plan_params: "PlanParams", flashinfer_backend: str,
                            kv_layout: str, is_cuda_graph: bool) -> bool:
     """Whether paged prefill runs on FlashInfer's ``cute-dsl-prims`` backend.
 
-    On SM120/121 with an FP8 KV cache, the default FA2 prefill upcasts K/V to
-    BF16; ``cute-dsl-prims`` computes QK^T and PV in FP8 (Q is cast to FP8,
-    output stays in Q's dtype). It is used in place of FA2 only where it
-    serves the same call: an HND cache, a plain causal or full mask (no custom
-    mask, no sliding window) and an eager plan.
+    Only taken when the KV cache is already FP8: its dtype comes from
+    ``kv_cache_config.dtype`` or, with ``"auto"``, from the checkpoint's
+    ``kv_cache_quant_algo``; this function never changes it. On SM120/121 the
+    default FA2 prefill upcasts those FP8 K/V to BF16; ``cute-dsl-prims``
+    computes QK^T and PV in FP8 instead (Q is cast to the cache dtype in
+    ``forward``, output stays in Q's dtype). It replaces FA2 only where it
+    serves the same call: an HND cache, a plain causal or full mask (no
+    custom mask, no sliding window) and an eager plan.
     """
     return (flashinfer_backend == "fa2" and not is_cuda_graph
             and kv_layout == "HND"
@@ -131,7 +125,7 @@ def _use_prims_fp8_prefill(plan_params: "PlanParams", flashinfer_backend: str,
             and plan_params.q_dtype in (torch.bfloat16, torch.float16)
             and plan_params.attention_mask_data is None
             and (plan_params.window_left is None or plan_params.window_left < 0)
-            and _prims_prefill_available())
+            and _is_sm120_prims_prefill_arch())
 
 
 def _get_attention_layer_indices(kv_cache_manager: Any) -> list[int]:
@@ -2551,8 +2545,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                    in (torch.float8_e4m3fn, torch.float8_e5m2) else None)
         prefill_q_dtype = plan_params.q_dtype
         if use_prims_prefill:
-            # prims takes Q, K and V in the same FP8 dtype and writes O in
-            # the model's activation dtype.
+            # The KV cache is already FP8 (_use_prims_fp8_prefill requires
+            # it). prims needs Q in that same dtype, so plan Q as the cache
+            # dtype (forward casts it) and O as the activation dtype.
             prefill_q_dtype = plan_params.kv_dtype
             o_dtype = plan_params.q_dtype
 
@@ -3158,6 +3153,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if wrapper._backend == _PRIMS_PREFILL_BACKEND:
                 # FP8 prefill: Q joins K/V in the cache's FP8 dtype (unit
                 # scale, as K/V are appended); O stays in the activation dtype.
+                assert kv_cache is not None
                 q_ctx = q_ctx.to(kv_cache.dtype)
             wrapper.run(q_ctx,
                         kv_cache,

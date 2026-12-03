@@ -599,6 +599,9 @@ def _normalize_qwen35_quant_config_dict(
 
     n_hidden_layers = getattr(model_config.pretrained_config, "num_hidden_layers", None)
     sm_version = get_sm_version()
+    # SM100/103 promote every W4A16_NVFP4 entry the W4A4 GEMMs can take
+    # (routed experts, dense MLP, lm_head). SM120/121 promote only the routed
+    # experts, for the b12x NVFP4 leaf; dense MLP and lm_head keep Marlin W4A16.
     convert_to_nvfp4 = sm_version in (100, 103)
     convert_experts_to_nvfp4 = convert_to_nvfp4 or is_sm_120f(sm_version)
 

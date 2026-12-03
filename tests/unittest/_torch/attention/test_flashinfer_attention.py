@@ -679,11 +679,8 @@ class TestFlashInferAttention(unittest.TestCase):
         a short query over a long cached prefix (the split-KV plan), a longer
         chunk, and one decode request in the same batch.
         """
-        if (not torch.cuda.is_available()
-                or torch.cuda.get_device_capability()[0] != 12
-                or not flashinfer_backend._prims_prefill_available()):
-            self.skipTest(
-                "cute-dsl-prims needs SM120/121 and FlashInfer>=0.7.3")
+        if not flashinfer_backend._is_sm120_prims_prefill_arch():
+            self.skipTest("cute-dsl-prims needs SM120/121")
 
         num_heads, num_kv_heads, head_dim = 16, 2, 256
         cached = [2048, 96, 300]
@@ -706,6 +703,7 @@ class TestFlashInferAttention(unittest.TestCase):
             kv_cache_manager.add_dummy_requests(
                 request_ids, [c + n for c, n in zip(cached, new_tokens)])
             buf = kv_cache_manager.get_buffers(0)
+            assert buf is not None
             generator = torch.Generator(device="cuda")
             generator.manual_seed(0)
             randn = functools.partial(torch.randn,
@@ -738,7 +736,7 @@ class TestFlashInferAttention(unittest.TestCase):
                     request_ids=request_ids,
                 )
                 with mock.patch.object(flashinfer_backend,
-                                       "_prims_prefill_available",
+                                       "_is_sm120_prims_prefill_arch",
                                        return_value=prims):
                     metadata.prepare()
                     out = layer.forward(q, k, v, metadata)
@@ -766,6 +764,7 @@ class TestFlashInferAttention(unittest.TestCase):
                 """fp32 causal attention of ``q`` over each request's FP8 cache."""
                 buf.copy_(initial_kv)
                 cache = kv_cache_manager.get_buffers(0, kv_layout="HND")
+                assert cache is not None
                 pages = kv_cache_manager.get_batch_cache_indices(request_ids)
                 out, start = [], 0
                 for num_cached, num_new, ids in zip(cached, new_tokens, pages):
@@ -2004,13 +2003,13 @@ def test_prims_fp8_prefill_routing(monkeypatch, plan_overrides, backend,
                                    kv_layout, is_cuda_graph, expected):
     """FP8-KV paged prefill moves from FA2 to cute-dsl-prims only where prims
     serves the same call."""
-    monkeypatch.setattr(flashinfer_backend, "_prims_prefill_available",
+    monkeypatch.setattr(flashinfer_backend, "_is_sm120_prims_prefill_arch",
                         lambda: True)
     plan_params = PlanParams(**{**_PRIMS_ELIGIBLE, **plan_overrides})
     assert flashinfer_backend._use_prims_fp8_prefill(plan_params, backend,
                                                      kv_layout,
                                                      is_cuda_graph) is expected
-    monkeypatch.setattr(flashinfer_backend, "_prims_prefill_available",
+    monkeypatch.setattr(flashinfer_backend, "_is_sm120_prims_prefill_arch",
                         lambda: False)
     assert not flashinfer_backend._use_prims_fp8_prefill(
         plan_params, backend, kv_layout, is_cuda_graph)
