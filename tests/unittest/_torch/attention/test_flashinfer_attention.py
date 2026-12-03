@@ -671,6 +671,154 @@ class TestFlashInferAttention(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    def test_fp8_kv_prefill_runs_on_prims_on_sm120(self):
+        """SM120 + FP8 KV: paged prefill takes cute-dsl-prims and matches an
+        fp32 reference about as well as FA2; decode rows are unchanged.
+
+        Qwen3.6-35B-A3B attention shape (16 Q / 2 KV heads, head_dim 256), with
+        a short query over a long cached prefix (the split-KV plan), a longer
+        chunk, and one decode request in the same batch.
+        """
+        if (not torch.cuda.is_available()
+                or torch.cuda.get_device_capability()[0] != 12
+                or not flashinfer_backend._prims_prefill_available()):
+            self.skipTest(
+                "cute-dsl-prims needs SM120/121 and FlashInfer>=0.7.3")
+
+        num_heads, num_kv_heads, head_dim = 16, 2, 256
+        cached = [2048, 96, 300]
+        new_tokens = [8, 64, 1]
+        num_contexts = 2
+        request_ids = [0, 1, 2]
+        kv_cache_manager = KVCacheManagerV2(
+            KvCacheConfig(max_tokens=4096),
+            tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            tokens_per_block=32,
+            max_seq_len=4096,
+            max_batch_size=3,
+            mapping=Mapping(world_size=1, tp_size=1, rank=0),
+            dtype=tensorrt_llm.bindings.DataType.FP8,
+        )
+        try:
+            kv_cache_manager.add_dummy_requests(
+                request_ids, [c + n for c, n in zip(cached, new_tokens)])
+            buf = kv_cache_manager.get_buffers(0)
+            generator = torch.Generator(device="cuda")
+            generator.manual_seed(0)
+            randn = functools.partial(torch.randn,
+                                      dtype=torch.bfloat16,
+                                      device="cuda",
+                                      generator=generator)
+            buf.copy_(randn(buf.shape).to(buf.dtype))
+            initial_kv = buf.clone()
+            num_tokens = sum(new_tokens)
+            q = randn(num_tokens, num_heads * head_dim)
+            k = randn(num_tokens, num_kv_heads * head_dim)
+            v = randn(k.shape)
+
+            def run(prims: bool):
+                buf.copy_(initial_kv)
+                layer = FlashInferAttention(
+                    layer_idx=0,
+                    num_heads=num_heads,
+                    head_dim=head_dim,
+                    num_kv_heads=num_kv_heads,
+                    quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8))
+                metadata = FlashInferAttentionMetadata(
+                    seq_lens=torch.tensor(new_tokens, dtype=torch.int32),
+                    num_contexts=num_contexts,
+                    kv_cache_params=KVCacheParams(
+                        use_cache=True, num_cached_tokens_per_seq=cached),
+                    max_num_requests=3,
+                    max_num_tokens=num_tokens,
+                    kv_cache_manager=kv_cache_manager,
+                    request_ids=request_ids,
+                )
+                with mock.patch.object(flashinfer_backend,
+                                       "_prims_prefill_available",
+                                       return_value=prims):
+                    metadata.prepare()
+                    out = layer.forward(q, k, v, metadata)
+                    # A second step re-plans the cached wrappers with the
+                    # decode wrapper's backend ("auto" here, not "fa2"); the
+                    # prefill wrapper must keep the dtypes it was built for.
+                    buf.copy_(initial_kv)
+                    metadata.prepare()
+                    torch.testing.assert_close(layer.forward(q, k, v, metadata),
+                                               out,
+                                               rtol=0,
+                                               atol=0)
+                backends = {
+                    w.prefill_wrapper._backend
+                    for w in metadata._plan_params_to_wrappers.values()
+                    if w.prefill_wrapper is not None
+                }
+                self.assertEqual(backends, {
+                    flashinfer_backend._PRIMS_PREFILL_BACKEND
+                    if prims else "fa2"
+                })
+                return out
+
+            def reference(q):
+                """fp32 causal attention of ``q`` over each request's FP8 cache."""
+                buf.copy_(initial_kv)
+                cache = kv_cache_manager.get_buffers(0, kv_layout="HND")
+                pages = kv_cache_manager.get_batch_cache_indices(request_ids)
+                out, start = [], 0
+                for num_cached, num_new, ids in zip(cached, new_tokens, pages):
+                    rows = slice(start, start + num_new)
+                    start += num_new
+                    # [2, tokens, num_kv_heads, head_dim]
+                    cached_kv = cache[torch.tensor(ids)].permute(1, 0, 3, 2, 4)
+                    cached_kv = cached_kv.flatten(1, 2)[:, :num_cached]
+                    new_kv = torch.stack(
+                        (k[rows], v[rows])).view(2, num_new, num_kv_heads,
+                                                 head_dim)
+                    kv = torch.cat((cached_kv, new_kv.to(cache.dtype)), dim=1)
+                    key, value = kv.float().repeat_interleave(num_heads //
+                                                              num_kv_heads,
+                                                              dim=2)
+                    query = q[rows].float().view(num_new, num_heads, head_dim)
+                    scores = torch.einsum("qhd,khd->hqk", query,
+                                          key) / head_dim**0.5
+                    key_pos = torch.arange(num_cached + num_new, device="cuda")
+                    masked = key_pos > key_pos[num_cached:, None]
+                    probs = scores.masked_fill(masked,
+                                               float("-inf")).softmax(-1)
+                    out.append(
+                        torch.einsum("hqk,khd->qhd", probs,
+                                     value).reshape(num_new, -1))
+                return torch.cat(out)
+
+            def rel_l2(x, y):
+                return ((x.float() - y).norm() / y.norm()).item()
+
+            expected = reference(q)
+            # prims computes with Q rounded to e4m3, as K/V already are.
+            expected_fp8_q = reference(q.to(torch.float8_e4m3fn).to(q.dtype))
+            ctx = slice(0, sum(new_tokens[:num_contexts]))
+            gen = slice(ctx.stop, num_tokens)
+            prims_out = run(prims=True)
+            fa2_out = run(prims=False)
+            fa2_err = rel_l2(fa2_out[ctx], expected[ctx])
+            prims_err = rel_l2(prims_out[ctx], expected[ctx])
+            kernel_err = rel_l2(prims_out[ctx], expected_fp8_q[ctx])
+            errors = dict(prims=prims_err, kernel=kernel_err, fa2=fa2_err)
+            # Bounds from RTX PRO 6000 (FlashInfer 0.7.3): kernel 2.13e-2,
+            # prims 3.31e-2, FA2 2.36e-3. Against the same FP8 Q only the e4m3
+            # softmax weights (pre-scaled by 2^8) differ from fp32; rounding Q
+            # to e4m3 adds the rest. These random inputs have far flatter
+            # scores than a model's, so they sit at the high end.
+            self.assertLess(kernel_err, 3e-2, errors)
+            self.assertLess(prims_err, 5e-2, errors)
+            # Decode rows never take the prims path.
+            torch.testing.assert_close(prims_out[gen], fa2_out[gen])
+        finally:
+            kv_cache_manager.shutdown()
+
     def test_separate_kv_draft_metadata_uses_draft_manager(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA is required for FlashInfer metadata")
@@ -1809,3 +1957,60 @@ def test_no_generations_clears_the_recorded_page_tuple():
 
     assert meta.replanned == []
     assert cache[params].fa2_plan_num_blocks is None
+
+
+_PRIMS_ELIGIBLE = dict(num_heads=16,
+                       num_kv_heads=2,
+                       head_dim=256,
+                       q_dtype=torch.bfloat16,
+                       kv_dtype=torch.float8_e4m3fn,
+                       attention_mask_type=AttentionMaskType.causal,
+                       window_left=-1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "plan_overrides, backend, kv_layout, is_cuda_graph, expected",
+    [
+        ({}, "fa2", "HND", False, True),
+        ({
+            "attention_mask_type": AttentionMaskType.padding
+        }, "fa2", "HND", False, True),
+        ({
+            "window_left": None
+        }, "fa2", "HND", False, True),
+        ({
+            "kv_dtype": torch.bfloat16
+        }, "fa2", "HND", False, False),
+        ({
+            "q_dtype": torch.float8_e4m3fn
+        }, "fa2", "HND", False, False),
+        ({
+            "window_left": 127
+        }, "fa2", "HND", False, False),
+        ({
+            "attention_mask_data": object()
+        }, "fa2", "HND", False, False),
+        ({}, "trtllm-gen", "HND", False, False),
+        ({}, "fa2", "NHD", False, False),
+        ({}, "fa2", "HND", True, False),
+    ],
+    ids=[
+        "causal", "full_mask", "no_window", "bf16_kv", "fp8_q",
+        "sliding_window", "custom_mask", "trtllm_gen", "nhd", "cuda_graph"
+    ],
+)
+def test_prims_fp8_prefill_routing(monkeypatch, plan_overrides, backend,
+                                   kv_layout, is_cuda_graph, expected):
+    """FP8-KV paged prefill moves from FA2 to cute-dsl-prims only where prims
+    serves the same call."""
+    monkeypatch.setattr(flashinfer_backend, "_prims_prefill_available",
+                        lambda: True)
+    plan_params = PlanParams(**{**_PRIMS_ELIGIBLE, **plan_overrides})
+    assert flashinfer_backend._use_prims_fp8_prefill(plan_params, backend,
+                                                     kv_layout,
+                                                     is_cuda_graph) is expected
+    monkeypatch.setattr(flashinfer_backend, "_prims_prefill_available",
+                        lambda: False)
+    assert not flashinfer_backend._use_prims_fp8_prefill(
+        plan_params, backend, kv_layout, is_cuda_graph)

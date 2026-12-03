@@ -96,6 +96,44 @@ def _softmax_scale(head_dim: int, q_scaling: Optional[float]) -> float:
                   (1.0 if q_scaling is None else q_scaling))
 
 
+_PRIMS_PREFILL_BACKEND = "cute-dsl-prims"
+
+
+@functools.cache
+def _prims_prefill_available() -> bool:
+    """Whether FlashInfer's SM120 FP8 paged prefill (``cute-dsl-prims``) can
+    run here: an SM120/121 device and a FlashInfer that ships the backend."""
+    if not torch.cuda.is_available():
+        return False
+    if torch.cuda.get_device_capability()[0] != 12:
+        return False
+    try:
+        from flashinfer.attention.cute_dsl.sm120_fmha import \
+            SM120PrimsBatchPrefillBackend  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _use_prims_fp8_prefill(plan_params: "PlanParams", flashinfer_backend: str,
+                           kv_layout: str, is_cuda_graph: bool) -> bool:
+    """Whether paged prefill runs on FlashInfer's ``cute-dsl-prims`` backend.
+
+    On SM120/121 with an FP8 KV cache, the default FA2 prefill upcasts K/V to
+    BF16; ``cute-dsl-prims`` computes QK^T and PV in FP8 (Q is cast to FP8,
+    output stays in Q's dtype). It is used in place of FA2 only where it
+    serves the same call: an HND cache, a plain causal or full mask (no custom
+    mask, no sliding window) and an eager plan.
+    """
+    return (flashinfer_backend == "fa2" and not is_cuda_graph
+            and kv_layout == "HND"
+            and plan_params.kv_dtype == torch.float8_e4m3fn
+            and plan_params.q_dtype in (torch.bfloat16, torch.float16)
+            and plan_params.attention_mask_data is None
+            and (plan_params.window_left is None or plan_params.window_left < 0)
+            and _prims_prefill_available())
+
+
 def _get_attention_layer_indices(kv_cache_manager: Any) -> list[int]:
     """Return layers that own key/value cache buffers."""
     layer_offsets = getattr(kv_cache_manager, 'layer_offsets', {})
@@ -2477,12 +2515,26 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             wrappers = FlashInferWrappers(is_planned=False)
             self._plan_params_to_wrappers[plan_params] = wrappers
 
+        # SM120 + FP8 KV: FP8 prefill on cute-dsl-prims (Q cast to FP8 in
+        # forward_impl), else the requested backend. Decided when the wrapper
+        # is built and read back from it afterwards: re-plans (e.g.
+        # _clean_cached_plans) pass the decode wrapper's backend, which need
+        # not be the one the layer requested.
+        if wrappers.prefill_wrapper is None:
+            use_prims_prefill = _use_prims_fp8_prefill(plan_params,
+                                                       flashinfer_backend,
+                                                       self.kv_layout,
+                                                       self.is_cuda_graph)
+        else:
+            use_prims_prefill = (
+                wrappers.prefill_wrapper._backend == _PRIMS_PREFILL_BACKEND)
         if wrappers.prefill_wrapper is None:
             wrappers.prefill_wrapper = \
                 flashinfer.BatchPrefillWithPagedKVCacheWrapper(
                     self.workspace_buffer,
                     self.kv_layout,
-                    backend=flashinfer_backend,
+                    backend=(_PRIMS_PREFILL_BACKEND if use_prims_prefill
+                             else flashinfer_backend),
                     qo_indptr_buf=self.qo_indptr,
                     paged_kv_indptr_buf=self.paged_kv_indptr_prefill,
                     paged_kv_indices_buf=self._paged_kv_indices,
@@ -2497,11 +2549,17 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # QkvE4m3OBfloat16 cubins instead of QkvE4m3OE4m3.
         o_dtype = (torch.bfloat16 if plan_params.q_dtype
                    in (torch.float8_e4m3fn, torch.float8_e5m2) else None)
+        prefill_q_dtype = plan_params.q_dtype
+        if use_prims_prefill:
+            # prims takes Q, K and V in the same FP8 dtype and writes O in
+            # the model's activation dtype.
+            prefill_q_dtype = plan_params.kv_dtype
+            o_dtype = plan_params.q_dtype
 
         def prefill_plan():
             # Setting `window_left` to -1 for custom attention mask is important.
             # Else, FlashInfer proceeds to use SWA regardless of attention_mask_data.
-            if plan_params.attention_mask_data is not None:
+            if plan_params.attention_mask_data is not None or use_prims_prefill:
                 window_left = -1
             else:
                 window_left = plan_params.window_left
@@ -2517,7 +2575,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 causal=is_causal,
                 sm_scale=plan_params.sm_scale,
                 window_left=window_left,
-                q_data_type=plan_params.q_dtype,
+                q_data_type=prefill_q_dtype,
                 kv_data_type=plan_params.kv_dtype,
                 o_data_type=o_dtype,
                 custom_mask=plan_params.attention_mask_data,
@@ -3096,7 +3154,12 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
 
         def prefill_forward(plan_params: PlanParams, out: torch.Tensor):
             wrapper = metadata.get_prefill_wrapper(plan_params)
-            wrapper.run(q[:num_ctx_tokens],
+            q_ctx = q[:num_ctx_tokens]
+            if wrapper._backend == _PRIMS_PREFILL_BACKEND:
+                # FP8 prefill: Q joins K/V in the cache's FP8 dtype (unit
+                # scale, as K/V are appended); O stays in the activation dtype.
+                q_ctx = q_ctx.to(kv_cache.dtype)
+            wrapper.run(q_ctx,
                         kv_cache,
                         out=out.view(-1, self.num_heads, self.head_dim))
 
