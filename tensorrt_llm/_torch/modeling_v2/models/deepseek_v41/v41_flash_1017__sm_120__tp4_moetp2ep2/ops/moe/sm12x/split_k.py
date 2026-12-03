@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # New code written during this target's optimization run, for FlashInfer's SM12x MXFP8 x MXFP4 MoE
-# kernels (FlashInfer v0.7.2, d84335d8, https://github.com/flashinfer-ai/flashinfer, Apache-2.0).
+# kernels (FlashInfer at commit d84335d8, https://github.com/flashinfer-ai/flashinfer, Apache-2.0).
 # Proposed upstream: https://github.com/nvchenghaoz/flashinfer, branch chenghao/sm12x-moe-fc12-fused
 # (there: flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/split_k.py).
 """Device-side dynamic split-K for the SM12x decode fc1_act_q1 swap-AB tile.

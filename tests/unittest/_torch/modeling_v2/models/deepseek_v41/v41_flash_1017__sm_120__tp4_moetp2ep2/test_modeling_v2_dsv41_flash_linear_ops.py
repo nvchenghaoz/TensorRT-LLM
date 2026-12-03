@@ -255,15 +255,6 @@ def test_mm_arms(n, k, m):
     assert torch.equal(y, arms.mm(xq, xs, w, swz))
 
 
-@_needs_sm120
-def test_b12x_fixed_gate_follows_flashinfer_version():
-    pytest.importorskip("flashinfer")
-    bfx = _mod("b12x_mxfp8_fixed")
-    d = bfx.diagnose()
-    if not d["known"]:
-        assert bfx.fixed_runner() is None  # an unverified FlashInfer never gets the patched kernel
-
-
 # ---- CUDA graphs --------------------------------------------------------------------------------------------------
 
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # New kernel written during this target's optimization run, built from FlashInfer's SM12x MXFP8 x MXFP4
-# MoE kernels (FlashInfer v0.7.2, d84335d8, https://github.com/flashinfer-ai/flashinfer, Apache-2.0):
+# MoE kernels (FlashInfer at commit d84335d8, https://github.com/flashinfer-ai/flashinfer, Apache-2.0):
 # its fc1 phase is fc1_act_q1.py's split-K swap-AB code, its fc2 phase FlashInfer's fc2_finalize code
 # (load_a_sfa_kacq is FlashInfer's fc2 load_a_sfa with a per-SF-cycle acquire); both phases read the weight
 # scales from TensorRT-LLM's 128x4-swizzled tensors (sf128x4_config.py). Proposed upstream:

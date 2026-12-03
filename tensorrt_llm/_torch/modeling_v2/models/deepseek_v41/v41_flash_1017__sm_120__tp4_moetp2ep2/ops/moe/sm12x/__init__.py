@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM12x MXFP8 x MXFP4 routed-expert decode chain: FlashInfer v0.7.2's SM12x CuTe DSL MoE ops,
+"""The SM12x MXFP8 x MXFP4 routed-expert decode chain: FlashInfer's SM12x CuTe DSL MoE ops,
 adapted for this ModelCore.
 
 - ``mxfp8_q0_route``: route + MXFP8 q0;

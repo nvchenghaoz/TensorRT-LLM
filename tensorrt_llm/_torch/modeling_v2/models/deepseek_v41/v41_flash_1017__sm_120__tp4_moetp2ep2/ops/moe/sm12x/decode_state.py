@@ -16,7 +16,7 @@
 
 The CUTLASS grouped GEMM has one SM120 FP8xFP4 tile (128x128x128B), so a decode batch of
 1-8 tokens pads every active expert to 128 rows, and the chain spends ~7 launches per layer
-on permute / strides / activation / finalize. FlashInfer 0.7.2 ships the three-op chain
+on permute / strides / activation / finalize. FlashInfer ships the three-op chain
 ``mxfp8_q0_route_triton`` -> ``cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4`` (8x128 swap-AB tile,
 SwiGLU + MXFP8 quant in the epilogue) -> ``cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4`` (routing
 weight + scatter into the BF16 output).  Its unified runner refuses expert parallelism and

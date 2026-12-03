@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """FlashInfer mm_mxfp8 arms for the FP8 linears above the split-K range (32 < M <= 128, and listed prefill M).
 
-Port of the engine's fast_ops.py dispatch (MIDM_TABLE / MIDM_FIXED / MIDM_OTHER / _midm_arm, FIXED_MM_TABLE,
-PREFILL_ARMS, _mid_resolve / _mm_mid / _mm_prefill) at its shipped settings (DSV41_MM_TACTICS=fixed,
+Port of the engine's fast_ops.py dispatch (MIDM_TABLE / MIDM_OTHER / _midm_arm, PREFILL_ARMS, _mid_resolve /
+_mm_mid / _mm_prefill) at its shipped settings (DSV41_MM_TACTICS=fixed,
 DSV41_MIDM_SH13_128=fx64x64, DSV41_PREFILL_ARMS=1), as constants. The TBO, first-sight family reuse and TP-burst
 pieces are not ported.
 
 An arm is (backend, tactic): 'cudnn' / 'cutlass' = mm_mxfp8's own runner object of that backend at the listed tactic
-(validated against the runner's tactic list, else its default -1); 'b12x_fixed' = the race-fixed b12x runner
-(b12x_mxfp8_fixed.py) at a tile tactic or its default plan (-1). Operands are mm_mxfp8's: E4M3 [M, K] codes with the
+(validated against the runner's tactic list, else its default -1). Operands are mm_mxfp8's: E4M3 [M, K] codes with the
 flat swizzled 1x32 UE8M0 scales (quant.quant_act(x, swizzle=True) / TRT-LLM's mxfp8_quantize(x, True)) and the
 weight [N, K] with its 1-D swizzled 1x32 scales (TRT-LLM's MXFP8 Linear.weight_scale).
 Resolution (one mm_mxfp8 call observing AutoTuner.choose_one for the runner objects, as the engine does) happens on
@@ -17,8 +16,8 @@ the first EAGER call per operand signature; during a capture an unresolved signa
 its existing GEMM). The arm is a pure function of (M, N, K), so a graph replay and its eager twin run the same kernel.
 
 Race-freedom (engine experiments/czeo/midm_stage1.py, jobs 1972/1978): stock b12x multi-stage tiles at these M vary
-beside a concurrent copy stream (1..26 of 30 calls); cuDNN and CUTLASS were 0/30 beside a copy stream and beside a
-cuBLAS GEMM stream at every TP4 site; the race-fixed b12x 0/30 (job 2119). cuDNN writes its workspace, so each cuDNN
+beside a concurrent copy stream (1..26 of 30 calls), so no arm here uses them; cuDNN and CUTLASS were 0/30 beside a
+copy stream and beside a cuBLAS GEMM stream at every TP4 site. cuDNN writes its workspace, so each cuDNN
 call gets its own stream-ordered workspace; CUTLASS does not write it and keeps mm_mxfp8's shared buffer.
 Numerics: every arm computes the same exact products with FP32 accumulation in its K order (class 'reordered').
 """
@@ -27,7 +26,7 @@ from __future__ import annotations
 
 import torch
 
-from . import b12x_mxfp8_fixed as _bfx
+from tensorrt_llm.logger import logger
 
 SMALLM_MAX = 32
 MIDM_MAX = 128
@@ -36,23 +35,6 @@ PREFILL_MIN_M = 512
 MM_TACTICS_FIXED = True  # engine DSV41_MM_TACTICS=fixed (shipped)
 PREFILL_ARMS_ON = True  # engine DSV41_PREFILL_ARMS=1 (shipped)
 
-
-def _fx(tm: int, tn: int, pf: bool = False) -> tuple:
-    """A B12xMxfp8GemmRunner tactic: (mma_tiler_mn, cluster, swap_ab, use_prefetch, kernel_type, tma_store)."""
-    return ((tm, tn), (1, 1), False, pf, "sm120", None)
-
-
-# (N, K) of one TP4 rank's FP8 linears -> ((m_lo, m_hi, tactic), ...) at M > MIDM_MAX on the race-fixed b12x
-# (engine branch 157 S0, jobs 2145 / 2156, per-rank real weights, L2-cold; us/call b12x default -> this tile):
-#   wq_a  M 129..512: 23.0 -> 14.5     wkv  M 129..1024: 22.7 -> 13.9     wq_b  M 129..160: 16.6 -> 13.9
-#   engine sh_w1/w3 M 129..320: 23.6 -> 16.6     idx wq_b M 129..512: 7.4 -> 5.1
-FIXED_MM_TABLE: dict[tuple, tuple] = {
-    (1280, 5120): ((129, 512, _fx(64, 64)),),  # wq_a
-    (512, 5120): ((129, 1024, _fx(64, 64)),),  # wkv
-    (8192, 1280): ((129, 160, _fx(32, 128)),),  # wq_b (rank rows)
-    (2304, 5120): ((129, 320, _fx(64, 64)),),  # engine shared w1 / w3
-    (1024, 1280): ((129, 512, _fx(64, 64)),),  # engine indexer wq_b (rank rows)
-}
 
 # 32 < M <= MIDM_MAX (decode buckets 33..128 replay the padded M = 128 graph). Per (N, K) at M = MIDM_GRAPH_M, the arm
 # with the fastest M = 128 graph replay (engine job 1978, us: floor | b12x default | cutlass | cudnn):
@@ -74,30 +56,7 @@ MIDM_TABLE: dict[tuple, tuple] = {
 # slower there, job 2014)
 MIDM_OTHER: dict[tuple, tuple] = {(1280, 5120): ("cutlass", 0), (512, 5120): ("cutlass", -1)}
 MIDM_OTHER_DEFAULT = ("cutlass", 1)
-# race-fixed b12x arms where engine branch 157's S0 (jobs 2145 / 2156) beat the arm above beyond both IQRs: every
-# site at the eager M 33..127 (vs CUTLASS, us: wq_a 15.8 -> 14.1, wkv 15.4 -> 13.9, wq_b 10.9 -> 10.0 (M 96..127 at
-# 64 x 128: 13.7 -> 10.4), wo_b 10.9 -> 10.0, sh_w1 16.4 -> 15.2, sh_w2 12.1 -> 11.3, idx wq_b 6.4 -> 5.0); at the
-# M = 128 graph only wo_b (12.24 -> 10.47), sh_w2 (13.59 -> 11.61), engram wkv and the replicated idx wq_b
-# (8.11 -> 6.72); cuDNN keeps wq_a, wkv, wq_b at M = 128. -1 = the default plan.
-MIDM_FIXED: dict[tuple, tuple] = {
-    (1280, 5120): ((33, 127, -1),),  # wq_a
-    (512, 5120): ((33, 127, -1),),  # wkv
-    (8192, 1280): ((33, 64, -1), (65, 127, _fx(64, 128))),  # wq_b (rank rows)
-    (1024, 1280): ((33, 127, -1),),  # engine indexer wq_b (rank rows)
-    (5120, 2048): ((33, 96, -1), (97, 128, _fx(64, 64))),  # wo_b (rank cols)
-    (2304, 5120): ((33, 127, _fx(64, 64)),),  # engine shared w1 / w3
-    (5120, 2304): ((33, 96, -1), (97, 128, _fx(64, 64))),  # engine shared w2
-    (25600, 6144): ((33, 96, -1), (97, 128, _fx(64, 64, True))),  # engram wkv
-    (4096, 1280): (
-        (33, 96, -1),
-        (97, 128, _fx(64, 64)),
-    ),  # indexer wq_b, replicated (TRT-LLM's index_wq_b)
-}
-# engine idea 362 (DSV41_MIDM_SH13_128=fx64x64): the shared w1 / w3 (2304 x 5120) at the M = 128 graph on fx64x64
-# (S0 job 3056, L2-cold single-GEMM graph: cudnn 20.6 vs fx64x64 16.5 us)
-SH13_128 = ((2304, 5120), ("b12x_fixed", _fx(64, 64)))
-
-# M >= PREFILL_MIN_M: CUTLASS tactic 4 (5) where engine branch 236's S0 measured it faster than its b12x default plan
+# M >= PREFILL_MIN_M: CUTLASS tactic 4 (5) where the engine measured it faster than FlashInfer's default plan
 # beyond both IQRs (us main -> CUTLASS t4, eager, L2-cold real weights); each range's ends are measured wins.
 _CT4 = ("cutlass", 4)
 PREFILL_ARMS: dict[tuple, tuple] = {
@@ -126,14 +85,6 @@ _ARMS: dict[tuple, tuple | None] = {}
 _RUNNERS: dict[
     tuple, tuple | None
 ] = {}  # signature -> (runner, tactic, own ws bytes, shared ws) or None (failed)
-_FIXED: dict = {}
-
-
-def fixed_runner():
-    """The race-fixed b12x runner, built once (None when the patch does not apply to the installed FlashInfer)."""
-    if "runner" not in _FIXED:
-        _FIXED["runner"] = _bfx.fixed_runner() if MM_TACTICS_FIXED else None
-    return _FIXED["runner"]
 
 
 def _bucket(entries, m: int):
@@ -148,13 +99,7 @@ def midm_arm(m: int, n: int, k: int) -> tuple:
     key = ("mid", m, n, k)
     arm = _ARMS.get(key)
     if arm is None:
-        fixed_ok = MM_TACTICS_FIXED and fixed_runner() is not None
-        t = _bucket(MIDM_FIXED.get((n, k), ()), m) if fixed_ok else None
-        if fixed_ok and m == MIDM_GRAPH_M and (n, k) == SH13_128[0]:
-            arm = SH13_128[1]
-        elif t is not None:
-            arm = ("b12x_fixed", t)
-        elif m == MIDM_GRAPH_M and (n, k) in MIDM_TABLE:
+        if m == MIDM_GRAPH_M and (n, k) in MIDM_TABLE:
             arm = MIDM_TABLE[(n, k)]
         else:
             arm = MIDM_OTHER.get((n, k), MIDM_OTHER_DEFAULT)
@@ -163,17 +108,13 @@ def midm_arm(m: int, n: int, k: int) -> tuple:
 
 
 def large_arm(m: int, n: int, k: int):
-    """(backend, tactic) for m > MIDM_MAX from the explicit tables (PREFILL_ARMS at m >= PREFILL_MIN_M, else the
-    race-fixed FIXED_MM_TABLE tile), or None: the caller's existing GEMM (TRT-LLM: CUTLASS above M = 32)."""
+    """(backend, tactic) for m > MIDM_MAX from PREFILL_ARMS at m >= PREFILL_MIN_M, or None: the caller's existing
+    GEMM (TensorRT-LLM: CUTLASS above M = 32)."""
     key = ("large", m, n, k)
     if key not in _ARMS:
         arm = None
         if PREFILL_ARMS_ON and MM_TACTICS_FIXED and m >= PREFILL_MIN_M:
             arm = _bucket(PREFILL_ARMS.get((n, k), ()), m)
-        if arm is None and MM_TACTICS_FIXED:
-            t = _bucket(FIXED_MM_TABLE.get((n, k), ()), m)
-            if t is not None and fixed_runner() is not None:
-                arm = ("b12x_fixed", t)
         _ARMS[key] = arm
     return _ARMS[key]
 
@@ -246,30 +187,14 @@ def _resolve(arm, xq, xs, w8, ws):
     """(runner, tactic, own-workspace bytes or 0, shared workspace) or None (this arm cannot run here)."""
     backend, want = arm
     try:
-        if backend == "b12x_fixed":
-            runner = fixed_runner()
-            if runner is None:
-                return None
-            out = torch.empty((xq.shape[0], w8.shape[0]), device=xq.device, dtype=torch.bfloat16)
-            inputs = [
-                xq,
-                w8.t(),
-                xs,
-                ws,
-                torch.bfloat16,
-                out,
-                None,
-            ]  # as TRT-LLM's b12x dispatch: no workspace
-            shared_ws = None
-        else:
-            obs = _observe_mm_mxfp8(xq, xs, w8, ws)
-            if obs is None or not obs[0] or obs[1] is None:
-                return None
-            runners, inputs = obs
-            runner = next((r for r in runners if type(r).__name__ == _MID_CLASS[backend]), None)
-            if runner is None:
-                return None
-            shared_ws = inputs[6]
+        obs = _observe_mm_mxfp8(xq, xs, w8, ws)
+        if obs is None or not obs[0] or obs[1] is None:
+            return None
+        runners, inputs = obs
+        runner = next((r for r in runners if type(r).__name__ == _MID_CLASS[backend]), None)
+        if runner is None:
+            return None
+        shared_ws = inputs[6]
         tactic = -1
         if want != -1:
             try:
@@ -305,14 +230,14 @@ def _resolve(arm, xq, xs, w8, ws):
             )
         return runner, tactic, ws_bytes, shared_ws
     except Exception as e:  # noqa: BLE001  (another FlashInfer: this arm is not served)
-        _bfx._log(
+        logger.debug(
             f"mm arm {arm!r} unavailable for N={w8.shape[0]} K={w8.shape[1]} M={xq.shape[0]}: {e!r}"
         )
         return None
 
 
 def _fallback_arm(arm, m: int, n: int, k: int):
-    """The CUTLASS arm tried when ``arm`` cannot be resolved (cuDNN / race-fixed b12x missing)."""
+    """The CUTLASS arm tried when ``arm`` cannot be resolved (cuDNN missing)."""
     if arm[0] == "cutlass":
         return None
     return MIDM_OTHER.get((n, k), MIDM_OTHER_DEFAULT) if m <= MIDM_MAX else None
