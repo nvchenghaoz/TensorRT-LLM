@@ -411,10 +411,10 @@ class DeepseekV41Attention(nn.Module):
                 hidden_size, index_heads, bias=False, dtype=torch.bfloat16
             )
             self._index_weight_scale = index_head_dim**-0.5 * index_heads**-0.5
-            # Candidate consumers' sparse MQA logits read BF16 head weights.
-            self._index_weight_dtype = (
-                torch.bfloat16 if self.layer.consumes_candidates else torch.float32
-            )
+            # Every indexed layer here scores with the dense FP4 MQA logits, which read FP32 head
+            # weights on SM120 (the shared module gives candidate consumers BF16 weights for
+            # DeepGEMM's SM100 sparse MQA logits).
+            self._index_weight_dtype = torch.float32
 
     @classmethod
     def from_hf_config(
