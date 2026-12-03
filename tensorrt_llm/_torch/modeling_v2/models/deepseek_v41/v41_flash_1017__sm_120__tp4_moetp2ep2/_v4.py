@@ -32,6 +32,7 @@ import copy
 import math
 import os
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 if TYPE_CHECKING:
@@ -63,6 +64,7 @@ from tensorrt_llm._torch.distributed import (
     MoEAllReduceParams,
     allgather,
 )
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.mmap_utils import pageout_file_backed_regions
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
@@ -102,6 +104,7 @@ from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata, get_num_extra_kv_tokens
 from tensorrt_llm._torch.utils import (
+    ActivationType,
     AuxStreamType,
     EventType,
     Fp4QuantizedTensor,
@@ -115,6 +118,9 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+from . import native_ops
+from .ops.moe.sm12x.decode_state import FI_DECODE_MAX_TOKENS
 
 
 @triton.jit
@@ -1624,6 +1630,68 @@ class DeepseekV4Gate(nn.Module):
             return router_partials.router_logit_partials(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
+    def fused_forward(self, hidden_states: torch.Tensor, decode_state=None):
+        """Decode router GEMV and top-6 gate in one launch (``dsv4_fused_router``, 1..8 tokens).
+
+        Returns ``(indices, weights)``: bitwise ``forward`` + ``routing_method.apply`` (gate_forward), or
+        None when the call does not qualify (hashed gate, other shapes, more than 8 tokens). With
+        ``decode_state`` (the ``Sm12xW4a8DecodeState`` that runs these tokens next) at most
+        ``DSV4_FUSED_ROUTER_ROUTE_MAX_M`` tokens, the launch also writes that chain's route and stashes it on
+        the state, whose next ``run`` of exactly these tensors skips its route kernels.
+        """
+        if (
+            self.is_hashed
+            or self.top_k != 6
+            or hidden_states.dim() != 2
+            or not 1 <= hidden_states.shape[0] <= 8
+            or hidden_states.shape[1] != 5120
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_cuda
+            or not hidden_states.is_contiguous()
+            or tuple(self.weight.shape) != (384, 5120)
+            or self.weight.dtype != torch.bfloat16
+            or self.e_score_correction_bias is None
+            or self.e_score_correction_bias.dtype != torch.float32
+        ):
+            return None
+        counter = getattr(self, "_fused_router_counter", None)
+        if counter is None or counter.device != self.weight.device:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            # Self-resetting completion counter of the launch's last CTA.
+            counter = self._fused_router_counter = torch.zeros(
+                1, dtype=torch.int32, device=self.weight.device
+            )
+        args = (
+            hidden_states,
+            self.weight,
+            self.e_score_correction_bias,
+            counter,
+            float(self.routed_scaling_factor),
+        )
+        pre = None
+        if decode_state is not None and hidden_states.shape[0] <= DSV4_FUSED_ROUTER_ROUTE_MAX_M:
+            pre = decode_state.preroute_buffers(hidden_states, self.top_k)
+        if pre is None:
+            indices, weights, _ = native_ops.dsv4_fused_router(*args)
+            return indices, weights
+        ws, buf = pre
+        indices, weights, _ = native_ops.dsv4_fused_router_route(
+            *args,
+            int(decode_state.slot_start),
+            int(decode_state.num_experts),
+            ws.offsets,
+            ws.token_map,
+            ws.token_weights,
+            ws.dst_rows,
+            ws.scale_dst_rows,
+            ws.q_out,
+            ws.scale_out,
+            buf,
+        )
+        decode_state.set_prerouted(hidden_states, indices, weights, ws, buf)
+        return indices, weights
+
     def load_weights(self, weights: List[Dict]):
         assert len(weights) == 1
 
@@ -1787,9 +1855,48 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
     return True
 
 
+# SM120 MoE paths of this ModelCore (``ops/moe``), by token count of a decode-sized, finalized BF16 call:
+#   1..8    the fused router (``DeepseekV4Gate.fused_forward``) and the SM12x FlashInfer MXFP8 x MXFP4 chain
+#           (``ops/moe/sm12x``, up to FI_DECODE_MAX_TOKENS when the 9..128 path below declines); at most
+#           DSV4_FUSED_ROUTER_ROUTE_MAX_M tokens the router launch also writes the chain's route. The shared
+#           expert runs as a block split over the ranks of its column shard (``ops/fp8_shared_decode``).
+#   9..128  the czie routed MoE with its router and shared-expert slice (``ops/moe/decode``, ``router``,
+#           ``shared_tp``): one FP32 partial per rank.
+#   T * top_k > 2048 (prefill)  the czie grouped MXFP4 prefill kernels (``ops/moe/prefill``).
+# Everything else runs the routed experts' CUTLASS backend as before.
+DSV4_FUSED_ROUTER_ROUTE_MAX_M = 2
+SHARED_DECODE_SPLIT_MAX_TOKENS = 8
+_CZIE_DECODE_MIN_T = 9
+_CZIE_DECODE_MAX_T = 128
+
+
+def shared_expert_row_split_layout(tp_rank: int, tp_size: int, shared_tp_size: int):
+    """``(parts, part_index, column_shard)`` of a TP rank.
+
+    GatedMLP(overridden_tp_size=shared_tp_size) gives rank r the column shard r % shared_tp_size, so
+    ``parts`` = tp_size // shared_tp_size ranks hold each shard; r // shared_tp_size is the rank's index
+    among them.
+    """
+    assert tp_size % shared_tp_size == 0
+    return tp_size // shared_tp_size, tp_rank // shared_tp_size, tp_rank % shared_tp_size
+
+
+def shared_expert_row_range(num_rows: int, parts: int, part_index: int):
+    """Rows ``[start, end)`` of part ``part_index`` of ``parts`` contiguous parts."""
+    chunk = -(-num_rows // parts)
+    start = min(num_rows, part_index * chunk)
+    return start, min(num_rows, start + chunk)
+
+
 class DeepseekV4MoE(nn.Module):
     # Set per instance in __init__; the default covers instances built without it.
     _per_layer_dynamic_eplb_enabled = False
+    # SM120 ports (``prepare_sm120_ports``): the FlashInfer decode chain state, the shared-expert decode
+    # block split, the czie decode MoE and ops.linear's shared expert; None where they do not apply.
+    _fi_decode = None
+    _shared_decode_split = None
+    _czie = None
+    _linear_shared = None
 
     def __init__(
         self,
@@ -2111,6 +2218,318 @@ class DeepseekV4MoE(nn.Module):
             self._full_tp_shared_weights = weights
         return self._full_tp_shared_weights
 
+    # ---- SM120 ports (ops/moe) ---------------------------------------------------------------------
+
+    def _w4a8_backend(self):
+        """The routed experts' CUTLASS W4A8 MXFP4 x MXFP8 backend, which the ports read, or None."""
+        backend = getattr(self.experts, "backend", None)
+        if backend is None or type(backend).__name__ != "TrtllmCutlassW4a8Mxfp4Mxfp8Impl":
+            return None
+        return backend
+
+    def _ports_apply(self) -> bool:
+        se = self.shared_experts
+        return (
+            is_sm_120f()
+            and not self.use_dp
+            and self.mapping.tp_size == 4
+            and self.mapping.pp_size == 1
+            and self.mapping.cp_size == 1
+            and not self._per_layer_dynamic_eplb_enabled
+            and self._w4a8_backend() is not None
+            and getattr(self.experts, "comm", None) is None
+            and type(se) is GatedMLP
+            and se.gate_up_proj.has_fp8_block_scales
+            and se.down_proj.has_fp8_block_scales
+        )
+
+    def prepare_sm120_ports(self, decode_sizes, warm_prefill: bool) -> bool:
+        """Build and warm this layer's SM120 ports from its loaded weights.
+
+        Eager, after every weight transform and before the KV-cache budget and any CUDA-graph capture.
+        ``decode_sizes``: the CUDA-graph batch sizes to warm the 9..128 decode MoE at. ``warm_prefill``:
+        compile the prefill kernels (they are shared by every layer). Returns whether prefill was warmed.
+        """
+        from .ops.moe import prefill as czp
+        from .ops.moe import weights as czw
+
+        self._fi_decode = self._shared_decode_split = self._czie = self._linear_shared = None
+        if torch.cuda.is_current_stream_capturing() or not self._ports_apply():
+            return False
+        backend = self._w4a8_backend()
+        backend.transform_weights()
+        se = self.shared_experts
+        for lin in (se.gate_up_proj, se.down_proj):
+            if hasattr(lin, "transform_weights"):
+                lin.transform_weights()
+        limit = self._sm120_swiglu_limit(backend)
+        reason = self._fi_decode_layer_reason(backend)
+        if not reason and limit is False:
+            reason = "per-expert SwiGLU clamps differ"
+        if reason:
+            logger.info_once(
+                f"DeepseekV4MoE SM120 ports off: {reason}", key="dsv41_sm120_moe_ports_off"
+            )
+            return False
+        # Prefill: views of the backend's weights and swizzled scales (no copies) + TMA descriptors.
+        czw.invalidate(backend)
+        warmed = False
+        if czp.prepare_routed_moe_prefill(self.experts) is not None and warm_prefill:
+            czp.warmup_routed_moe_prefill(self.experts)
+            warmed = True
+        self._prepare_fi_decode(backend, limit)
+        self._prepare_shared_decode_split()
+        self._prepare_czie_decode(backend, limit, decode_sizes)
+        from .ops.linear.api import build_shared_expert
+
+        self._linear_shared = build_shared_expert(se)
+        return warmed
+
+    @staticmethod
+    def _fi_decode_layer_reason(backend) -> str:
+        """Why the backend's layer cannot take the SM12x kernels, or '' when it can."""
+        if backend.activation_type != ActivationType.Swiglu:
+            return f"activation {backend.activation_type!r} is not SwiGLU"
+        if (
+            getattr(backend, "act_alpha", None) is not None
+            or getattr(backend, "act_beta", None) is not None
+        ):
+            return "SwiGLU alpha / beta are set"
+        if getattr(backend, "act_clamp_after_silu", False):
+            return "post-SiLU clamp"
+        if backend.w3_w1_bias is not None or backend.w2_bias is not None:
+            return "expert bias"
+        if getattr(backend, "_moe_lora_enabled", False):
+            return "routed-expert LoRA"
+        if not backend.use_fused_finalize:
+            return "finalize fusion is disabled"
+        if backend.num_slots != backend.num_experts:
+            return "the load balancer remaps expert slots"
+        if backend.dtype not in (None, torch.bfloat16):
+            return f"dtype {backend.dtype} is not bfloat16"
+        if backend.unpadded_hidden_size not in (None, backend.hidden_size):
+            return "hidden size is padded"
+        if backend.hidden_size % 128 or backend.intermediate_size_per_partition % 128:
+            return "hidden / intermediate size not a multiple of 128"
+        return ""
+
+    @staticmethod
+    def _sm120_swiglu_limit(backend):
+        """The layer's one SwiGLU clamp (None: unclamped), or False when the experts' clamps differ."""
+        clamp = getattr(backend, "act_clamp", None)
+        if clamp is None:
+            return None
+        if isinstance(clamp, torch.Tensor):
+            vals = clamp.float().flatten()
+            if vals.numel() == 0:
+                return None
+            first = float(vals[0])
+            if not bool(torch.all(vals == first)):
+                return False
+            clamp = first
+        clamp = float(clamp)
+        return None if clamp == float("inf") else clamp
+
+    def _prepare_fi_decode(self, backend, limit) -> None:
+        from .ops.moe.sm12x.decode_state import Sm12xW4a8DecodeState, fi_decode_available
+
+        ok, reason = fi_decode_available(backend.w3_w1_weight.device)
+        if not ok:
+            logger.info_once(
+                f"DeepseekV4MoE SM12x decode chain off: {reason}", key="dsv41_sm12x_decode_off"
+            )
+            return
+        state = Sm12xW4a8DecodeState(
+            w3_w1_weight=backend.w3_w1_weight,
+            w3_w1_weight_scale=backend.w3_w1_weight_scale,
+            w2_weight=backend.w2_weight,
+            w2_weight_scale=backend.w2_weight_scale,
+            num_local_experts=backend.expert_size_per_partition,
+            slot_start=backend.slot_start,
+            swiglu_limit=limit,
+            enable_pdl=bool(get_env_enable_pdl()),
+        )
+        state.warmup(self.top_k)
+        self._fi_decode = state
+
+    def _prepare_shared_decode_split(self) -> None:
+        """Decode (M <= SHARED_DECODE_SPLIT_MAX_TOKENS) shared expert as a block split.
+
+        The shared expert's TP size is smaller than the MoE's (DeepSeek-V4.1 TP4: gcd(2304/128, 4) = 2), so
+        two ranks hold each column shard and the stock path has both compute it, each scaled by 1/2. Here the
+        ranks of a shard split its 128-column intermediate blocks instead (9 blocks: [0, 5) and [5, 9)),
+        unscaled; the MoE all-reduce sums the parts, so every block is computed once per shard.
+        """
+        from .ops import fp8_shared_decode
+
+        se = self.shared_experts
+        gu, dn = se.gate_up_proj, se.down_proj
+        if (
+            self.shared_output_scale is None
+            or se.split_gate_up
+            or se.activation is not torch.nn.functional.silu
+            or not se._is_plain_swiglu()
+            or gu.bias is not None
+            or dn.bias is not None
+            or gu.weight.dtype != torch.float8_e4m3fn
+            or dn.weight.dtype != torch.float8_e4m3fn
+            or not (gu.weight.is_contiguous() and dn.weight.is_contiguous())
+        ):
+            return
+        two_i, hidden = gu.weight.shape
+        n_out, inter = dn.weight.shape
+        if (
+            two_i != 2 * inter
+            or n_out != hidden
+            or not fp8_shared_decode.supported_shapes(hidden, inter)
+        ):
+            return
+        parts, index, shard = shared_expert_row_split_layout(
+            self.mapping.tp_rank, self.mapping.tp_size, dn.tp_size
+        )
+        if parts != 2 or abs(self.shared_output_scale * parts - 1.0) > 1e-12:
+            return
+        assert dn.tp_rank == shard, (dn.tp_rank, shard)
+        b0, b1 = shared_expert_row_range(inter // 128, parts, index)
+        state = (
+            gu.weight,
+            fp8_shared_decode.block_scale_table(gu.weight_scale, two_i, hidden),
+            dn.weight,
+            fp8_shared_decode.block_scale_table(dn.weight_scale, n_out, inter),
+            torch.tensor([b0, b1], dtype=torch.int32, device=gu.weight.device),
+            se.swiglu_limit,
+        )
+        # Compile outside any capture; M is not a specialization key.
+        for m in (1, 2, SHARED_DECODE_SPLIT_MAX_TOKENS):
+            fp8_shared_decode.shared_decode_mlp(
+                torch.zeros(m, hidden, dtype=torch.bfloat16, device=gu.weight.device), *state
+            )
+        self._shared_decode_split = state
+
+    def _prepare_czie_decode(self, backend, limit, decode_sizes) -> None:
+        from .ops.moe import decode as czdec
+        from .ops.moe import weights as czw
+
+        if self.mapping.tp_size != 4:
+            return
+        routed = czw.RoutedExpertWeights.from_module(backend, swiglu_limit=limit)
+        if routed is None:
+            return
+        se = self.shared_experts
+        parts, index, shard = shared_expert_row_split_layout(
+            self.mapping.tp_rank, self.mapping.tp_size, se.down_proj.tp_size
+        )
+        assert se.down_proj.tp_rank == shard, (se.down_proj.tp_rank, shard)
+        shared = czw.SharedTPWeights.from_gated_mlp(
+            se.gate_up_proj.weight,
+            se.gate_up_proj.weight_scale,
+            se.down_proj.weight,
+            se.down_proj.weight_scale,
+            part_index=index,
+            parts=parts,
+            swiglu_limit=se.swiglu_limit,
+        )
+        enable_pdl = bool(get_env_enable_pdl())
+        gate = self.gate
+        czdec.warmup(
+            routed,
+            topk=self.top_k,
+            token_counts=[t for t in decode_sizes if _CZIE_DECODE_MIN_T <= t <= _CZIE_DECODE_MAX_T],
+            enable_pdl=enable_pdl,
+            gate_weight=None if gate.is_hashed else gate.weight,
+            gate_bias=None if gate.is_hashed else gate.e_score_correction_bias,
+            route_scale=float(gate.routed_scaling_factor),
+            shared=shared,
+        )
+        self._czie = SimpleNamespace(routed=routed, shared=shared, enable_pdl=enable_pdl)
+
+    @staticmethod
+    def _decode_input(x, hidden_states_fp4, do_finalize, image_mask, lo: int, hi: int) -> bool:
+        return (
+            do_finalize
+            and hidden_states_fp4 is None
+            and image_mask is None
+            and x.dim() == 2
+            and lo <= x.shape[0] <= hi
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and not torch.compiler.is_compiling()
+        )
+
+    def _fi_decode_routed_output(self, hidden_states, input_ids, moe_hooks):
+        """Routed output of a decode call of at most FI_DECODE_MAX_TOKENS tokens on the SM12x chain, or None."""
+        state = self._fi_decode
+        if state is None:
+            return None
+        routing = self.gate.fused_forward(hidden_states, decode_state=state)
+        if routing is None:
+            routing = self.gate.routing_method.apply(self.gate(hidden_states), input_ids)
+        if moe_hooks is not None:
+            moe_hooks.run_post_routing()
+        return state.run(hidden_states, *routing)
+
+    def _czie_decode_partial(self, x, hidden_states_fp4, input_ids, do_finalize, image_mask):
+        """This rank's FP32 routed + shared-slice partial of a 9..128-token decode call, or None."""
+        cz = self._czie
+        if cz is None or not self._decode_input(
+            x, hidden_states_fp4, do_finalize, image_mask, _CZIE_DECODE_MIN_T, _CZIE_DECODE_MAX_T
+        ):
+            return None
+        from .ops.moe import decode as czdec
+        from .ops.moe import router as czr
+        from .ops.moe import shared_tp as czs
+
+        if czdec.available(x, self.top_k, cz.routed) is None or not czs.supported(x, cz.shared):
+            return None
+        gate, routing, r = self.gate, None, None
+        if not gate.is_hashed:
+            args = (
+                x,
+                gate.weight,
+                gate.e_score_correction_bias,
+                self.top_k,
+                float(gate.routed_scaling_factor),
+            )
+            r = czr.gate_route(
+                *args, e0=cz.routed.e0, n_local=cz.routed.num_local, enable_pdl=cz.enable_pdl
+            )
+            if r is not None:
+                weights, ids, routing = r
+            else:
+                r = czr.gate_bf16(*args, enable_pdl=cz.enable_pdl)
+                if r is not None:
+                    weights, ids = r
+        if r is None:  # hashed layer: TensorRT-LLM's routing
+            ids, weights = gate.routing_method.apply(gate(x), input_ids)
+
+        def _routed():
+            return czdec.routed_moe_decode(
+                x, ids, weights, cz.routed, enable_pdl=cz.enable_pdl, routing=routing
+            )
+
+        def _shared():
+            return czs.shared_tp_partial(x, cz.shared)
+
+        y, part = maybe_execute_in_parallel(
+            _routed,
+            _shared,
+            self.event_dict[EventType.Main],
+            self.event_dict[EventType.MoeShared],
+            self.aux_stream,
+        )
+        return y.add_(part)
+
+    def _combine_partial(self, partial, final_all_reduce_params):
+        """The TP sum of this rank's MoE partial (the czie decode path's FP32 partial, rounded to BF16)."""
+        from .ops.moe.combine import partials_to_bf16
+
+        if partial.dtype == torch.float32:
+            bf16 = partials_to_bf16(partial)
+            partial = bf16 if bf16 is not None else partial.to(torch.bfloat16)
+        if self.use_dp or self.mapping.tp_size <= 1:
+            return partial
+        return self.allreduce(partial, all_reduce_params=final_all_reduce_params)
+
     def compute_routed_output(
         self,
         hidden_states,
@@ -2145,6 +2564,18 @@ class DeepseekV4MoE(nn.Module):
                     unrouted_rows, (0, 0, 0, max(all_rank_num_tokens) - unrouted_rows.shape[0])
                 )
 
+        if not use_dp_padding and self._decode_input(
+            hidden_states,
+            hidden_states_fp4,
+            do_finalize,
+            image_mask,
+            1,
+            FI_DECODE_MAX_TOKENS,
+        ):
+            routed_output = self._fi_decode_routed_output(hidden_states, input_ids, moe_hooks)
+            if routed_output is not None:
+                return routed_output
+
         takes_partials = getattr(self.experts, "routes_from_logit_partials", None)
         if (
             hidden_states_fp4 is None
@@ -2165,6 +2596,25 @@ class DeepseekV4MoE(nn.Module):
         # MoE.forward -> _maybe_get_perfect_router_logits), so we don't need to
         # do the substitution here. Replacing router_logits in this wrapper
         # would duplicate the work and use the wrong ep_rank/routing_method.
+
+        if (
+            self._czie is not None
+            and not use_dp_padding
+            and isinstance(router_logits, torch.Tensor)
+            and self._decode_input(
+                hidden_states, hidden_states_fp4, do_finalize, image_mask, 1, hidden_states.shape[0]
+            )
+        ):
+            # Prefill-sized calls (T * top_k > 2048) on the czie grouped MXFP4 kernels; None keeps CUTLASS.
+            from .ops.moe.prefill import routed_moe_prefill
+
+            if moe_hooks is not None:
+                moe_hooks.run_post_routing()
+            routed_output = routed_moe_prefill(
+                self.experts, hidden_states, router_logits, input_ids
+            )
+            if routed_output is not None:
+                return routed_output
 
         routed_output = self.experts(
             hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states,
@@ -2215,10 +2665,33 @@ class DeepseekV4MoE(nn.Module):
                 )
             return final_hidden_states
 
+        partial = self._czie_decode_partial(
+            hidden_states, hidden_states_fp4, input_ids, do_finalize, image_mask
+        )
+        if partial is not None:
+            return self._combine_partial(partial, final_all_reduce_params)
+
         def _compute_shared_output():
             if hidden_states.shape[0] == 0:
                 # Shared experts have no collectives and need no empty GEMMs.
                 return torch.empty_like(hidden_states)
+            if self._shared_decode_split is not None and self._decode_input(
+                hidden_states, hidden_states_fp4, True, None, 1, SHARED_DECODE_SPLIT_MAX_TOKENS
+            ):
+                # This rank's blocks of its column shard, unscaled (_prepare_shared_decode_split).
+                from .ops.fp8_shared_decode import shared_decode_mlp
+
+                return shared_decode_mlp(hidden_states, *self._shared_decode_split)
+            if (
+                self._linear_shared is not None
+                and hidden_states_fp4 is None
+                and hidden_states.shape[0] > SHARED_DECODE_SPLIT_MAX_TOKENS
+            ):
+                shared_output = self._linear_shared(hidden_states)
+                if shared_output is not None:
+                    if self.shared_output_scale is not None:
+                        shared_output *= self.shared_output_scale
+                    return shared_output
             fp8_1x128 = getattr(hidden_states_fp4, "fp8_1x128", None)
             weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
             if weights is not None:

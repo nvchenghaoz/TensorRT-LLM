@@ -91,6 +91,7 @@ from ._v4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
+    DeepseekV4MoE,
     DeepseekV4WeightLoader,
     _deepseek_v4_layer_compress_ratio,
     _deepseek_v4_pos_embd_params,
@@ -4242,6 +4243,30 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
                 for engram in engrams:
                     engram.warmup_kernels()
             torch.cuda.synchronize()
+        self._prepare_sm120_moe()
+
+    def _prepare_sm120_moe(self) -> None:
+        """Build and warm the MoE layers' SM120 ports (``_v4.DeepseekV4MoE.prepare_sm120_ports``).
+
+        Eager, before the KV-cache budget and any CUDA-graph capture: they read the transformed weights
+        in place and compile their kernels at the configured CUDA-graph batch sizes in 9..128 (plus 128).
+        """
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return
+        sizes = tuple(int(b) for b in self.model_config.cuda_graph_batch_sizes or ())
+        decode_sizes = tuple(sorted({b for b in sizes if 9 <= b <= 128} | {128}))
+        moes = [
+            layer.mlp
+            for layer in self._post_load_decoder_layers()
+            if isinstance(getattr(layer, "mlp", None), DeepseekV4MoE)
+        ]
+        warmed = False
+        with torch.inference_mode():
+            for moe in moes:
+                warmed = moe.prepare_sm120_ports(decode_sizes, warm_prefill=not warmed) or warmed
+        if moes:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         if kwargs.get("multimodal_params"):

@@ -34,6 +34,8 @@ l0_rtx_pro_6000:
   # DeepSeek-V4.1 on SM120: CSA2 FlashInfer helper, MXFP8 projections and model loading.
   - unittest/_torch/attention/sparse/csa2
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
+  # DeepSeek-V4.1-Flash sm120 ModelCore: its kernels against their references.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/v41_flash_1017__sm_120__tp4_moetp2ep2
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   - unittest/_torch/visual_gen/test_attention_deco.py
   # - unittest/_torch/modeling -k "modeling_qwen3" # https://nvbugs/5234573
