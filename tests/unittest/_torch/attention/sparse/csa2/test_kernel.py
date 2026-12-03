@@ -210,6 +210,12 @@ def _sm100():
         pytest.skip("Fused CSA2 store is enabled only after SM100-family validation")
 
 
+def _fused_rows():
+    """The fused row store / gather route is enabled (quantization._fused_*_supported)."""
+    if torch.cuda.get_device_capability()[0] not in (10, 12):
+        pytest.skip("Fused CSA2 row store / gather is validated on SM100 and SM120 only")
+
+
 def _values(rows, dim, cache_format):
     storage = torch.randn(rows, dim + 17, dtype=torch.bfloat16, device="cuda")
     x = storage[:, :dim]
@@ -272,7 +278,7 @@ def _expected(storage, pool, slots, x, cache_format):
 )
 @torch.inference_mode()
 def test_fused_store_exact_bytes(cache_format, dim):
-    _sm100()
+    _fused_rows()
     torch.manual_seed(781)
     rows = 33
     x = _values(rows, dim, cache_format)
@@ -440,7 +446,7 @@ def test_fused_store_norm_rope(cache_format, dim, norm):
 @pytest.mark.parametrize("cache_format,dim", [("main", 512), ("index", 128), ("swa", 512)])
 @torch.inference_mode()
 def test_fused_store_graph_changes_padding(cache_format, dim):
-    _sm100()
+    _fused_rows()
     torch.manual_seed(913)
     x = _values(33, dim, cache_format)
     storage, pool = _storage(33, dim, cache_format)
@@ -495,7 +501,7 @@ def _assert_bf16_decode(actual, expected):
 def test_fused_gather_strided_exact(cache_format, dim, slot_dtype, rank):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import gather_rows
 
-    _sm100()
+    _fused_rows()
     torch.manual_seed(791)
     storage, pool = _storage(33, dim, cache_format)
     pool[:33].copy_(pack_rows(_values(33, dim, cache_format), cache_format))
@@ -532,7 +538,7 @@ def _fp8_python(code):
 def test_fused_gather_all_scale_bytes(cache_format, dim):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import gather_rows
 
-    _sm100()
+    _fused_rows()
     _, pool = _storage(256, dim, cache_format)
     data_bytes = dim if cache_format == "swa" else dim // 2
     payload = torch.arange(data_bytes, dtype=torch.int64, device="cuda").to(torch.uint8)
@@ -584,7 +590,7 @@ def test_fused_gather_all_scale_bytes(cache_format, dim):
 def test_fused_gather_graph_refresh(cache_format, dim):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import gather_rows
 
-    _sm100()
+    _fused_rows()
     torch.manual_seed(792)
     _, pool = _storage(33, dim, cache_format)
     pool[:33].copy_(pack_rows(_values(33, dim, cache_format), cache_format))
@@ -1179,7 +1185,7 @@ def test_native_staging_validation_and_fallback(monkeypatch):
 @torch.inference_mode()
 def test_fused_store_changed_row_counts(cache_format, dim):
     """One fixed cache/stride signature serves changing launch grids exactly."""
-    _sm100()
+    _fused_rows()
     torch.manual_seed(814)
     maximum = 8384
     storage, pool = _storage(maximum, dim, cache_format)
