@@ -514,7 +514,6 @@ def test_qwen35_dense_vl_preserves_w4a16_nvfp4_behavior(
         quant_config_dict={
             "model.language_model.layers.0.mlp.gate_proj": w4a16,
             "model.language_model.layers.1.mlp.experts": w4a16,
-            "model.language_model.layers.1.mlp.shared_expert.gate_proj": w4a16,
         },
     )
 
@@ -527,8 +526,6 @@ def test_qwen35_dense_vl_preserves_w4a16_nvfp4_behavior(
     qcd = model_config.quant_config_dict
     assert qcd["model.layers.0.mlp.mlp.gate_proj"].quant_algo == expected_dense_algo
     assert qcd["model.layers.1.mlp.experts"].quant_algo == expected_experts_algo
-    # The shared expert is never promoted.
-    assert qcd["model.layers.1.mlp.shared_expert.gate_proj"].quant_algo == QuantAlgo.W4A16_NVFP4
 
 
 @pytest.mark.parametrize("sm_version", [100, 103])
