@@ -291,15 +291,15 @@ class DeepseekV41Attention(nn.Module):
             self.backend.indexer = CandidateConsumerIndexer(
                 layout, layer_idx, index_heads, index_head_dim, options=sparse_params
             )
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import (
-            CSA2FlashInfer,
-            CSA2FlashMLA,
-        )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2FlashMLA
 
+        from .attention.sm120_flashinfer import Sm120FlashInfer
+
+        # SM120 runs the FlashInfer helper; this ModelCore's runs its generation rows on the Cake decode.
         self._flash_attention = (
             CSA2FlashMLA(self.backend)
             if self.backend.compute_backend == "flash_mla"
-            else CSA2FlashInfer(self.backend)
+            else Sm120FlashInfer(self.backend)
             if self.backend.compute_backend == "flashinfer"
             else None
         )

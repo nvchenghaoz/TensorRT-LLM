@@ -46,3 +46,25 @@ def _(
     zero_buf,
 ):
     return _router_outputs(x, weight)
+
+
+@torch.library.register_fake(f"{_NS}::cake_sparse_mla_dsv41_mixed_decode")
+def _(
+    q,
+    kv_cache,
+    indices,
+    extra_kv_cache,
+    extra_indices,
+    attn_sink,
+    output,
+    out_lse,
+    mid_out,
+    mid_lse,
+    decode_body,
+    chunks_per_block,
+    sm_scale,
+    pdl,
+    merge_trigger_first,
+    body_trigger_entry,
+):
+    return None
