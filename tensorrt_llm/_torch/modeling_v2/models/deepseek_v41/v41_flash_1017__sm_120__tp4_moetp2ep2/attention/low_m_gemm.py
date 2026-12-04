@@ -173,14 +173,12 @@ def warm(
     eps: float,
 ) -> None:
     """Launch every configuration the decode path can pick, eagerly, before graph capture: Q-A + KV
-    alone and as chain step A (with each prefetch target), and each chain step B
-    (``chain_targets``: its weight, scale and ``n_split``)."""
+    as chain step A (with each prefetch target) and each chain step B (``chain_targets``: its
+    weight, scale and ``n_split``). The decode path runs Q-A + KV only as step A."""
     weight, scale = qkv
     n, k = weight.shape
     for rows in range(1, MAX_ROWS + 1):
         x = torch.zeros((rows, k), dtype=torch.bfloat16, device=weight.device)
-        if gemm_config(n, k, rows) is not None:
-            mm(x, weight, scale)
         for target, target_scale, n_split in chain_targets:
             if gemm_config(n, k, rows, chain=True) is None:
                 continue

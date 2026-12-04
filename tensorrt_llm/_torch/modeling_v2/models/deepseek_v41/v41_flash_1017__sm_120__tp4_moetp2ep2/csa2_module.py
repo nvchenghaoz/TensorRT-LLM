@@ -640,14 +640,16 @@ class DeepseekV41Attention(nn.Module):
             and hidden_states.dtype == torch.bfloat16
             and self._sm120_projects_qkv(hidden_states.shape[0])
         ):
-            return self._project_query_and_swa_sm120(
-                hidden_states,
-                query_stream=query_stream,
-                late_stream=late_stream,
-                fp8_query=fp8_query,
-                swa_ready=swa_ready,
-                smem_carveout=smem_carveout,
-            )
+            if not (
+                query_stream is None
+                and late_stream is None
+                and fp8_query is None
+                and swa_ready is None
+            ):
+                raise RuntimeError(
+                    "CSA2 SM120 low-M projections take no query stream, FP8 query or row event"
+                )
+            return self._project_query_and_swa_sm120(hidden_states)
         if (
             decode_only
             and hidden_states.dtype == torch.bfloat16
@@ -881,22 +883,31 @@ class DeepseekV41Attention(nn.Module):
         self._sm120_prepared = True
 
     def _sm120_projects_qkv(self, rows: int) -> bool:
-        """Whether a decode-graph step of ``rows`` rows projects Q-A + KV with the SM120 low-M GEMM
-        over the fused weight (``_project_query_and_swa_sm120``)."""
-        weight = self._fused_qkv_weight
+        """Whether a decode-graph step of ``rows`` rows projects Q-A + KV and Q-B with the SM120
+        low-M chain (``_project_query_and_swa_sm120``).
+
+        Only where the whole chain applies: a step that takes the SM120 Q-A + KV must not fall
+        back to the shared decode Q-B (``_project_query_latent``), whose autotuned MXFP8 GEMM
+        (``mxfp8_query_gemm``) was never tuned on SM120 for these steps and can dispatch to an
+        SM100-only CuTe DSL kernel. Not with the trtllm-gen backend (SM100 only), the one whose
+        forward projects the query on a side stream, asks for an FP8 query or publishes rows."""
         return (
-            weight is not None
+            self._fused_qkv_weight is not None
             and self._lowm_qkv_projection
             and self._small_m(rows)
-            and low_m_gemm.gemm_config(*weight.shape, rows) is not None
+            and self.backend.compute_backend != "trtllm"
+            and self._sm120_qb_chain(rows) is not None
             and self._sm120_active()
             and self._sm120_inputs
         )
 
     def _sm120_qb_chain(self, rows: int) -> tuple[torch.Tensor, torch.Tensor, int] | None:
         """``(weight, scale, n_split)`` of the fused q_norm + Q-B launch that follows the chain's
-        Q-A + KV at ``rows`` rows, or None. An indexed layer projects Q-B || index-Q (``n_split``:
-        Q-B's width) unless its fused index-Q kernel takes the index query."""
+        Q-A + KV at ``rows`` rows, or None.
+
+        An indexed layer projects Q-B || index-Q (``n_split``: Q-B's width) where that launch is
+        configured (1..4 rows) and its fused index-Q kernel does not take the index query;
+        otherwise it projects Q-B alone and the index query takes ``_project_index_q``'s path."""
         rank = self.wq_a.weight.shape[0]
         norm = self.q_norm.weight
         if not (
@@ -910,73 +921,47 @@ class DeepseekV41Attention(nn.Module):
             and low_m_gemm.gemm_config(*self._fused_qkv_weight.shape, rows, chain=True) is not None
         ):
             return None
-        if self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX) and not (
-            self._fuse_index_q and rows <= 16
+        if (
+            self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
+            and not (self._fuse_index_q and rows <= 16)
+            and self._wq_b_index_weight is not None
+            and low_m_gemm.qnorm_config(*self._wq_b_index_weight.shape, rows) is not None
         ):
-            if self._wq_b_index_weight is None:
-                return None
-            target = (self._wq_b_index_weight, self._wq_b_index_scale, self.wq_b.weight.shape[0])
-        elif self._sm120_mxfp8_linear(self.wq_b):
-            target = (self.wq_b.weight, self.wq_b.weight_scale, 0)
-        else:
-            return None
-        if low_m_gemm.qnorm_config(*target[0].shape, rows) is None:
-            return None
-        return target
+            return self._wq_b_index_weight, self._wq_b_index_scale, self.wq_b.weight.shape[0]
+        if (
+            self._sm120_mxfp8_linear(self.wq_b)
+            and low_m_gemm.qnorm_config(*self.wq_b.weight.shape, rows) is not None
+        ):
+            return self.wq_b.weight, self.wq_b.weight_scale, 0
+        return None
 
     def _project_query_and_swa_sm120(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        query_stream: torch.cuda.Stream | None,
-        late_stream: torch.cuda.Stream | None,
-        fp8_query: _FP8Query | None,
-        swa_ready: torch.cuda.Event | None,
-        smem_carveout: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-        """``(qr, q, swa)`` of a decode step whose Q-A + KV runs the SM120 low-M GEMM.
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(qr, q, swa)`` of a decode step on the SM120 low-M chain (``_sm120_projects_qkv``).
 
-        Where the chain applies, Q-A + KV triggers its PDL dependents at its start and the fused
-        q_norm + Q-B launch follows it directly on this stream (nothing in between), staging its
-        weights while Q-A + KV streams. Otherwise Q-B takes the shared decode path on the latent.
+        Q-A + KV triggers its PDL dependents at its start and the fused q_norm + Q-B launch
+        follows it directly on this stream (nothing in between), staging its weights while Q-A +
+        KV streams.
         """
         rows = hidden_states.shape[0]
         x = hidden_states if low_m_gemm.rows_aligned(hidden_states) else hidden_states.contiguous()
-        weights = (self._fused_qkv_weight, self._fused_qkv_scale)
         rank = self.wq_a.weight.shape[0]
-        chain = (
-            self._sm120_qb_chain(rows)
-            if query_stream is None
-            and late_stream is None
-            and fp8_query is None
-            and swa_ready is None
-            else None
+        weight, scale, n_split = self._sm120_qb_chain(rows)
+        combined = low_m_gemm.mm(
+            x, self._fused_qkv_weight, self._fused_qkv_scale, chain_next=(weight, scale)
         )
-        if chain is not None:
-            weight, scale, n_split = chain
-            combined = low_m_gemm.mm(x, *weights, chain_next=(weight, scale))
-            outs = low_m_gemm.qnorm_mm(
-                combined[:, :rank],
-                self.q_norm.weight,
-                self.q_norm.variance_epsilon,
-                weight,
-                scale,
-                n_split,
-            )
-            if n_split:
-                self._lowm_index_query = (outs[0], outs[2])
-            return outs[0], outs[1], combined[:, rank:]
-        combined = low_m_gemm.mm(x, *weights)
-        if swa_ready is not None:
-            swa_ready.record()
-        return self._project_decode_query(
+        outs = low_m_gemm.qnorm_mm(
             combined[:, :rank],
-            combined[:, rank:],
-            query_stream,
-            late_stream=late_stream,
-            fp8_query=fp8_query,
-            smem_carveout=smem_carveout,
+            self.q_norm.weight,
+            self.q_norm.variance_epsilon,
+            weight,
+            scale,
+            n_split,
         )
+        if n_split:
+            self._lowm_index_query = (outs[0], outs[2])
+        return outs[0], outs[1], combined[:, rank:]
 
     def _build_sm120_wo(self) -> lowm_wo.LowMWOProjection | None:
         """The SM120 low-M O-A + O-B of this module's grouped block-128 FP8 O-A, or None."""
