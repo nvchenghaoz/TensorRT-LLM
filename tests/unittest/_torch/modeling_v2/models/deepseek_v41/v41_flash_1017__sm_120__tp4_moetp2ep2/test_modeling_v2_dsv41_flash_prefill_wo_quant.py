@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """attention/prefill_wo_quant: the SM120 prefill O-A input (inverse RoPE + 1x128 UE8M0 quant + permute in
-one launch) and the direct BMM write, against the shared chain they replace (bitwise):
+one launch), against the shared chain it replaces (bitwise):
 ``mla_rope_inplace`` (inverse) -> ``per_token_quant_and_transform(need_permute102=True)`` ->
 ``fp8_block_scaling_bmm_out`` through a temporary.
 
@@ -67,41 +67,3 @@ def test_inv_rope_quant_permute102_is_bitwise_the_shared_chain(m):
     assert scales.stride() == ref_scales.stride()
     assert torch.equal(values.view(torch.uint8), ref_values.view(torch.uint8))
     assert torch.equal(scales, ref_scales)
-
-
-@_needs_sm120
-@pytest.mark.parametrize("m", [9, 2049])
-def test_direct_bmm_write_is_bitwise_the_staged_write(m):
-    dev = torch.device("cuda")
-    pwq = _pwq()
-    o, pos = _inputs(m, dev, seed=1)
-    cos_sin = _cos_sin(40000, dev)
-    g = torch.Generator(device="cpu").manual_seed(2)
-    gw = _HEAD_DIM * _HEADS // _GROUPS
-    w = (torch.randn(_GROUPS, _RANK, gw, generator=g) * 32).clamp(-448, 448)
-    w = w.to(torch.float8_e4m3fn).to(dev)
-    # Power-of-two 128x128 block scales, as the checkpoint's O-A stores them.
-    w_scale = torch.exp2(
-        torch.randint(-12, -6, (_GROUPS, _RANK // 128, gw // 128), generator=g).float()
-    ).to(dev)
-    values, scales = pwq.inv_rope_quant_permute102(o, pos, cos_sin, _GROUPS, _NOPE, _ROPE)
-
-    o_lora = torch.empty((m, _GROUPS, _RANK), dtype=torch.bfloat16, device=dev)
-    latent = o_lora.transpose(0, 1)
-    assert pwq.bmm_out_direct_ok(latent)
-    torch.ops.trtllm.fp8_block_scaling_bmm_out(values, w, scales, w_scale, latent)
-
-    ref_values, ref_scales = _shared_chain(o, pos, cos_sin)
-    staged = torch.empty((_GROUPS, m, _RANK), dtype=torch.bfloat16, device=dev)
-    torch.ops.trtllm.fp8_block_scaling_bmm_out(ref_values, w, ref_scales, w_scale, staged)
-    assert torch.equal(o_lora, staged.transpose(0, 1))
-
-
-def test_bmm_out_direct_ok_rejects_unaligned_views():
-    pwq = _pwq()
-    base = torch.empty((5, 2, 1024), dtype=torch.bfloat16)
-    assert pwq.bmm_out_direct_ok(base.transpose(0, 1))
-    assert not pwq.bmm_out_direct_ok(base.transpose(0, 1).float())
-    shifted = torch.empty(5 * 2 * 1024 + 1, dtype=torch.bfloat16)[1:].view(5, 2, 1024)
-    assert not pwq.bmm_out_direct_ok(shifted.transpose(0, 1))  # base not 16-byte aligned
-    assert not pwq.bmm_out_direct_ok(base.transpose(1, 2))  # last stride not 1

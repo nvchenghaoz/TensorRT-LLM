@@ -1962,9 +1962,8 @@ class DeepseekV41Attention(nn.Module):
         The shared route runs ``mla_rope_inplace`` (inverse RoPE, in place) and then the 1x128
         UE8M0 quantization + permute ahead of the grouped block-128 FP8 BMM. Here one Triton launch
         does both (``attention/prefill_wo_quant``, the same FP8 bytes and scale words without
-        writing the rotated BF16 back), and the BMM writes into the latent view directly when its
-        TMA store can (else through a temporary, as the shared route always does). Bitwise equal to
-        the shared route.
+        writing the rotated BF16 back), then the BMM into a contiguous buffer as the shared route
+        does. Bitwise equal to the shared route.
         """
         from tensorrt_llm._torch.attention.mla import _is_cute_dsl_fp8_bmm_available
         from tensorrt_llm._utils import is_sm_120f
@@ -1997,19 +1996,13 @@ class DeepseekV41Attention(nn.Module):
             self.qk_nope_head_dim,
             self.qk_rope_head_dim,
         )
-        o_lora = output.new_empty((rows, self.n_local_groups, self.o_lora_rank))
-        latent = o_lora.transpose(0, 1)
-        if prefill_wo_quant.bmm_out_direct_ok(latent):
-            torch.ops.trtllm.fp8_block_scaling_bmm_out(
-                values, self.o_a_proj, scales, self.o_a_proj_scale, latent
-            )
-        else:
-            staged = torch.empty_like(latent)
-            torch.ops.trtllm.fp8_block_scaling_bmm_out(
-                values, self.o_a_proj, scales, self.o_a_proj_scale, staged
-            )
-            latent.copy_(staged)
-        return self._o_b(o_lora.flatten(1))
+        # The BMM writes a contiguous [groups, rows, rank] output (it does not take a strided one);
+        # the copy lays it out as O-B's [rows, groups * rank] input.
+        staged = output.new_empty((self.n_local_groups, rows, self.o_lora_rank))
+        torch.ops.trtllm.fp8_block_scaling_bmm_out(
+            values, self.o_a_proj, scales, self.o_a_proj_scale, staged
+        )
+        return self._o_b(staged.transpose(0, 1).flatten(1))
 
     def _project_output_small_m(
         self, output, positions, rotated_back: bool = False

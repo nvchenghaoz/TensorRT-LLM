@@ -98,22 +98,6 @@ def _inv_rope_quant_permute102_kernel(
     tl.store(scales + group * s_stride_g + w * s_stride_w + rows, word, mask=row_ok)
 
 
-def bmm_out_direct_ok(out: torch.Tensor) -> bool:
-    """Whether the SM120 FP8 block-scaling BMM can write into ``out`` (possibly strided) directly.
-
-    Its TMA store takes the output's row and batch strides; it needs a unit last stride, 16-byte
-    aligned row / batch strides and a 16-byte aligned base address.
-    """
-    if out.dim() != 3 or out.dtype != torch.bfloat16:
-        return False
-    elem = out.element_size()
-    return (
-        out.stride(2) == 1
-        and (out.stride(0) * elem) % 16 == 0
-        and (out.stride(1) * elem) % 16 == 0
-        and out.data_ptr() % 16 == 0
-    )
-
 
 def supports(
     o3: torch.Tensor, cos_sin: torch.Tensor, groups: int, nope_dim: int, rope_dim: int
