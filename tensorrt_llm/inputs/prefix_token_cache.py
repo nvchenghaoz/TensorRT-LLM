@@ -37,8 +37,10 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import json
 import os
 import threading
+import unicodedata
 from array import array
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -68,6 +70,46 @@ PROBE_CHARS = 256
 # Block size, in characters, of the coarse scan for the first differing
 # character of two prompts.
 _COMPARE_BLOCK_CHARS = 4096
+# Most recently added entries of a bucket that a diverging prompt is compared
+# with in full. Prompts that share a long preamble and then diverge (one
+# document, many questions) all land in one bucket, and each comparison scans
+# the whole preamble, so an unbounded scan costs milliseconds per prompt once
+# the bucket holds hundreds of them.
+DIVERGENT_CANDIDATES = 16
+
+# Parallel tail tokenization. For a tokenizer whose shape makes a cut at
+# "U+0020 after a non-space, non-digit, non-CJK character" exact (see
+# ``_space_cut_gate``), ``ids(text) == ids(text[:cut]) + ids(text[cut:])`` at
+# every such cut. ``PrefixTokenCache._tokenize_tail`` then cuts a long tail (or
+# a missed prompt) into up to PARALLEL_MAX_PIECES // texts-in-flight pieces of
+# at least PARALLEL_PIECE_CHARS, searching up to PARALLEL_CUT_SEARCH chars past
+# each nominal cut, and encodes them with ONE ``backend_tokenizer.encode_batch``
+# call, which releases the GIL and runs the pieces on the backend's thread pool.
+# Offsets are read lazily (``_PieceOffsets``): the cache reads only the few it
+# splits at.
+PARALLEL_PIECE_CHARS = 1024
+PARALLEL_CUT_SEARCH = 256
+PARALLEL_MAX_PIECES = 8
+# Byte-level BPE split patterns, as in tokenizer.json, for which a cut at a
+# U+0020 whose previous character is not whitespace, a \p{N} digit or CJK/kana
+# is a pre-token boundary that depends on neither side's other characters:
+# none has a lookbehind or anchor, and a space can only start a match or sit
+# inside an all-whitespace match. Digit runs group in threes from their left
+# end and CJK runs are isolated whole, so the cut never lands in or right
+# after one. The DeepSeek-V3 family (DeepSeek-V3, R1, V4) uses this set.
+_DEEPSEEK_V3_SPLIT_PATTERNS = (
+    "\\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+    "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+)
+_CUT_SAFE_SPLIT_SEQUENCES = (_DEEPSEEK_V3_SPLIT_PATTERNS,)
+# Text the gates tokenize: words, punctuation runs, digits, CJK and kana, an
+# added-token-like marker, accents, an emoji, newlines and runs of spaces.
+_GATE_PROBE = (
+    "Alpha beta,  gamma\t delta 12345 x中文 y こん z.  "
+    "<|end|> été \U0001f600 ok\n\n  next (paren) 'quote' end"
+)
 
 # The conversation the prompt being tokenized belongs to, if the caller knows it.
 _ROUTING_KEY: ContextVar[str | None] = ContextVar("tokenization_routing_key", default=None)
@@ -198,8 +240,16 @@ class PrefixTokenCache:
     leaves the cache enabled.
     """
 
-    def __init__(self, config: PrefixTokenCacheConfig) -> None:
+    def __init__(
+        self, config: PrefixTokenCacheConfig, parallel_backend: object | None = None
+    ) -> None:
         self._config = config
+        # Backend tokenizer that encodes a long tail in exact pieces (see
+        # ``_tokenize_tail``); only for a tokenizer that passed
+        # ``_parallel_tail_gate``.
+        self._parallel_backend = parallel_backend
+        self._inflight_lock = threading.Lock()
+        self._inflight = 0  # texts inside _tokenize_tail's encode_batch
         self._lock = threading.Lock()
         self._entries: OrderedDict[int, _Entry] = OrderedDict()  # LRU order
         self._buckets: dict[int, dict[int, _Entry]] = {}
@@ -220,6 +270,10 @@ class PrefixTokenCache:
         self.routed = 0
         # Prompts tokenized here because the route failed.
         self.route_failures = 0
+        # Tails (or missed prompts) encoded in parallel pieces, and those whose
+        # pieces did not span their text and were encoded in one call instead.
+        self.parallel_tails = 0
+        self.parallel_fallbacks = 0
         self._route: Callable[[str, str], list[int] | None] | None = None
 
     def set_route(self, route: Callable[[str, str], list[int] | None] | None) -> None:
@@ -289,26 +343,32 @@ class PrefixTokenCache:
         """One-line hit-rate and occupancy summary. Caller need not hold the lock."""
         total = self.hits + self.misses
         rate = self.hits / total if total else 0.0
-        return (
+        text = (
             f"{self.hits}/{total} hits ({rate:.1%}, {self.divergent_hits} divergent), "
             f"{self.resync_failures} resync fallbacks, {self.routed} routed, "
             f"{self.route_failures} route failures, "
             f"{len(self._entries)} entries, {self._total_chars} cached chars"
         )
+        if self._parallel_backend is not None:
+            text += (
+                f", {self.parallel_tails} parallel tails "
+                f"({self.parallel_fallbacks} single-call fallbacks)"
+            )
+        return text
 
     def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
         found = self._lookup(text)
         ids = None
         if found is not None:
             entry = found.entry
-            tail_ids, tail_offsets = self._tokenize(tokenizer, text[found.split_char :])
+            tail_ids, tail_offsets = self._tokenize_tail(tokenizer, text[found.split_char :])
             if self._resynced(entry, found.split_token, tail_ids) and self._aligned(
                 found, tail_ids, tail_offsets
             ):
                 ids = entry.ids[: found.split_token].tolist() + list(tail_ids)
                 base_token, base_char = found.split_token, found.split_char
         if ids is None:
-            tail_ids, tail_offsets = self._tokenize(tokenizer, text)
+            tail_ids, tail_offsets = self._tokenize_tail(tokenizer, text)
             ids, base_token, base_char = tail_ids, 0, 0
 
         # Where a prompt extending this one will be re-tokenized from.
@@ -352,6 +412,37 @@ class PrefixTokenCache:
     ) -> tuple[list[int], Sequence[tuple[int, int]]]:
         enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
         return enc["input_ids"], enc["offset_mapping"]
+
+    def _tokenize_tail(
+        self, tokenizer: OffsetTokenizer, text: str
+    ) -> tuple[list[int], Sequence[tuple[int, int]]]:
+        """``_tokenize``, through one GIL-releasing ``encode_batch`` over exact pieces when on.
+
+        The pieces' ids concatenate to the single call's ids, and their offsets,
+        shifted by each piece's start, are the single call's offsets.
+        """
+        backend = self._parallel_backend
+        if (
+            backend is None
+            or len(text) < 2 * PARALLEL_PIECE_CHARS
+            or getattr(tokenizer, "backend_tokenizer", None) is not backend
+            or not _backend_state_is_plain(tokenizer, backend)
+        ):
+            return self._tokenize(tokenizer, text)
+        with self._inflight_lock:
+            self._inflight += 1
+            inflight = self._inflight
+        try:
+            got = _encode_pieces(backend, text, max(1, PARALLEL_MAX_PIECES // inflight))
+        finally:
+            with self._inflight_lock:
+                self._inflight -= 1
+        with self._lock:
+            if got is None:
+                self.parallel_fallbacks += 1
+            else:
+                self.parallel_tails += 1
+        return self._tokenize(tokenizer, text) if got is None else got
 
     def _checkpoints(
         self,
@@ -410,9 +501,10 @@ class PrefixTokenCache:
 
         The entry with the longest re-tokenization prefix that ``text`` keeps
         wins. Without one, or when it leaves more than two checkpoint intervals
-        to re-tokenize, the entries ``text`` diverges from are also tried, each
-        split at the checkpoint one interval before its last checkpoint inside
-        the common prefix, and the latest split wins.
+        to re-tokenize, the ``DIVERGENT_CANDIDATES`` most recently added
+        entries of the bucket are also tried, each split at the checkpoint one
+        interval before its last checkpoint inside the common prefix, and the
+        latest split wins.
         """
         with self._lock:
             candidates = list(self._buckets.get(self._bucket_key(text), {}).items())
@@ -430,7 +522,7 @@ class PrefixTokenCache:
             ):
                 best = _Match(eid, entry, entry.split_token, entry.split_char, True)
         if best is None or self._leaves_long_tail(best, text):
-            for eid, entry in candidates:
+            for eid, entry in candidates[-DIVERGENT_CANDIDATES:]:
                 match = self._divergent_match(eid, entry, text)
                 if match is not None and (best is None or match.split_token > best.split_token):
                     best = match
@@ -541,6 +633,256 @@ def _first_of_char(offsets: Sequence[tuple[int, int]], index: int) -> int:
     return index
 
 
+def _is_cjk(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x2E80 <= o <= 0x9FFF
+        or 0xF900 <= o <= 0xFAFF
+        or 0xFE30 <= o <= 0xFE4F
+        or 0xFF00 <= o <= 0xFFEF
+        or o >= 0x20000
+    )
+
+
+def _is_exact_cut(text: str, cut: int) -> bool:
+    """Whether ``ids(text) == ids(text[:cut]) + ids(text[cut:])`` for a gated tokenizer."""
+    if cut <= 0 or cut >= len(text) or text[cut] != " ":
+        return False
+    prev = text[cut - 1]
+    return not (
+        prev.isspace()
+        or prev in "\u200b\u2060\ufeff"
+        or unicodedata.category(prev)[0] == "N"
+        or _is_cjk(prev)
+    )
+
+
+def _piece_cuts(text: str, n_pieces: int) -> list[int]:
+    """Exact cuts splitting ``text`` into at most ``n_pieces`` pieces of >= PARALLEL_PIECE_CHARS.
+
+    Each cut is the first ``_is_exact_cut`` point at or after the nominal cut,
+    looking PARALLEL_CUT_SEARCH chars ahead; if a window has none, the piece
+    grows into the next window. The last piece is also >= PARALLEL_PIECE_CHARS.
+    """
+    n = len(text)
+    if n_pieces <= 1 or n < 2 * PARALLEL_PIECE_CHARS:
+        return []
+    size = max(PARALLEL_PIECE_CHARS, -(-n // n_pieces))
+    last = n - PARALLEL_PIECE_CHARS  # a cut may lie at most here
+    cuts: list[int] = []
+    lo = size
+    while len(cuts) < n_pieces - 1 and lo <= last:
+        hi = min(lo + PARALLEL_CUT_SEARCH, last)
+        c = text.find(" ", lo, hi + 1)
+        while c != -1 and not _is_exact_cut(text, c):
+            c = text.find(" ", c + 1, hi + 1)
+        if c == -1:
+            lo = hi + 1
+            continue
+        cuts.append(c)
+        lo = c + size
+    return cuts
+
+
+class _PieceOffsets:
+    """Offsets of concatenated piece encodings, read lazily through ``token_to_chars``.
+
+    Indexing (int or slice) returns the same ``(start, end)`` tuples, in chars
+    of the whole text, as the single call's ``offset_mapping``.
+    """
+
+    __slots__ = ("_encs", "_char_starts", "_tok_starts", "_n")
+
+    def __init__(self, encs: Sequence, char_starts: Sequence[int], lengths: Sequence[int]):
+        self._encs = encs
+        self._char_starts = char_starts
+        tok_starts = []
+        n = 0
+        for length in lengths:
+            tok_starts.append(n)
+            n += length
+        self._tok_starts = tok_starts
+        self._n = n
+
+    def __len__(self) -> int:
+        return self._n
+
+    def _at(self, i: int) -> tuple[int, int]:
+        p = bisect.bisect_right(self._tok_starts, i) - 1
+        start, end = self._encs[p].token_to_chars(i - self._tok_starts[p])
+        base = self._char_starts[p]
+        return (base + start, base + end)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self._at(j) for j in range(*i.indices(self._n))]
+        if i < 0:
+            i += self._n
+        if not 0 <= i < self._n:
+            raise IndexError("offset index out of range")
+        return self._at(i)
+
+
+def _encode_pieces(
+    backend: object, text: str, n_pieces: int
+) -> tuple[list[int], _PieceOffsets] | None:
+    """Ids and lazy offsets of ``text`` from one ``encode_batch`` over exact pieces.
+
+    None when a piece's encoding does not span exactly its piece (the caller
+    then makes the single call).
+    """
+    cuts = _piece_cuts(text, n_pieces)
+    starts = [0, *cuts]
+    ends = [*cuts, len(text)]
+    pieces = [text[a:b] for a, b in zip(starts, ends)]
+    encs = backend.encode_batch(pieces, add_special_tokens=False)
+    ids: list[int] = []
+    lengths = []
+    for enc, piece in zip(encs, pieces):
+        n = len(enc)
+        first = enc.token_to_chars(0) if n else None
+        end = enc.token_to_chars(n - 1) if n else None
+        if first is None or end is None or first[0] != 0 or end[1] != len(piece):
+            return None
+        ids.extend(enc.ids)
+        lengths.append(n)
+    return ids, _PieceOffsets(encs, starts, lengths)
+
+
+def _backend_state_is_plain(tokenizer: object, backend: object) -> bool:
+    """Whether ``encode_batch`` sees the state the tokenizer call would reset it to.
+
+    ``encode_batch`` skips the HF call's truncation/padding/special-token reset.
+    """
+    return (
+        backend.truncation is None
+        and backend.padding is None
+        and not getattr(backend, "encode_special_tokens", False)
+        and not getattr(tokenizer, "split_special_tokens", False)
+    )
+
+
+def _space_cut_gate(tokenizer: object) -> tuple[bool, str]:
+    """Whether a U+0020 cut (see ``_is_exact_cut``) is exact for ``tokenizer``, and why.
+
+    Requires, from the backend's serialized form: no normalizer (or an empty
+    Sequence, or NFC, which never composes across U+0020); a pre-tokenizer
+    ``Sequence[Split(Isolated) for a pattern set in _CUT_SAFE_SPLIT_SEQUENCES,
+    ByteLevel(add_prefix_space=False, use_regex=False)]``; a BPE model without
+    dropout; a post-processor that keeps untrimmed offsets; and added tokens
+    with no whitespace and no strip or single-word flags. Then checks a probe
+    text empirically. Anything else keeps the cut off.
+    """
+    try:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None:
+            return False, "no backend tokenizer"
+        spec = json.loads(backend.to_str())
+        norm = spec.get("normalizer")
+        if norm is not None and not (
+            norm.get("type") == "NFC"
+            or (norm.get("type") == "Sequence" and not norm.get("normalizers"))
+        ):
+            return False, f"normalizer {norm.get('type')}"
+        pre = spec.get("pre_tokenizer") or {}
+        steps = pre.get("pretokenizers") or []
+        if pre.get("type") != "Sequence" or len(steps) < 2:
+            return False, f"pre_tokenizer {pre.get('type')}"
+        *splits, last = steps
+        if not (
+            last.get("type") == "ByteLevel"
+            and last.get("add_prefix_space") is False
+            and last.get("use_regex") is False
+        ):
+            return False, "pre_tokenizer does not end in ByteLevel without regex/prefix space"
+        patterns = []
+        for split in splits:
+            if (
+                split.get("type") != "Split"
+                or split.get("behavior") != "Isolated"
+                or split.get("invert")
+                or "Regex" not in (split.get("pattern") or {})
+            ):
+                return False, f"pre_tokenizer step {split.get('type')}"
+            patterns.append(split["pattern"]["Regex"])
+        if tuple(patterns) not in _CUT_SAFE_SPLIT_SEQUENCES:
+            return False, "split patterns not known to be cut-safe"
+        model = spec.get("model") or {}
+        if model.get("type") != "BPE" or model.get("dropout"):
+            return False, f"model {model.get('type')} dropout {model.get('dropout')}"
+        post = spec.get("post_processor")
+        if post is not None:
+            kind = post.get("type")
+            if kind == "ByteLevel":
+                if post.get("trim_offsets"):
+                    return False, "post_processor trims offsets"
+            elif kind != "TemplateProcessing":
+                return False, f"post_processor {kind}"
+        for added in spec.get("added_tokens") or []:
+            content = added.get("content", "")
+            if any(c.isspace() for c in content) or (
+                added.get("lstrip") or added.get("rstrip") or added.get("single_word")
+            ):
+                return False, f"added token {content!r} may straddle a cut"
+        # Empirical probe: contiguous offsets, and the split identity at every
+        # qualifying cut.
+        probe = _GATE_PROBE
+        enc = tokenizer(probe, add_special_tokens=False, return_offsets_mapping=True)
+        ids, offsets = list(enc["input_ids"]), list(enc["offset_mapping"])
+        ascii_offsets = [o for o in offsets if o[1] <= 33]  # probe[:33] is ASCII
+        if not ascii_offsets or ascii_offsets[0][0] != 0:
+            return False, "probe offsets do not start at 0"
+        for a, b in zip(ascii_offsets, ascii_offsets[1:]):
+            if a[1] != b[0]:
+                return False, "probe offsets are not contiguous"
+        starts = {o[0] for o in offsets}
+        for cut in range(1, len(probe)):
+            if not _is_exact_cut(probe, cut):
+                continue
+            left = tokenizer(probe[:cut], add_special_tokens=False)["input_ids"]
+            right = tokenizer(probe[cut:], add_special_tokens=False)["input_ids"]
+            if list(left) + list(right) != ids:
+                return False, f"probe split at {cut} is not exact"
+            if cut not in starts:
+                return False, f"probe cut {cut} is not a token start"
+        return True, "byte-level BPE with cut-safe split patterns"
+    except Exception as e:  # noqa: BLE001 - any doubt keeps the cut off
+        return False, f"gate error {e!r}"
+
+
+def _parallel_tail_gate(tokenizer: object) -> tuple[object | None, str]:
+    """The backend to encode pieces with, or None, and why.
+
+    Requires ``_space_cut_gate`` (so the cut rule is exact), the backend's
+    ``encode_batch``, and an empirical probe against the single call, ids and
+    every offset.
+    """
+    exact, why = _space_cut_gate(tokenizer)
+    if not exact:
+        return None, why
+    try:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None or not hasattr(backend, "encode_batch"):
+            return None, "no backend encode_batch"
+        if not _backend_state_is_plain(tokenizer, backend):
+            return None, "backend truncation/padding/special-token state set"
+        unit = _GATE_PROBE + ". "
+        probe = unit * (6 * PARALLEL_PIECE_CHARS // len(unit) + 1)
+        enc = tokenizer(probe, add_special_tokens=False, return_offsets_mapping=True)
+        ref_ids, ref_offsets = list(enc["input_ids"]), [tuple(o) for o in enc["offset_mapping"]]
+        got = _encode_pieces(backend, probe, 4)
+        if got is None:
+            return None, "probe pieces do not span their text"
+        ids, offsets = got
+        if ids != ref_ids:
+            return None, "probe piece ids differ from the single call"
+        if list(offsets[0:]) != ref_offsets:
+            return None, "probe piece offsets differ from the single call"
+        return backend, "encode_batch over exact pieces matches the single call"
+    except Exception as e:  # noqa: BLE001 - any doubt keeps the single call
+        return None, f"probe failed ({e!r})"
+
+
 def _splices_wrongly(tokenizer: OffsetTokenizer, config: PrefixTokenCacheConfig) -> bool:
     """Whether a tail the cache would accept at the seam can differ from full tokenization.
 
@@ -593,5 +935,9 @@ def create_prefix_token_cache(tokenizer: object) -> PrefixTokenCache | None:
             "the whole prompt; disabling the prefix token cache."
         )
         return None
-    logger.info(f"Prefix token cache enabled: {config}")
-    return PrefixTokenCache(config)
+    parallel_backend, why = _parallel_tail_gate(tokenizer)
+    logger.info(
+        f"Prefix token cache enabled: {config}; parallel tail tokenization "
+        f"{'on' if parallel_backend is not None else 'off'} ({why})"
+    )
+    return PrefixTokenCache(config, parallel_backend=parallel_backend)
