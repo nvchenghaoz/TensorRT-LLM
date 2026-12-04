@@ -1039,6 +1039,71 @@ def test_allreduce_lamport_mixed_dtype(mpi_pool_executor: MPIPoolExecutor,
 
 
 @torch.inference_mode()
+def run_oneshot_plain_exact_single_rank(tensor_parallel_size: int) -> bool:
+    """Plain ONESHOT all-reduce over token counts that select every CTA split.
+
+    Without cluster launch (SM120/SM121) the launcher splits a token over up
+    to 4 CTAs (whole warps each) while every token keeps its own CTAs in one
+    wave, so these token counts cover every split k from 4 down to 1 on up to
+    188 SMs. On a PCIe group
+    the explicit ONESHOT runs the custom kernel over peer-to-peer. Small
+    integers sum exactly, so the output must equal the reference bit for bit.
+    """
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(world_size=tensor_parallel_size,
+                      tp_size=tensor_parallel_size,
+                      rank=rank)
+    allreduce = AllReduce(mapping,
+                          strategy=AllReduceStrategy.ONESHOT,
+                          dtype=torch.bfloat16)
+    try:
+        for hidden_size in (4096, 5120, 7168):
+            for tokens in (1, 3, 8, 47, 62, 63, 94, 95, 128):
+                gen = torch.Generator(device="cuda").manual_seed(tokens +
+                                                                 hidden_size)
+                parts = torch.randint(-8,
+                                      9,
+                                      (tensor_parallel_size, tokens,
+                                       hidden_size),
+                                      generator=gen,
+                                      device="cuda").to(torch.bfloat16)
+                output = allreduce(parts[rank].contiguous())
+                torch.testing.assert_close(
+                    output.float(),
+                    parts.float().sum(dim=0),
+                    rtol=0,
+                    atol=0,
+                    msg=lambda m: f"{tokens}x{hidden_size}: {m}")
+    except Exception:
+        traceback.print_exc()
+        raise
+    return True
+
+
+@pytest.mark.timeout(300, method="thread")
+@pytest.mark.parametrize("mpi_pool_executor", [
+    pytest.param(2,
+                 marks=pytest.mark.skipif(torch.cuda.device_count() < 2,
+                                          reason="Requires at least 2 GPUs")),
+    pytest.param(4,
+                 marks=pytest.mark.skipif(torch.cuda.device_count() < 4,
+                                          reason="Requires at least 4 GPUs")),
+],
+                         ids=["tp2", "tp4"],
+                         indirect=True)
+def test_allreduce_oneshot_plain_exact(
+        mpi_pool_executor: MPIPoolExecutor) -> None:
+    tensor_parallel_size = mpi_pool_executor.num_workers
+    results = mpi_pool_executor.map(
+        run_oneshot_plain_exact_single_rank,
+        *zip(*[(tensor_parallel_size, )] * tensor_parallel_size),
+    )
+    for r in results:
+        assert r is True
+
+
+@torch.inference_mode()
 def run_minimax_rms_odd_tokens_single_rank(tensor_parallel_size: int) -> bool:
     """One-token MiniMax reduce-RMS calls on one mapping.
 
