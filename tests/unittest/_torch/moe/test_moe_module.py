@@ -1840,6 +1840,62 @@ def test_dsv4_fused_route_quant_matches_separate_launches(moe_backend, seq_len):
         torch.testing.assert_close(fused_rows[1], separate_rows[1], atol=0, rtol=0)
 
 
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103, 120, 121), reason="CUTLASS MXFP4 x MXFP8 needs SM100/SM120"
+)
+@pytest.mark.parametrize("seq_len", [7, 300])
+def test_cutlass_w4a8_mxfp4_mxfp8_bf16_input_quantized_in_kernel(seq_len):
+    """BF16 activations handed to ``fused_moe`` with MXFP4 weights and MXFP8 activation scaling are
+    MXFP8-quantized inside the row expansion, bitwise as the standalone ``mxfp8_quantize``."""
+    moe_backend = MoeBackendType.CUTLASS
+    model = MoeModelConfig(num_experts=32, top_k=4, hidden_size=1024, intermediate_size=512)
+    dtype = torch.bfloat16
+    skip_reason = should_skip_cutlass(moe_backend, quant_algo=QuantAlgo.W4A8_MXFP4_MXFP8, model_config=model)
+    if skip_reason:
+        pytest.skip(skip_reason)
+    torch.manual_seed(5)
+    routing_method = RenormalizeMoeRoutingMethod(top_k=model.top_k)
+    x = torch.randn((seq_len, model.hidden_size), dtype=dtype, device="cuda")
+    router_logits = torch.randn((seq_len, model.num_experts), dtype=torch.float32, device="cuda")
+    quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+        QuantAlgo.W4A8_MXFP4_MXFP8, x, moe_backend
+    )
+    quant_kwargs.pop("ref_cls", None)
+    quantize_util = quantize_util_cls(
+        num_experts=model.num_experts,
+        dtype=dtype,
+        intermediate_size=model.intermediate_size,
+        hidden_size=model.hidden_size,
+        quant_config=quant_config,
+    )
+    model_cfg = _create_model_config(
+        num_experts=model.num_experts,
+        hidden_size=model.hidden_size,
+        intermediate_size=model.intermediate_size,
+        dtype=dtype,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, moe_tp_size=1, moe_ep_size=1),
+        quant_config=quant_config,
+        moe_backend=moe_backend.value,
+        max_num_tokens=512,
+    )
+    with create_moe(routing_method=routing_method, model_config=model_cfg) as fused_moe:
+        fused_moe.create_weights()
+        fused_moe.load_weights([quantize_util.create_weights(**quant_kwargs)])
+        fused_moe.post_load_weights()
+        fused_moe.cuda()
+        backend = fused_moe.backend
+
+        def forward():
+            return fused_moe.forward(x, router_logits, all_rank_num_tokens=[seq_len])
+
+        with torch.inference_mode():
+            reference = forward()  # standalone mxfp8_quantize, FP8 rows + scales into fused_moe
+            # Hand the BF16 rows through unquantized: fused_moe quantizes them in its row expansion.
+            backend.quantize_input = lambda x, post_quant_comm=True, **kwargs: (x, None)
+            in_kernel = forward()
+    torch.testing.assert_close(in_kernel, reference, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("seq_len", [5, 64])
 def test_dspark_draft_fused_route_quant_matches_separate_launches(seq_len, monkeypatch):
     """The DSpark draft bank (top-3 of 128, bias-selected) on TRTLLM-Gen MXFP4 x MXFP8 routes and
