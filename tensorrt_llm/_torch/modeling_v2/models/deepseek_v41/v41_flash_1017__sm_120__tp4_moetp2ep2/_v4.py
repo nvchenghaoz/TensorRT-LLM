@@ -1862,8 +1862,8 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
 #           expert runs as a block split over the ranks of its column shard (``ops/fp8_shared_decode``).
 #   9..128  the czie routed MoE with its router and shared-expert slice (``ops/moe/decode``, ``router``,
 #           ``shared_tp``): one FP32 partial per rank.
-#   T * top_k > 2048 (prefill)  the czie grouped MXFP4 prefill kernels (``ops/moe/prefill``).
-# Everything else runs the routed experts' CUTLASS backend as before.
+# Everything else, prefill included, runs the routed experts' CUTLASS backend as before (cz-inference-engine's grouped
+# MXFP4 prefill kernels measured slower than it here: c64 TTFT 3,988 -> 5,230 ms).
 DSV4_FUSED_ROUTER_ROUTE_MAX_M = 2
 SHARED_DECODE_SPLIT_MAX_TOKENS = 8
 _CZIE_DECODE_MIN_T = 9
@@ -2243,19 +2243,15 @@ class DeepseekV4MoE(nn.Module):
             and se.down_proj.has_fp8_block_scales
         )
 
-    def prepare_sm120_ports(self, decode_sizes, warm_prefill: bool) -> bool:
-        """Build and warm this layer's SM120 ports from its loaded weights.
+    def prepare_sm120_ports(self, decode_sizes) -> None:
+        """Build and warm this layer's SM120 decode ports from its loaded weights.
 
         Eager, after every weight transform and before the KV-cache budget and any CUDA-graph capture.
-        ``decode_sizes``: the CUDA-graph batch sizes to warm the 9..128 decode MoE at. ``warm_prefill``:
-        compile the prefill kernels (they are shared by every layer). Returns whether prefill was warmed.
+        ``decode_sizes``: the CUDA-graph batch sizes to warm the 9..128 decode MoE at.
         """
-        from .ops.moe import prefill as czp
-        from .ops.moe import weights as czw
-
         self._fi_decode = self._shared_decode_split = self._czie = self._linear_shared = None
         if torch.cuda.is_current_stream_capturing() or not self._ports_apply():
-            return False
+            return
         backend = self._w4a8_backend()
         backend.transform_weights()
         se = self.shared_experts
@@ -2270,20 +2266,13 @@ class DeepseekV4MoE(nn.Module):
             logger.info_once(
                 f"DeepseekV4MoE SM120 ports off: {reason}", key="dsv41_sm120_moe_ports_off"
             )
-            return False
-        # Prefill: views of the backend's weights and swizzled scales (no copies) + TMA descriptors.
-        czw.invalidate(backend)
-        warmed = False
-        if czp.prepare_routed_moe_prefill(self.experts) is not None and warm_prefill:
-            czp.warmup_routed_moe_prefill(self.experts)
-            warmed = True
+            return
         self._prepare_fi_decode(backend, limit)
         self._prepare_shared_decode_split()
         self._prepare_czie_decode(backend, limit, decode_sizes)
         from .ops.linear.api import build_shared_expert
 
         self._linear_shared = build_shared_expert(se)
-        return warmed
 
     @staticmethod
     def _fi_decode_layer_reason(backend) -> str:
@@ -2596,25 +2585,6 @@ class DeepseekV4MoE(nn.Module):
         # MoE.forward -> _maybe_get_perfect_router_logits), so we don't need to
         # do the substitution here. Replacing router_logits in this wrapper
         # would duplicate the work and use the wrong ep_rank/routing_method.
-
-        if (
-            self._czie is not None
-            and not use_dp_padding
-            and isinstance(router_logits, torch.Tensor)
-            and self._decode_input(
-                hidden_states, hidden_states_fp4, do_finalize, image_mask, 1, hidden_states.shape[0]
-            )
-        ):
-            # Prefill-sized calls (T * top_k > 2048) on the czie grouped MXFP4 kernels; None keeps CUTLASS.
-            from .ops.moe.prefill import routed_moe_prefill
-
-            if moe_hooks is not None:
-                moe_hooks.run_post_routing()
-            routed_output = routed_moe_prefill(
-                self.experts, hidden_states, router_logits, input_ids
-            )
-            if routed_output is not None:
-                return routed_output
 
         routed_output = self.experts(
             hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states,

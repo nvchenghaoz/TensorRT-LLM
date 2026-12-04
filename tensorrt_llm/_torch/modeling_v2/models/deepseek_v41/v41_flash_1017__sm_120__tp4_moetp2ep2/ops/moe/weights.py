@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Load-time views of the routed experts and the shared expert for the czie-ported MoE kernels of this package
-(decode: ``RoutedExpertWeights``; prefill: ``MoeFp4Weights``; shared expert: ``SharedTPWeights``).
+(routed experts: ``RoutedExpertWeights``; shared expert: ``SharedTPWeights``).
 
 The routed-expert operands are views of TensorRT-LLM's own storage, weights AND scales: the ports allocate no
 device memory for them. (The first port kept a raw ``[E, N, K/32]`` copy of the expert scales, 101.25 MiB per MoE
@@ -25,10 +25,9 @@ TensorRT-LLM's W4A8 MXFP4 x MXFP8 CUTLASS layer (``W4A8MXFP4MXFP8CutlassFusedMoE
   128..255, ...). The loader pads the weights to rows % 128 == 0 and K % 128 == 0 (``weight_alignment`` 128), so
   there are no padding bytes in practice (this target: 2I = 2304, H/32 = 160; H = 5120, I/32 = 36).
 
-The kernels address those bytes directly: ``helpers.sf_off`` / ``helpers.sf_kstep`` (Triton decode and prefill) and
-``sf128x4Word`` in ``csrc/czieMoeMxPrefill.cu`` (native prefill). Because a row tile is contiguous, rows
-``[r0, r1)`` of an expert with ``r0 % 128 == 0`` are themselves the 128x4 block of those rows: the w3 / w1 scale
-operands are plain slices of the fused block (``scale_rows``).
+The kernels address those bytes directly (``helpers.sf_off`` / ``helpers.sf_kstep``). Because a row tile is
+contiguous, rows ``[r0, r1)`` of an expert with ``r0 % 128 == 0`` are themselves the 128x4 block of those rows:
+the w3 / w1 scale operands are plain slices of the fused block (``scale_rows``).
 
 Scale operands of the routed-MoE kernels: either *swizzled* uint8 ``[E, B]`` (2-D; B = round_up(N, 128) *
 round_up(K/32, 4) bytes per expert block, ``stride(0)`` = the expert stride in bytes; what the model passes) or
@@ -251,97 +250,6 @@ class RoutedExpertWeights:
             d = TensorDescriptor.from_tensor(w.reshape(e * rows, kh), [bn, bk // 2])
             self._desc[key] = d
         return d
-
-
-# ---- routed experts, prefill -----------------------------------------------------------------------------
-
-_PREFILL_ATTR = "_czie_moe_fp4_weights"
-
-
-@dataclass(frozen=True)
-class MoeFp4Weights:
-    """One layer's routed experts as the prefill kernels (prefill_mx, prefill_native) take them: views only.
-
-    w1 / w3 uint8 [E, I, H/2] and w2 uint8 [E, H, I/2] are views of the module's weight storage (w1 / w3 row slices
-    of ``w3_w1_weight``: not contiguous, expert stride 2I rows). s1 / s3 swizzled uint8 [E, I * H/32] are row-tile
-    slices of ``s13`` = ``w3_w1_weight_scale`` as swizzled [E, 2I * H/32] (expert stride 2I * H/32 bytes); s2 =
-    ``w2_weight_scale`` as swizzled [E, H * I/32]. ``e0`` = first global expert id of this rank (``slot_start``),
-    ``n_local`` = E. The pointers are static for the module's life, which the native kernels' TMA descriptor cache
-    relies on."""
-
-    w1: torch.Tensor
-    w3: torch.Tensor
-    w2: torch.Tensor
-    s1: torch.Tensor
-    s3: torch.Tensor
-    s2: torch.Tensor
-    s13: torch.Tensor
-    e0: int
-    n_local: int
-    inter: int
-    hidden: int
-    src_key: tuple
-
-
-def _src_key(module) -> tuple:
-    return (
-        module.w3_w1_weight.data_ptr(),
-        module.w2_weight.data_ptr(),
-        module.w3_w1_weight_scale.data_ptr(),
-        module.w2_weight_scale.data_ptr(),
-    )
-
-
-def build_moe_fp4_weights(module) -> MoeFp4Weights:
-    """The prefill views of a W4A8 MXFP4 x MXFP8 CUTLASS MoE leaf (``module``: the object owning ``w3_w1_weight`` &
-    co, i.e. ``ConfigurableMoE.backend``). No device memory. Not cached: use ``moe_fp4_weights``."""
-    e = int(module.expert_size_per_partition)
-    inter = int(module.intermediate_size_per_partition)
-    hidden = int(module.hidden_size)
-    w13 = module.w3_w1_weight.view(torch.uint8)
-    w2 = module.w2_weight.view(torch.uint8)
-    assert w13.shape == (e, 2 * inter, hidden // 2), (tuple(w13.shape), e, inter, hidden)
-    assert w2.shape == (e, hidden, inter // 2), (tuple(w2.shape), e, inter, hidden)
-    assert hidden % 128 == 0 and inter % 128 == 0, (
-        hidden,
-        inter,
-    )  # w1 / w3 scale rows start on a row tile
-    s13 = swizzled_scales(module.w3_w1_weight_scale, e, 2 * inter, hidden // 32)
-    s2 = swizzled_scales(module.w2_weight_scale, e, hidden, inter // 32)
-    return MoeFp4Weights(
-        w1=w13[:, inter:],
-        w3=w13[:, :inter],
-        w2=w2,
-        s1=scale_rows(s13, inter, 2 * inter, hidden // 32),
-        s3=scale_rows(s13, 0, inter, hidden // 32),
-        s2=s2,
-        s13=s13,
-        e0=int(module.slot_start),
-        n_local=e,
-        inter=inter,
-        hidden=hidden,
-        src_key=_src_key(module),
-    )
-
-
-def moe_fp4_weights(module, create: bool = True) -> Optional[MoeFp4Weights]:
-    """The layer's cached ``MoeFp4Weights`` (built on first use when ``create``; views only, so building is legal
-    at any time, also while capturing). None when absent and not creatable, or stale (the module's storage
-    moved) and not creatable."""
-    cached = getattr(module, _PREFILL_ATTR, None)
-    if cached is not None and cached.src_key == _src_key(module):
-        return cached
-    if not create:
-        return None
-    built = build_moe_fp4_weights(module)
-    setattr(module, _PREFILL_ATTR, built)
-    return built
-
-
-def invalidate(module) -> None:
-    """Drop the cached prefill views (call after any in-place weight / scale update of the layer)."""
-    if hasattr(module, _PREFILL_ATTR):
-        delattr(module, _PREFILL_ATTR)
 
 
 # ---- shared expert ---------------------------------------------------------------------------------------

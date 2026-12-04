@@ -10,8 +10,6 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 
-from .ops.moe import prefill_fakes  # noqa: F401  (czie_moe_mx_* fakes)
-
 _NS = namespace_of(__name__)
 
 

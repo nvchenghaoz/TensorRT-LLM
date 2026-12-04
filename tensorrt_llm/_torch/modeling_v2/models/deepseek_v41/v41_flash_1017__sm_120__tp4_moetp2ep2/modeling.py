@@ -4260,10 +4260,9 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
             for layer in self._post_load_decoder_layers()
             if isinstance(getattr(layer, "mlp", None), DeepseekV4MoE)
         ]
-        warmed = False
         with torch.inference_mode():
             for moe in moes:
-                warmed = moe.prepare_sm120_ports(decode_sizes, warm_prefill=not warmed) or warmed
+                moe.prepare_sm120_ports(decode_sizes)
         if moes:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
