@@ -1956,6 +1956,61 @@ class DeepseekV41Attention(nn.Module):
             and self._rope_tables_match()
         )
 
+    def _project_output_sm120_prefill(self, output, positions) -> torch.Tensor | None:
+        """O-A then O-B of rows off the decode routes on SM120 (prefill); None when not applicable.
+
+        The shared route runs ``mla_rope_inplace`` (inverse RoPE, in place) and then the 1x128
+        UE8M0 quantization + permute ahead of the grouped block-128 FP8 BMM. Here one Triton launch
+        does both (``attention/prefill_wo_quant``, the same FP8 bytes and scale words without
+        writing the rotated BF16 back), and the BMM writes into the latent view directly when its
+        TMA store can (else through a temporary, as the shared route always does). Bitwise equal to
+        the shared route.
+        """
+        from tensorrt_llm._torch.attention.mla import _is_cute_dsl_fp8_bmm_available
+        from tensorrt_llm._utils import is_sm_120f
+
+        from .attention import prefill_wo_quant
+
+        rows = output.shape[0]
+        if not (
+            rows > 0
+            and positions is not None
+            and positions.numel() == rows
+            and self.o_a_proj.dtype == torch.float8_e4m3fn
+            and self.o_a_proj_scale is not None
+            and not self.inverse_rotary_emb.is_neox
+            and not _is_cute_dsl_fp8_bmm_available()
+            and is_sm_120f()
+        ):
+            return None
+        o3 = output.reshape(rows, self.num_heads_tp, -1)
+        cos_sin = self.inverse_rotary_emb.rotary_cos_sin
+        if not prefill_wo_quant.supports(
+            o3, cos_sin, self.n_local_groups, self.qk_nope_head_dim, self.qk_rope_head_dim
+        ):
+            return None
+        values, scales = prefill_wo_quant.inv_rope_quant_permute102(
+            o3,
+            positions.reshape(-1),
+            cos_sin,
+            self.n_local_groups,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+        )
+        o_lora = output.new_empty((rows, self.n_local_groups, self.o_lora_rank))
+        latent = o_lora.transpose(0, 1)
+        if prefill_wo_quant.bmm_out_direct_ok(latent):
+            torch.ops.trtllm.fp8_block_scaling_bmm_out(
+                values, self.o_a_proj, scales, self.o_a_proj_scale, latent
+            )
+        else:
+            staged = torch.empty_like(latent)
+            torch.ops.trtllm.fp8_block_scaling_bmm_out(
+                values, self.o_a_proj, scales, self.o_a_proj_scale, staged
+            )
+            latent.copy_(staged)
+        return self._o_b(o_lora.flatten(1))
+
     def _project_output_small_m(
         self, output, positions, rotated_back: bool = False
     ) -> torch.Tensor | None:
@@ -2167,6 +2222,8 @@ class DeepseekV41Attention(nn.Module):
                 projected = self._project_output_small_m(output, positions)
             if projected is None:
                 projected = self._project_output_mxfp8(output, positions)
+            if projected is None:
+                projected = self._project_output_sm120_prefill(output, positions)
             if projected is not None:
                 return projected
             # Preserve the existing inverse-RoPE/quantization/BMM path when
