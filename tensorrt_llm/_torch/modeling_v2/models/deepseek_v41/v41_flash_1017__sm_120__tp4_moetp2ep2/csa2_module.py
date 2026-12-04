@@ -3,8 +3,9 @@
 """CSA2 attention module for integration into the causal encoder/decoder.
 
 A copy of the shared ``tensorrt_llm/_torch/attention/backends/sparse/csa2/module.py`` with
-absolute imports. Candidate consumers (Reindex layers with a candidate source) get this
-ModelCore's ``CandidateConsumerIndexer`` instead of the shared SM100-only requirement.
+absolute imports. Every Full / Reindex layer gets this ModelCore's ``Sm120Indexer``: the
+row-parallel SM120 decode indexer, and candidate consumers (Reindex layers with a candidate source)
+on the dense SM120 path instead of the shared SM100-only requirement.
 
 On SM120 the shared module's small-M hooks (``_lowm_projects_qkv``, ``_project_query_latent``,
 ``_project_output_small_m``, ``_project_index_weights``) find no kernel: the shared low-M GEMMs
@@ -310,12 +311,13 @@ class DeepseekV41Attention(nn.Module):
             # formats are fixed and never requantized.
             kv_cache_dtype=kv_cache_dtype,
         )
-        if self.layer.consumes_candidates:
-            # The shared indexer scores candidate consumers with DeepGEMM's sparse MQA logits,
-            # which are SM100-family only; this ModelCore scores them with the dense SM120 path.
-            from .csa2_indexer import CandidateConsumerIndexer
+        if self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX):
+            # This ModelCore's indexer (csa2_indexer.py): the row-parallel SM120 decode on every
+            # indexer layer, and candidate consumers on the dense SM120 path (the shared indexer
+            # scores them with DeepGEMM's sparse MQA logits, which are SM100-family only).
+            from .csa2_indexer import Sm120Indexer
 
-            self.backend.indexer = CandidateConsumerIndexer(
+            self.backend.indexer = Sm120Indexer(
                 layout, layer_idx, index_heads, index_head_dim, options=sparse_params
             )
         from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2FlashMLA

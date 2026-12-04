@@ -1,28 +1,49 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CSA2 candidate consumers on SM120: dense scores of the shared prefix, then the candidates.
+"""This ModelCore's CSA2 indexer on SM120: row-parallel decode, and dense candidate consumers.
 
-A candidate consumer (a Reindex layer with a candidate source, layer 24 of the 1017
-checkpoint) selects its keys among the candidate positions its source (layer 20)
-published. The shared ``CSA2Indexer`` scores only those candidates with DeepGEMM's
-sparse MQA logits, which are SM100-family only. This indexer scores a consumer's rows
-the way its source's rows are scored on SM120: each prepared packed group gathers the
-rows' compressed prefixes of the shared key cache and runs the dense FP4 MQA logits.
-It then reads each row's candidate columns and selects among them with the shared
-mapped selection, so the selected positions follow the shared consumer contract.
+Row-parallel decode. On SM120 the shared indexer scores decode rows as packed groups (there is no
+native paged decode scoring): each rank gathers every decode row's compressed prefix at the full
+decode width and runs the dense FP4 MQA logits over all of them, although the index queries,
+head weights and keys are replicated on every attention-TP rank. For generation-only batches of
+``ROWPAR_MIN_ROWS..ROWPAR_MAX_ROWS`` rows with attention TP > 1, this indexer instead splits the
+rows across the TP group (``ops/indexer/rowpar.py``): each rank scores its rows straight from the
+paged index keys (``ops/indexer/scores.py``, FP32 scores as the dense path computes them), selects
+them with the shared exact decode Top-K and finalize, and the ranks all-gather the int32
+selections. Every indexer layer of the forward takes the same route (the gate depends on the batch
+geometry and the process only). The candidate source publishes candidates for its own rows only;
+its consumers, on the same rank and with the same split, read only those rows.
+
+Candidate consumers otherwise (a Reindex layer with a candidate source, layer 24 of the 1017
+checkpoint, selects its keys among the candidate positions its source, layer 20, published). The
+shared ``CSA2Indexer`` scores only those candidates with DeepGEMM's sparse MQA logits, which are
+SM100-family only. This indexer scores a consumer's rows the way its source's rows are scored on
+SM120: each prepared packed group gathers the rows' compressed prefixes of the shared key cache and
+runs the dense FP4 MQA logits. It then reads each row's candidate columns and selects among them
+with the shared mapped selection, so the selected positions follow the shared consumer contract.
 """
 
 from __future__ import annotations
 
+from typing import Callable, Optional
+
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
-from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import mask_packed_logits_
+from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
+    finalize_selection_,
+    mask_packed_logits_,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
     CSA2IndexerGroup,
     CSA2TrtllmMetadata,
 )
+from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import INDEX_PAGE_ROWS
 from tensorrt_llm._torch.distributed.ops import allgather
+from tensorrt_llm._torch.modules.top_k import TopKImplementation
+
+from .ops.indexer import rowpar as _rowpar
+from .ops.indexer import scores as _rowpar_scores
 
 
 def candidate_logits(
@@ -40,8 +61,64 @@ def candidate_logits(
     return scores.masked_fill(~usable, -torch.inf).contiguous()
 
 
-class CandidateConsumerIndexer(CSA2Indexer):
-    """``CSA2Indexer`` whose candidate consumers use the dense SM120 MQA logits."""
+# Decode batches the row-parallel route serves (the c16 .. c128 decode graphs), the recipe's row-split
+# range. Smaller and larger batches keep the dense path.
+ROWPAR_MIN_ROWS = 9
+ROWPAR_MAX_ROWS = 128
+
+# metadata attribute: {candidate source layer: its row-sharded publication tensor of this forward}
+_ROW_SHARDED = "_dsv41_rowpar_sharded_candidates"
+
+# (device, kind, size) -> (constant tensor, created while capturing)
+_RETAINED: dict = {}
+
+
+def _retained(
+    device: torch.device,
+    kind: str,
+    size: int,
+    dtype: torch.dtype,
+    fill: Callable[[torch.Tensor], None],
+) -> torch.Tensor:
+    """A constant ``[size]`` tensor kept for the process lifetime, so captured graphs keep reading it.
+
+    One created during a capture lives in the graphs' memory pool, where other graphs' temporaries
+    can reuse its blocks, so it is refilled on every call (captured fills refill it on every replay);
+    one created eagerly is filled once.
+    """
+    key = (str(device), kind, int(size))
+    entry = _RETAINED.get(key)
+    if entry is None:
+        tensor = torch.empty((size,), dtype=dtype, device=device)
+        fill(tensor)
+        entry = _RETAINED[key] = (tensor, torch.cuda.is_current_stream_capturing())
+    elif entry[1]:
+        fill(entry[0])
+    return entry[0]
+
+
+def _dense_positions(device: torch.device, width: int) -> torch.Tensor:
+    """int32 ``[width]``: logical position ``j`` of dense column ``j``."""
+    return _retained(device, "positions", width, torch.int32, lambda t: torch.arange(width, out=t))
+
+
+def _all_valid(device: torch.device, pages: int) -> torch.Tensor:
+    """bool ``[pages]`` of ``True`` (rounded up to whole words): every page valid."""
+    return _retained(device, "valid", -(-pages // 4) * 4, torch.bool, lambda t: t.fill_(True))
+
+
+def _filled_rows(device: torch.device, rows: int, value: int) -> torch.Tensor:
+    return _retained(device, f"rows={value}", rows, torch.int32, lambda t: t.fill_(value))
+
+
+def row_sharded(metadata: CSA2TrtllmMetadata, source: int, candidates: torch.Tensor) -> bool:
+    """Whether ``candidates`` is ``source``'s row-sharded publication of this forward (each rank
+    published only its own decode rows)."""
+    return metadata.__dict__.get(_ROW_SHARDED, {}).get(source) is candidates
+
+
+class Sm120Indexer(CSA2Indexer):
+    """``CSA2Indexer`` with the row-parallel SM120 decode and dense SM120 candidate consumers."""
 
     def sparse_attn_indexer(
         self,
@@ -55,13 +132,32 @@ class CandidateConsumerIndexer(CSA2Indexer):
         is_generation: bool | None = None,
     ) -> torch.Tensor:
         layer = self.layout.layer(self.layer_idx)
+        count = hidden_states.shape[0]
+        source_candidates = (
+            metadata.csa2_candidates.get(layer.candidate_source)
+            if layer.consumes_candidates
+            else None
+        )
+        route = None
+        if is_generation is None:
+            route = self._rowpar_route(metadata, count, q_fp8, q_scale, weights, source_candidates)
+        if route is not None:
+            return self._rowpar_indexer(
+                metadata, count, q_fp8, q_scale, weights, source_candidates, *route
+            )
+        if source_candidates is not None and row_sharded(
+            metadata, layer.candidate_source, source_candidates
+        ):
+            raise RuntimeError(
+                "CSA2 candidate source published row-sharded candidates, but this consumer "
+                "cannot take the row-parallel decode"
+            )
         if not layer.consumes_candidates:
             return super().sparse_attn_indexer(
                 metadata, hidden_states, q_fp8, k_fp8, k_scale, weights, q_scale, is_generation
             )
         if is_generation is not None:
             raise ValueError("CSA2 prediction requires the complete model query batch")
-        count = hidden_states.shape[0]
         visible = metadata.csa2_visible_lengths[self.layer_idx]
         device = q_fp8.device
         logical = torch.empty((count, self.index_topk), dtype=torch.int32, device=device)
@@ -128,6 +224,236 @@ class CandidateConsumerIndexer(CSA2Indexer):
                 )
         if prior is not None:
             metadata.publish_indexer_prior(self.layer_idx, logical)
+        return logical
+
+    def _rowpar_route(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        q_data: torch.Tensor,
+        q_scale: Optional[torch.Tensor],
+        weights: torch.Tensor,
+        candidates: Optional[torch.Tensor],
+    ) -> Optional[tuple[int, int]]:
+        """``(tp, rank)`` when this forward's rows take the row-parallel decode, else None.
+
+        Generation-only batches of ``ROWPAR_MIN_ROWS..ROWPAR_MAX_ROWS`` rows with attention TP > 1
+        (no attention DP) on SM120, with the exact radix decode Top-K and no GVR prior, and operands
+        the paged scorer serves. Every input is a host value of the batch geometry or the process,
+        identical on every rank and every indexer layer of the forward.
+        """
+        mapping = getattr(metadata, "mapping", None)
+        if mapping is None or mapping.enable_attention_dp or mapping.tp_size <= 1:
+            return None
+        if not ROWPAR_MIN_ROWS <= count <= ROWPAR_MAX_ROWS:
+            return None
+        if metadata.csa2_num_context_requests != 0 or q_scale is None or not q_data.is_cuda:
+            return None
+        if torch.cuda.get_device_capability(q_data.device)[0] != 12:
+            return None
+        if (
+            self.top_k.needs_gvr_prior
+            or self.top_k.decode_implementation != TopKImplementation.CUDA_RADIX
+        ):
+            return None
+        layer = self.layout.layer(self.layer_idx)
+        source = layer.kv_source
+        max_positions = metadata.csa2_global_max_positions[source]
+        if max_positions <= self.index_topk:
+            return None
+        width = max_positions
+        if layer.consumes_candidates:
+            counts = metadata.csa2_candidate_counts.get(layer.candidate_source)
+            if (
+                candidates is None
+                or candidates.dtype != torch.int32
+                or candidates.dim() != 2
+                or candidates.shape[0] != count
+                or candidates.shape[1] < self.index_topk
+                or counts is None
+                or counts.numel() != count
+                or counts.dtype != torch.int32
+            ):
+                return None
+            width = candidates.shape[1]
+        if not _rowpar_scores.paged_decode_supported(
+            q_data,
+            q_scale,
+            weights,
+            metadata.kv_cache_manager.get_index_pages(source),
+            metadata.csa2_global_page_tables[source],
+            metadata.csa2_token_requests,
+            metadata.csa2_visible_lengths[self.layer_idx],
+            width,
+            count,
+            candidates if layer.consumes_candidates else None,
+        ):
+            return None
+        return int(mapping.tp_size), int(mapping.tp_rank)
+
+    def _rowpar_publication(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        max_positions: int,
+        visible: torch.Tensor,
+    ) -> Callable[[torch.Tensor, int, Optional[torch.Tensor]], None]:
+        """The candidate source's publication buffers (as the shared indexer allocates them), and
+        the hook that publishes one rank's rows from its FP32 scores.
+
+        Only this rank's rows are published (the rest keep -1 candidates and zero counts) and the
+        publication is marked row-sharded: its consumers take the row-parallel decode too and read
+        only the rows this rank owns.
+        """
+        device = visible.device
+        self._configure_candidate_topk(max_positions)
+        block_size = self.layout.candidate_block_size
+        width = min(self.layout.candidate_topk_blocks, -(-max_positions // block_size)) * block_size
+        if self.sparse_block:
+            align = 4 * self.sparse_block
+            width = -(-width // align) * align
+        published = torch.full((count, width), -1, dtype=torch.int32, device=device)
+        metadata.csa2_candidates[self.layer_idx] = published
+        blocks = counts = None
+        if self.sparse_block:
+            blocks = torch.zeros(
+                (count, width // self.sparse_block), dtype=torch.int32, device=device
+            )
+            counts = torch.zeros((count, 1), dtype=torch.int32, device=device)
+            metadata.csa2_candidate_blocks[self.layer_idx] = blocks
+            metadata.csa2_candidate_counts[self.layer_idx] = counts
+        metadata.__dict__.setdefault(_ROW_SHARDED, {})[self.layer_idx] = published
+
+        def publish(scores: torch.Tensor, first: int, lengths: Optional[torch.Tensor]) -> None:
+            # Dense columns are logical positions and every unbacked or invisible one is -inf
+            # already: all pages count as valid, rows start at 0, end at their visible width and
+            # span the decode width (the packed decode group's row bounds).
+            live, columns = scores.shape
+            rows = slice(first, first + live)
+            self._publish_block_candidates(
+                scores,
+                _all_valid(device, -(-columns // INDEX_PAGE_ROWS)),
+                0,
+                visible,
+                first,
+                _filled_rows(device, live, 0),
+                lengths,
+                _filled_rows(device, live, columns),
+                published[rows],
+                blocks[rows] if blocks is not None else None,
+                counts.view(-1)[rows] if counts is not None else None,
+                INDEX_PAGE_ROWS,
+            )
+
+        return publish
+
+    def _radix_scratch(self, rows: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """The native radix decode Top-K's split-work buffers for ``rows`` rows."""
+        indices = torch.empty((rows, 10, self.index_topk), dtype=torch.int32, device=device)
+        return indices, torch.empty_like(indices, dtype=torch.float32)
+
+    def rowpar_dense_select(
+        self, scores: torch.Tensor, out: torch.Tensor, lengths: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact top-k of dense FP32 ``scores`` [rows, width] (column = logical position, -inf where
+        not selectable) over each row's leading ``lengths`` columns -> ``out`` [rows, top_k]: the
+        shared exact decode Top-K, then the shared finalize (ascending positions of the finite
+        selections, -1 padding), as the packed decode groups select."""
+        rows, width = scores.shape
+        aux = self._radix_scratch(rows, scores.device)
+        self.select_prepared_scores(
+            scores,
+            out,
+            None,
+            lengths,
+            is_prefill=False,
+            radix_aux_indices=aux[0],
+            radix_aux_logits=aux[1],
+        )
+        return finalize_selection_(
+            out,
+            width,
+            scores=scores,
+            positions=_dense_positions(scores.device, width).expand(rows, width),
+        )
+
+    def rowpar_candidate_select(
+        self,
+        scores: torch.Tensor,
+        out: torch.Tensor,
+        candidates: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact top-k of candidate-ordered FP32 ``scores`` [rows, cw] -> ``out``: the shared
+        consumer selection over each row's leading ``counts`` columns, mapped to ``candidates``."""
+        aux = self._radix_scratch(out.shape[0], scores.device)
+        return self._select_mapped_logits(
+            scores,
+            candidates,
+            out,
+            counts,
+            is_prefill=False,
+            radix_aux_indices=aux[0],
+            radix_aux_logits=aux[1],
+        )
+
+    def _rowpar_indexer(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        q_data: torch.Tensor,
+        q_scale: torch.Tensor,
+        weights: torch.Tensor,
+        candidates: Optional[torch.Tensor],
+        tp: int,
+        rank: int,
+    ) -> torch.Tensor:
+        """Row-parallel decode of every row (``ops/indexer/rowpar.py``) -> ``[count, index_topk]``."""
+        layer = self.layout.layer(self.layer_idx)
+        source = layer.kv_source
+        visible = metadata.csa2_visible_lengths[self.layer_idx]
+        max_positions = metadata.csa2_global_max_positions[source]
+        top_k = self.index_topk
+        # Everything below may read the side stream's index weights.
+        self._join_index_ready()
+
+        publish = None
+        if layer.candidate_source == self.layer_idx:
+            publish = self._rowpar_publication(metadata, count, max_positions, visible)
+        if candidates is not None:
+            counts = metadata.csa2_candidate_counts[layer.candidate_source].reshape(-1)
+            metadata.wait_candidates(layer.candidate_source)
+
+            def select(scores, out, first, lengths) -> None:
+                rows = slice(first, first + out.shape[0])
+                self.rowpar_candidate_select(scores, out, candidates[rows], counts[rows])
+
+        else:
+
+            def select(scores, out, first, lengths) -> None:
+                self.rowpar_dense_select(scores, out, lengths)
+
+        logical = _rowpar.rowpar_decode(
+            q_data,
+            q_scale,
+            weights,
+            pages=metadata.kv_cache_manager.get_index_pages(source),
+            table=metadata.csa2_global_page_tables[source],
+            requests=metadata.csa2_token_requests,
+            visible=visible,
+            page_size=metadata.csa2_global_page_sizes[source],
+            max_positions=max_positions,
+            top_k=top_k,
+            row_start=0,
+            row_end=count,
+            tp=tp,
+            rank=rank,
+            select=select,
+            gather=lambda local: _rowpar.gather_rows(local, count, metadata.mapping),
+            candidates=candidates,
+            publish=publish,
+        )
+        metadata.csa2_indices[self.layer_idx] = logical
         return logical
 
     def _run_candidate_group(
