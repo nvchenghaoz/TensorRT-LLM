@@ -3784,3 +3784,44 @@ def test_b12x_lora_rejection_is_build_independent(is_oss):
     assert not verdict.eligible
     assert verdict.reject_reason is MoERejectReason.LORA_UNSUPPORTED
     assert verdict.detail == "FlashinferCutedslNvfp4Impl does not fuse routed-expert LoRA"
+
+
+@pytest.mark.parametrize(
+    "tokens,dtype,post_quant_comm,folds",
+    [
+        (1024, torch.bfloat16, False, True),
+        (1023, torch.bfloat16, False, False),
+        (4096, torch.bfloat16, True, False),
+        (4096, torch.float16, False, False),  # not the module's (output) dtype
+    ],
+)
+def test_cutlass_w4a8_mxfp4_mxfp8_folds_large_calls_into_fused_moe(
+    monkeypatch, tokens, dtype, post_quant_comm, folds
+):
+    """Large calls with no communication after the quantization hand their 16-bit rows to
+    fused_moe, whose row expansion quantizes them to MXFP8; everything else is quantized here."""
+    from tensorrt_llm._torch.moe.fused_moe.cutlass import w4a8_mxfp4_mxfp8 as leaf
+
+    quantized = []
+    monkeypatch.setattr(
+        leaf,
+        "quantize_input_mxfp8",
+        lambda self, x, post_quant_comm=True, **kwargs: quantized.append(x) or ("q", "sf"),
+    )
+    module = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hidden_size=256,
+        unpadded_hidden_size=None,
+        quant_method=SimpleNamespace(weight_alignment=128),
+    )
+    module._folds_quant_into_fused_moe = (
+        lambda x: TrtllmCutlassW4a8Mxfp4Mxfp8Impl._folds_quant_into_fused_moe(module, x)
+    )
+    x = torch.zeros(tokens, 256, dtype=dtype)
+    result = TrtllmCutlassW4a8Mxfp4Mxfp8Impl.quantize_input(
+        module, x, post_quant_comm=post_quant_comm
+    )
+    if folds:
+        assert result[0] is x and result[1] is None and not quantized
+    else:
+        assert result == ("q", "sf") and quantized == [x]

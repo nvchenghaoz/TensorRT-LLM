@@ -145,6 +145,13 @@ class MoERunner(TunableRunner):
         self.use_w4_group_scaling = use_w4_group_scaling
         self.use_int8_woq_per_channel = use_int8_woq_per_channel
         self.use_mxfp8_act_scaling = use_mxfp8_act_scaling
+        # 16-bit x with MXFP4 weights and MXFP8 activation scaling is quantized to MXFP8
+        # inside the op's row expansion; its GEMMs (and tactic list) are those of the
+        # FP8-input runner, so it shares that runner's tuned tactics.
+        self.tuning_x_dtype = x_dtype
+        if (use_mxfp8_act_scaling and weight_dtype == torch.int64
+                and x_dtype in (torch.bfloat16, torch.float16)):
+            self.tuning_x_dtype = torch.float8_e4m3fn
         self.use_mxfp8_weight_scaling = use_mxfp8_weight_scaling
         self.min_latency_mode = min_latency_mode
         self.use_fused_finalize = use_fused_finalize
@@ -181,7 +188,7 @@ class MoERunner(TunableRunner):
 
     def unique_id(self):
         return (
-            self.x_dtype,
+            self.tuning_x_dtype,
             self.weight_dtype,
             self.output_dtype,
             self.top_k,
