@@ -1507,6 +1507,12 @@ private:
         // two-shot 0.90 ms, NCCL 0.78 ms).
         if (!mIsNVLINKSupported)
         {
+            // These GPUs may have no cluster launch (SM120/SM121), where one token's 16-byte accesses must fit one
+            // CTA of at most 1024 threads; wider tokens keep NCCL.
+            if (seq_len > 0 && message_size_bytes / seq_len > static_cast<size_t>(1024 * 16))
+            {
+                return true;
+            }
             return mStrategy != AllReduceStrategyType::ONESHOT && mStrategy != AllReduceStrategyType::TWOSHOT;
         }
 
