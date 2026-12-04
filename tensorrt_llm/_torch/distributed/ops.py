@@ -59,6 +59,10 @@ if _MNNVL_ONE_SHOT_THRESHOLD_BYTES < 0:
         "TLLM_MNNVL_ONESHOT_THRESHOLD_BYTES must be a non-negative integer, got "
         f"{_MNNVL_ONE_SHOT_THRESHOLD_BYTES}")
 
+# LOWPRECISION's minimum message size; mirrors LowPrecisionMinMessageSize in thop/allreduceOp.cpp. Smaller messages
+# take AUTO's path (including the allreduce autotuner).
+_LOWPRECISION_MIN_MESSAGE_BYTES = 2 * 1024 * 1024
+
 # Allocating these workspaces is a TP-wide collective, so whether a rank
 # allocates must not depend on which thread builds its model: RpcWorker builds
 # rank 0 on an RPC executor thread and the other ranks on their main thread.
@@ -1480,9 +1484,11 @@ class AllReduce(nn.Module):
                                          AllReduceStrategy.NCCL_SYMMETRIC):
                     self.workspace = get_allreduce_workspace(self.mapping)
 
-            # Initialize MNNVL if using AUTO or MNNVL strategy
+            # Initialize MNNVL if using AUTO or MNNVL strategy (LOWPRECISION keeps AUTO's paths below its size
+            # threshold)
             if self.strategy in (AllReduceStrategy.AUTO,
-                                 AllReduceStrategy.MNNVL):
+                                 AllReduceStrategy.MNNVL,
+                                 AllReduceStrategy.LOWPRECISION):
                 # Try to initialize MNNVL
                 if MNNVLAllReduce.is_mnnvl(self.mapping,
                                            dtype,
@@ -1576,12 +1582,13 @@ class AllReduce(nn.Module):
         """Return True if this allreduce can use an NCCL window output buffer.
 
         Requires TLLM_NCCL_SYMMETRIC_ZERO_COPY=1 AND NCCL_SYMMETRIC/NCCL/AUTO
+        (or LOWPRECISION, which takes AUTO's path below its size threshold)
         strategy AND tp_size > 1 AND MPI not disabled.
         """
         return (_NCCL_SYMMETRIC_ZERO_COPY and self.strategy
                 in (AllReduceStrategy.NCCL_SYMMETRIC, AllReduceStrategy.NCCL,
-                    AllReduceStrategy.AUTO) and self.mapping.tp_size > 1
-                and not self._disable_mpi)
+                    AllReduceStrategy.AUTO, AllReduceStrategy.LOWPRECISION)
+                and self.mapping.tp_size > 1 and not self._disable_mpi)
 
     @property
     def output_buffer_kind(self) -> int:
@@ -1707,6 +1714,12 @@ class AllReduce(nn.Module):
         if (allreduce_strategy == AllReduceStrategy.NCCL_SYMMETRIC
                 and exclude_nccl_symmetric):
             allreduce_strategy = AllReduceStrategy.NCCL
+        # LOWPRECISION runs only at or above its message-size threshold (allreduceOp.cpp isUsingLowPrecision);
+        # smaller messages (decode) keep AUTO's tactic selection exactly as without it.
+        if (allreduce_strategy == AllReduceStrategy.LOWPRECISION
+                and input.numel() * input.element_size()
+                < _LOWPRECISION_MIN_MESSAGE_BYTES):
+            allreduce_strategy = AllReduceStrategy.AUTO
 
         additional_args = {}
         if self._disable_mpi:
