@@ -690,6 +690,32 @@ _FUSED_HC_HALF_FMA_TN_KS = (
     (12, 1),
     (24, 1),
 )
+# M-tiled half-fused FMA tactics (ks = 1): (tile_n, tile_m). tile_m tokens per CTA
+# reuse each W_T register load (mhcFusedHcFmaMtileLaunch); bitwise equal to the
+# (tile_n, 1) half-FMA tactics. Offered only for M > 32 when MMA is unavailable
+# (SM120/SM121 and pre-SM100 prefill). Must stay in sync with the C++ pickFhcFmaMtile() table.
+_FUSED_HC_HALF_FMA_MT_TN_TM = (
+    (24, 2),
+    (24, 3),
+    (24, 4),
+    (12, 2),
+    (12, 4),
+    (8, 4),
+)
+# M-tiled build v2 (fused_pmap_gemm_fma_mtile_v2<TN, TM, RAW_SMEM=true, 1, J_ROLLED=true>:
+# bf16 inputs staged in shared memory by cp.async, j loop rolled, int32 token offsets):
+# (tile_n, tokens per CTA). Bitwise equal to the tactics above. Its tactic tile_m is
+# _FUSED_HC_MT2_ID_BASE + tokens per CTA, so the ids of the tactics above are unchanged.
+# Must stay in sync with the C++ pickFhcFmaMtile() table.
+_FUSED_HC_MT2_ID_BASE = 16
+_FUSED_HC_HALF_FMA_MT2_TN_TM = ((24, 4), (12, 2))
+# M-tiled build v3 (fused_pmap_gemm_fma_mtile_v3<TM, NG, 1>: TM tokens x all 24 columns per
+# CTA, new_r staged in shared memory, int32 token offsets): tokens per CTA. tile_n is 24.
+# Bitwise equal to the tactics above. Its tactic tile_m is _FUSED_HC_MT3_ID_BASE + TM, so
+# every id above is unchanged. Must stay in sync with the C++ pickFhcFmaMtile() table.
+_FUSED_HC_MT3_ID_BASE = 64
+# TM = 11: ceil(2048 / 11) = 187 CTAs, one wave on a 188-SM RTX PRO 6000 at M = 2048.
+_FUSED_HC_HALF_FMA_MT3_TM = (8, 11)
 # Tactics for the half-fused MMA path: (num_k_splits,). Matches Path D
 # (pickFhcAllInOne) so the autotuner can compare half-fused vs all-in-one at
 # the same ks across the full range. Includes high-KS divisors of HIDDEN/64
@@ -986,7 +1012,9 @@ class MhcFusedHcRunner(TunableRunner):
         num_k_splits:  HIDDEN-axis split (all backends)
         bigfuse_bs:    BigFuse CTA BLOCK_SIZE {128, 256, 512} (fused_half_* only;
                        fused_all_* runs bigfuse inline so this is 0)
-        tile_m:        M tokens per CTA (fused_all_fma only; 1 otherwise)
+        tile_m:        M tokens per CTA (fused_all_fma, and fused_half_fma with
+                       num_k_splits == 1: > 1 selects the M-tiled kernels, see
+                       _FUSED_HC_HALF_FMA_MT*_; 1 otherwise)
 
     Backend selection strategy (M-bucketed):
         M <= 32:   prefer "fused_all_fma" (Path F) — single-kernel FMA wins
@@ -1102,6 +1130,14 @@ class MhcFusedHcRunner(TunableRunner):
             for tn, ks in _FUSED_HC_HALF_FMA_TN_KS:
                 if ks == 1:
                     add(("fused_half_fma", tn, ks, bs, 1))
+            # M-tiled variants of the ks = 1 tactics: same bits, each W_T load reused by tile_m tokens.
+            for tn, tm in _FUSED_HC_HALF_FMA_MT_TN_TM:
+                add(("fused_half_fma", tn, 1, bs, tm))
+            if M * self.n * self.hidden_size < 2**31:  # int32 token offsets
+                for tn, tm in _FUSED_HC_HALF_FMA_MT2_TN_TM:
+                    add(("fused_half_fma", tn, 1, bs, _FUSED_HC_MT2_ID_BASE + tm))
+                for tm in _FUSED_HC_HALF_FMA_MT3_TM:
+                    add(("fused_half_fma", 24, 1, bs, _FUSED_HC_MT3_ID_BASE + tm))
             # Without tcgen05, large M runs the boundary unfused: post_mapping,
             # then the DeepGEMM TF32 GEMM + sqrsum (SM90 tensor cores) and
             # big_fuse. num_k_splits carries the DeepGEMM split-K count.

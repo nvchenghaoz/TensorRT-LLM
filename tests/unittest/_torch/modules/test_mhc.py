@@ -712,6 +712,92 @@ def test_mhc_fused_hc_split_dg_tactics_without_mma(monkeypatch):
     assert mhc_cuda._get_fused_hc_fallback_tactic(4096, 13312)[0] == "split_dg"
 
 
+def _half_fma_mtile_tactics(bs: int) -> list:
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    tactics = [("fused_half_fma", tn, 1, bs, tm) for tn, tm in mhc_cuda._FUSED_HC_HALF_FMA_MT_TN_TM]
+    tactics += [
+        ("fused_half_fma", tn, 1, bs, mhc_cuda._FUSED_HC_MT2_ID_BASE + tm)
+        for tn, tm in mhc_cuda._FUSED_HC_HALF_FMA_MT2_TN_TM
+    ]
+    tactics += [
+        ("fused_half_fma", 24, 1, bs, mhc_cuda._FUSED_HC_MT3_ID_BASE + tm)
+        for tm in mhc_cuda._FUSED_HC_HALF_FMA_MT3_TM
+    ]
+    return tactics
+
+
+def test_mhc_fused_hc_mtile_tactics_without_mma(monkeypatch):
+    """Without tcgen05 (SM120, pre-SM100), M > 32 also offers the M-tiled half-FMA tactics."""
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    monkeypatch.setattr(mhc_cuda, "_fused_hc_mma_supported", lambda: False)
+    monkeypatch.setattr(mhc_cuda, "_get_dg_fn", lambda: None)
+    monkeypatch.setattr(mhc_cuda, "_fused_hc_pins_small_m_half_fma", lambda device: False)
+    runner = mhc_cuda.MhcFusedHcRunner(
+        n=4,
+        hidden_size=5120,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=20,
+    )
+
+    def tactics(num_tokens):
+        inputs = [torch.empty((num_tokens, 5120), dtype=torch.bfloat16, device="meta")]
+        return set(runner.get_valid_tactics(inputs, OptimizationProfile()))
+
+    assert not any(t[0] == "fused_half_fma" and t[4] > 1 for t in tactics(32))
+    assert set(_half_fma_mtile_tactics(256)) <= tactics(2048)
+    # The v2/v3 builds index tokens with int32 offsets; past 2**31 elements only v1 remains.
+    big = {t[4] for t in tactics(2**31 // (4 * 5120) + 1) if t[0] == "fused_half_fma"}
+    assert big and max(big) < mhc_cuda._FUSED_HC_MT2_ID_BASE
+
+
+@pytest.mark.parametrize("hidden_size", [4096, 5120, 7168])
+@pytest.mark.parametrize("num_tokens", [33, 100, 2048])
+def test_mhc_fused_hc_half_fma_mtile_bitwise(num_tokens: int, hidden_size: int):
+    """Every M-tiled half-FMA tactic returns the bits of the per-token (tile_m = 1) kernel."""
+    from tensorrt_llm._torch.modules.mhc.mhc_cuda import MhcFusedHcRunner
+
+    hc_mult = 4
+    pre_data = generate_realistic_pre_data(n=num_tokens, hc_mult=hc_mult, hidden_size=hidden_size)
+    runner = MhcFusedHcRunner(
+        n=hc_mult,
+        hidden_size=hidden_size,
+        rms_eps=pre_data["rms_eps"],
+        hc_pre_eps=pre_data["hc_pre_eps"],
+        hc_sinkhorn_eps=pre_data["hc_sinkhorn_eps"],
+        hc_post_mult_value=pre_data["hc_post_mult_value"],
+        sinkhorn_repeat=pre_data["sinkhorn_repeat"],
+    )
+    torch.random.manual_seed(29)
+    device = "cuda"
+    inputs = [
+        torch.randn((num_tokens, hidden_size), device=device).bfloat16(),
+        torch.randn((num_tokens, hc_mult, hidden_size), device=device).bfloat16(),
+        torch.randn((num_tokens, hc_mult), dtype=torch.float32, device=device) * 0.1,
+        torch.randn((num_tokens, hc_mult, hc_mult), dtype=torch.float32, device=device) * 0.1,
+        pre_data["fn"].reshape(-1, hc_mult * hidden_size).contiguous(),
+        pre_data["hc_scale"],
+        pre_data["hc_base"],
+    ]
+    kwargs = dict(
+        pre_mix_ext=torch.rand((num_tokens, hc_mult), dtype=torch.float32, device=device),
+        norm_weight=(torch.rand(hidden_size, device=device) + 0.5).bfloat16(),
+        norm_eps=1e-6,
+    )
+    bs = 256
+    for tactic in _half_fma_mtile_tactics(bs):
+        tn = tactic[1]
+        ref = runner(inputs=inputs, tactic=("fused_half_fma", tn, 1, bs, 1), **kwargs)
+        out = runner(inputs=inputs, tactic=tactic, **kwargs)
+        for i, (o, r) in enumerate(zip(out, ref)):
+            torch.testing.assert_close(o, r, rtol=0, atol=0, msg=f"tactic={tactic} output {i}")
+
+
 def test_mhc_fused_hc_uneven_splits_unreachable_off_sm107():
     """The uneven split counts must stay unselectable on non-SM107 devices."""
     from tensorrt_llm._torch.modules.mhc.mhc_cuda import _fused_hc_target_mma_ks
