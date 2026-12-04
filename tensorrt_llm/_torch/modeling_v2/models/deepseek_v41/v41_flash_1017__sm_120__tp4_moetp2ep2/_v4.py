@@ -1940,6 +1940,9 @@ class DeepseekV4MoE(nn.Module):
     _linear_shared = None
     # The FFN boundary's K1 that the next forward's fused router computes (stash_k1_fold).
     _k1_fold = None
+    # The model's decode L2 prefetch sites (``ops/prefetch``) and this layer's index; set at load.
+    _l2pf = None
+    _l2pf_layer = -1
 
     def __init__(
         self,
@@ -2572,6 +2575,8 @@ class DeepseekV4MoE(nn.Module):
                     weights, ids = r
         if r is None:  # hashed layer: TensorRT-LLM's routing
             ids, weights = gate.routing_method.apply(gate(x), input_ids)
+        if self._l2pf is not None:
+            self._l2pf.note_routing(self._l2pf_layer, ids)
 
         def _routed():
             return czdec.routed_moe_decode(
@@ -2589,6 +2594,11 @@ class DeepseekV4MoE(nn.Module):
             self.aux_stream,
         )
         return y.add_(part)
+
+    def _l2pf_site_m(self) -> None:
+        """L2 prefetch site M (``ops/prefetch/sites.py``): beside this MoE's all-reduce."""
+        if self._l2pf is not None:
+            self._l2pf.site_m(self._l2pf_layer)
 
     def _combine_partial(self, partial, final_all_reduce_params):
         """The TP sum of this rank's MoE partial (BF16, or the czie decode path's FP32 partial).
@@ -2760,6 +2770,7 @@ class DeepseekV4MoE(nn.Module):
             hidden_states, hidden_states_fp4, input_ids, do_finalize, image_mask
         )
         if partial is not None:
+            self._l2pf_site_m()
             return self._combine_partial(partial, final_all_reduce_params)
 
         # Decode of at most SHARED_DECODE_SPLIT_MAX_TOKENS rows: the shared expert's block split,
@@ -2907,6 +2918,7 @@ class DeepseekV4MoE(nn.Module):
                 fork_in_eager=fork_in_eager,
             )
 
+            self._l2pf_site_m()
             return self._combine_partial(final_hidden_states, final_all_reduce_params)
 
     def _fork_after_routing(self, routed, shared):

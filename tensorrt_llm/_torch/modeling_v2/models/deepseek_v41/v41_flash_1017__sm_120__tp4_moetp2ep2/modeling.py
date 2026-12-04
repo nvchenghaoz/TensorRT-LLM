@@ -88,6 +88,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ._v4 import (
+    _CZIE_DECODE_MAX_T,
+    _CZIE_DECODE_MIN_T,
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
@@ -1106,6 +1108,44 @@ def _shared_expert_takes_fp8_1x128(mlp: nn.Module) -> bool:
     )
 
 
+def _l2pf_attention_tensors(layer) -> list[torch.Tensor]:
+    """What a decoder layer's decode attention (and Engram) reads, in first-use order, for the L2
+    prefetch's site M table (``ops/prefetch``): the Engram gate norms, the projection and compressor
+    weights with their scales (the split-K kernels' 32x32 scales of the 9..128-row projections
+    included), then O-A and O-B. Never the rotary tables, the attention backend's state or Engram's
+    host tables; views of a fused weight are listed once."""
+    first, last = [], []
+    engram = getattr(layer, "engram", None)
+    if engram is not None:
+        for name in ("_gate_norm_product", "query_norm_weight", "key_norm_weight"):
+            t = getattr(engram, name, None)
+            if t is not None and t.is_cuda:
+                first.append(t.detach())
+    attn = layer.self_attn
+    named = [(n, t, True) for n, t in attn.named_parameters()]
+    named += [(n, t, False) for n, t in attn.named_buffers()]
+    for name, t, is_param in named:
+        if (
+            t is None
+            or not t.is_cuda
+            or t.numel() == 0
+            or "rotary" in name
+            or "backend" in name
+            or "_flash_attention" in name
+            or not (is_param or name.endswith(("weight", "scale")))
+        ):
+            continue
+        (last if name.startswith(("o_a_proj", "o_b_proj")) else first).append(t.detach())
+    inputs = getattr(attn, "_sm120_midm_in", None)
+    if inputs is not None:
+        lins = (inputs.wq_a, inputs.wkv, inputs.wq_b, inputs.index_wq_b)
+        first += [lin.scale32 for lin in lins if lin is not None]
+    outputs = getattr(attn, "_sm120_midm_out", None)
+    if outputs is not None:
+        last += [lin.scale32 for lin in (outputs.wo_a, outputs.wo_b) if lin is not None]
+    return first + last
+
+
 class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
     """V4 decoder scaffolding with CSA2 attention and lagged mHC coefficients.
 
@@ -1397,7 +1437,25 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             return None
         if self._lamport_attn and lamport_rows(rows):
             return "lamport"
-        return "ipc" if ipc_combine_ready("attn", rows) else None
+        # The IPC combine, or o_b_proj's own all-reduce after the L2 prefetch site A when the
+        # prefetch sites need the window between the GEMM and the all-reduce (ops/prefetch).
+        l2pf = getattr(self.mlp, "_l2pf", None)
+        if ipc_combine_ready("attn", rows) or (l2pf is not None and l2pf.active):
+            return "ipc"
+        return None
+
+    def _l2pf_site_a(self, rows: int) -> None:
+        """L2 prefetch site A (``ops/prefetch/sites.py``): after the wo_b GEMM, before its all-reduce."""
+        l2pf = getattr(self.mlp, "_l2pf", None)
+        if l2pf is None:
+            return
+        cz = getattr(self.mlp, "_czie", None)
+        l2pf.site_a(
+            self.layer_idx,
+            rows,
+            e0=cz.routed.e0 if cz is not None else 0,
+            shared_slice=cz is not None,
+        )
 
     def _capture_pass_rows(self, residual: torch.Tensor, live: PassRows) -> None:
         """Capture live decoder rows into this forward's speculative buffer."""
@@ -1700,10 +1758,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 ),
             )
         elif attn_combine == "ipc":
-            # Decode graph: o_b_proj returned this rank's partial; the IPC BF16-wire combine sums it
-            # (bf16 of the FP32 rank-order sum), or o_b_proj's own all-reduce when it declines.
+            # Decode graph: o_b_proj returned this rank's partial; L2 prefetch site A runs beside the
+            # combine, then the IPC BF16-wire combine sums it (bf16 of the FP32 rank-order sum), or
+            # o_b_proj's own all-reduce when it declines.
             from .ops.comm.ipc import ipc_combine
 
+            self._l2pf_site_a(x_attn.shape[0])
             reduced = ipc_combine(x_attn, "attn")
             x_attn = reduced if reduced is not None else self.self_attn.o_b_proj.all_reduce(x_attn)
         if after_attention_callback is not None:
@@ -1896,6 +1956,8 @@ class DeepseekV41Model(DeepseekV4Model):
     _pass_capture_layer_ids: frozenset[int] = frozenset()
     # This forward's Engram context-overlap decision, taken at its entry.
     _engram_overlap_decision: bool | None = None
+    # The decode L2 prefetch sites (ops/prefetch), built by the ModelCore's post_load_weights.
+    _l2pf = None
     # Models built without __init__ (test stubs) do not overlap the Engram context work.
     _engram_context_overlap = False
     _engram_projection_layers: dict[int, int] = {}
@@ -2152,6 +2214,22 @@ class DeepseekV41Model(DeepseekV4Model):
             self._prologue_event.record()
             self._prologue_pending = True
 
+    @staticmethod
+    def _l2pf_rows(attn_metadata, args, kwargs) -> int:
+        input_ids = kwargs.get("input_ids", args[0] if args else None)
+        return input_ids.numel() if input_ids is not None else int(attn_metadata.num_tokens)
+
+    @staticmethod
+    def _l2pf_admits(attn_metadata, rows: int) -> bool:
+        """The decode L2 prefetch runs in pure-decode steps of the 9..128-row decode MoE
+        (``sites.L2PrefetchSites.begin`` also requires a capturing stream)."""
+        return (
+            _CZIE_DECODE_MIN_T <= rows <= _CZIE_DECODE_MAX_T
+            and attn_metadata.num_contexts == 0
+            and not is_in_breakable_cuda_graph()
+            and not torch.compiler.is_compiling()
+        )
+
     def _fork_prologue(self, input_ids: torch.Tensor) -> _PrologueFork | None:
         if self._prologue_start is None:
             return None
@@ -2208,12 +2286,19 @@ class DeepseekV41Model(DeepseekV4Model):
         self._engram_overlap_decision = None
         if self._engram_context_overlap and attn_metadata.all_rank_num_tokens is not None:
             self._engram_overlap_decision = self._use_engram_context_overlap(attn_metadata)
+        l2pf = self._l2pf
+        if l2pf is not None:
+            rows = self._l2pf_rows(attn_metadata, args, kwargs)
+            l2pf.begin(rows, self._l2pf_admits(attn_metadata, rows))
         try:
             output = super().forward(attn_metadata, *args, **kwargs)
             join_swa_refresh = getattr(attn_metadata, "join_swa_refresh_fork", None)
             if join_swa_refresh is not None:
                 join_swa_refresh()
         finally:
+            if l2pf is not None:
+                # The capture stream waits for the prefetch stream once, at the forward's end.
+                l2pf.join()
             self._prologue_start = None
             self._engram_overlap_decision = None
             for engram, stream, event in engram_streams:
@@ -4547,6 +4632,67 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
         self._prepare_sm120_moe()
         self._prepare_sm120_attention()
         self._prepare_sm120_mhc()
+        # After the MoE and attention ports: the tables list the tensors their kernels read.
+        self._prepare_l2_prefetch()
+
+    def _prepare_l2_prefetch(self) -> None:
+        """Build the decode L2 prefetch sites (``ops/prefetch``): per layer the router gate (+ the
+        shared-expert slice of the decode MoE), the routed experts' first-stage weights and scales, and
+        the attention (+ Engram) weights in first-use order. Eager, after the weights load and the
+        ports are built, before any CUDA-graph capture (H2D table copies, kernel compilation). TP > 1
+        without attention DP on SM120 only; a weight reload rebuilds them."""
+        model = self.model
+        model._l2pf = None
+        layers = self._post_load_decoder_layers()
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, DeepseekV4MoE):
+                mlp._l2pf, mlp._l2pf_layer = None, -1
+        mapping = self.model_config.mapping
+        if (
+            not torch.cuda.is_available()
+            or torch.cuda.is_current_stream_capturing()
+            or torch.cuda.get_device_capability() != (12, 0)
+            or mapping.tp_size <= 1
+            or mapping.enable_attention_dp
+        ):
+            return
+        from .ops.prefetch.sites import L2PrefetchSites
+
+        attn, gate, gate_shared, experts, moes = {}, {}, {}, {}, []
+        for layer in layers:
+            idx = layer.layer_idx
+            attn[idx] = _l2pf_attention_tensors(layer)
+            moe = getattr(layer, "mlp", None)
+            if not isinstance(moe, DeepseekV4MoE):
+                continue
+            moes.append((idx, moe))
+            g = [moe.gate.weight]
+            if moe.gate.e_score_correction_bias is not None:
+                g.append(moe.gate.e_score_correction_bias)
+            gate[idx] = g
+            cz = moe._czie
+            if cz is not None:
+                gate_shared[idx] = g + list(cz.shared.slices())
+                first_stage = [cz.routed.w13, cz.routed.s13]
+                if all(t.is_contiguous() for t in first_stage):
+                    experts[idx] = first_stage
+        if not moes:
+            return
+        device = moes[0][1].gate.weight.device
+        sites = L2PrefetchSites(device, moes[0][1].top_k)
+        # Not under inference_mode: the routing record must stay writable in any forward.
+        with torch.no_grad():
+            totals = sites.build(attn, gate, gate_shared, experts, n_layers=max(attn) + 1)
+        torch.cuda.synchronize()
+        for idx, moe in moes:
+            moe._l2pf, moe._l2pf_layer = sites, idx
+        model._l2pf = sites
+        per_layer = {
+            kind: round(n / len(attn if kind == "attn" else gate) / 2**20, 2)
+            for kind, n in totals.items()
+        }
+        logger.info(f"DeepSeek-V4.1 sm120 decode L2 prefetch: MB per layer {per_layer}")
 
     def _prepare_sm120_mhc(self) -> None:
         """Fill the czie coefficient kernel's per-layer weight splits and compile the boundary
