@@ -210,6 +210,24 @@ class TestMoeGate:
         assert torch.equal(out_indices, ref_indices)
         assert torch.allclose(out_weights, ref_weights, rtol=1e-4, atol=1e-5)
 
+    @pytest.mark.parametrize("n_experts", [N_EXPERTS, N_EXPERTS_PRO])
+    def test_gate_forward_tie_order(self, n_experts):
+        """Ties go to the smaller expert index, in reduceTopK's selection order (largest first)."""
+        batch_size = 64
+        # Scores on a coarse grid and a zero bias: many experts share each biased score.
+        scores = (torch.randn(batch_size, n_experts, device="cuda") * 2).round() / 2
+        bias = torch.zeros(n_experts, dtype=torch.float32, device="cuda")
+        out_weights = torch.empty(batch_size, TOPK, dtype=torch.float32, device="cuda")
+        out_indices = torch.empty(batch_size, TOPK, dtype=torch.int32, device="cuda")
+        empty = torch.empty(0, dtype=torch.int32, device="cuda")
+        torch.ops.trtllm.gate_forward(
+            scores, bias, empty, empty, out_weights, out_indices, TOPK, 1.0, False
+        )
+        # Kernel score: sqrt(softplus(s)) with a threshold of 20; equal inputs give equal scores.
+        key = F.softplus(scores).sqrt() + bias
+        ref_indices = torch.sort(key, dim=-1, descending=True, stable=True).indices[:, :TOPK]
+        assert torch.equal(out_indices, ref_indices.int())
+
     def test_gate_forward_deterministic(self):
         """Test that gate forward is deterministic across multiple runs."""
         batch_size = 16

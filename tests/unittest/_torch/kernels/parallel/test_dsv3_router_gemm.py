@@ -38,7 +38,8 @@ def make_operand(rows, cols, layout, device):
     "num_tokens", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
 # 256 experts: DeepSeek-V3/V4, GLM-5 (scalar FFMA kernel, all three hidden sizes).
 # 288 experts: GLM-5.3-Flash (scalar FFMA kernel, hidden 4096).
-# 384 experts: DeepSeek-V4.1 (scalar FFMA kernel, hidden 5120).
+# 384 experts: DeepSeek-V4.1 (tensor-core kernel, 20 warps, weights partly loaded before the PDL wait;
+# hidden 5120).
 # 896 experts: Kimi K3 (tensor-core kernel for hidden 7168; cuBLAS fallback otherwise).
 @pytest.mark.parametrize("num_experts,hidden_size", [(256, 7168), (256, 6144),
                                                      (256, 4096), (288, 4096),

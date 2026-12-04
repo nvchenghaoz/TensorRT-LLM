@@ -312,6 +312,24 @@ INSTANTIATE_RENORM_MOE_ROUTING(__nv_bfloat16, __nv_bfloat16, int32_t, true);
 
 static constexpr int kTOPK = 6;
 
+namespace gate_forward_detail
+{
+// Warp maximum of a 32-bit unsigned value: one redux.sync on sm_80+, a shuffle tree before.
+__device__ __forceinline__ uint32_t warpMaxU32(uint32_t value)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __reduce_max_sync(0xffffffffu, value);
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+        value = max(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+#endif
+}
+} // namespace gate_forward_detail
+
 // CUDA kernel for gate forward
 // Input: pre-computed scores from linear(x, weight) done outside kernel
 // Template parameters:
@@ -352,6 +370,89 @@ __global__ void gate_forward_kernel(
     float* my_smem = smem_scores[local_warp_id];
     float const* scores_row = scores_in + global_warp_id * nExperts;
 
+    if constexpr (!hash)
+    {
+        // Top-k mode. Same values, expressions and selection order as reduceTopK (moeTopKFuncs.cuh), with one global
+        // round trip and 32-bit warp reductions:
+        // (1) all score loads (through L2: the router just wrote them) and all bias loads are issued before any math;
+        // (2) the selection keys are reduceTopK's packed keys, sorted per lane by reduceTopK's own Sort; each round
+        //     takes the warp maximum of the leading keys as two 32-bit reductions (the score half, then the index
+        //     half among the lanes holding that score), which is exactly reduceTopK's 64-bit maximum, and the winner
+        //     lane drops its key with reduceTopK's filler. So the experts and their order are the same;
+        // (3) the gather, the sum reduction and the weight expression are unchanged.
+        using RedType = reduce_topk::TopKRedType<float>;
+        constexpr float minValue = -1e30f;
+
+        float raw[kExpertsPerThread];
+#pragma unroll
+        for (int e = 0; e < kExpertsPerThread; ++e)
+        {
+            raw[e] = __ldcg(scores_row + lane_id + e * WARP_SIZE);
+        }
+        float const* token_bias = image_mask != nullptr && image_mask[global_warp_id] ? vision_bias : bias;
+        float bias_v[kExpertsPerThread];
+#pragma unroll
+        for (int e = 0; e < kExpertsPerThread; ++e)
+        {
+            bias_v[e] = token_bias[lane_id + e * WARP_SIZE];
+        }
+
+        RedType keys[kExpertsPerThread];
+#pragma unroll
+        for (int e = 0; e < kExpertsPerThread; ++e)
+        {
+            int const expert_id = lane_id + e * WARP_SIZE;
+            float const s = raw[e];
+            float const sp = s > kSoftplusThreshold ? s : log1pf(expf(s));
+            float const score = sqrtf(sp);
+            my_smem[expert_id] = score; // original score (no bias) for the gather
+            keys[e] = RedType{score + bias_v[e], expert_id};
+        }
+
+        reduce_topk::Sort<kExpertsPerThread, RedType>::run(keys);
+
+        int my_topk_index = 0;
+        uint64_t packedMax = 0;
+#pragma unroll
+        for (int k = 0; k < topK; ++k)
+        {
+            if (k > 0 && packedMax == keys[0].compValIdx)
+            {
+                // This lane held the previous maximum: drop it, as reduceTopK does.
+#pragma unroll
+                for (int i = 0; i + 1 < kExpertsPerThread; ++i)
+                {
+                    keys[i] = keys[i + 1];
+                }
+                keys[kExpertsPerThread - 1] = RedType{minValue, lane_id + (kExpertsPerThread - 1) * WARP_SIZE};
+            }
+            uint32_t const scoreBits = static_cast<uint32_t>(keys[0].compValIdx >> 32);
+            uint32_t const maxScoreBits = gate_forward_detail::warpMaxU32(scoreBits);
+            uint32_t const indexBits = gate_forward_detail::warpMaxU32(
+                scoreBits == maxScoreBits ? static_cast<uint32_t>(keys[0].compValIdx) : 0U);
+            packedMax = (static_cast<uint64_t>(maxScoreBits) << 32) | indexBits;
+            if (lane_id == k)
+            {
+                my_topk_index = RedType::kMaxIdx - static_cast<int32_t>(indexBits & 0xFFFF);
+            }
+        }
+        __syncwarp(); // scores in shared memory are visible to the whole warp
+
+        float my_topk_value = 0.0f;
+        if (lane_id < topK)
+        {
+            my_topk_value = my_smem[my_topk_index]; // original score (no bias)
+        }
+        float weight_sum = cg::reduce(warp, my_topk_value, cg::plus<float>{});
+        if (lane_id < topK)
+        {
+            out_weights[global_warp_id * topK + lane_id]
+                = (my_topk_value / (weight_sum + kWeightEpsilon)) * route_scale;
+            out_indices[global_warp_id * topK + lane_id] = my_topk_index;
+        }
+        return;
+    }
+
 // Load scores, apply score function (softplus + sqrt), and store to shared memory
 #pragma unroll
     for (int e = 0; e < kExpertsPerThread; ++e)
@@ -368,9 +469,8 @@ __global__ void gate_forward_kernel(
     float my_topk_value = 0.0f;
     int my_topk_index = 0;
 
-    if constexpr (hash)
     {
-        // Hash mode: directly read from shared memory
+        // Hash mode (top-k mode returned above): directly read from shared memory
         int token_id = input_ids[global_warp_id];
         int const* expert_ids = tid2eid + token_id * topK;
 
@@ -379,36 +479,6 @@ __global__ void gate_forward_kernel(
             int expert_id = expert_ids[lane_id];
             my_topk_index = expert_id;
             my_topk_value = my_smem[expert_id]; // Direct lookup from shared memory
-        }
-    }
-    else
-    {
-        // Topk mode: load from shared memory, add bias to registers for topk
-        float const* token_bias = image_mask != nullptr && image_mask[global_warp_id] ? vision_bias : bias;
-        float scores[kExpertsPerThread];
-        int indices[kExpertsPerThread];
-
-#pragma unroll
-        for (int e = 0; e < kExpertsPerThread; ++e)
-        {
-            int expert_id = lane_id + e * WARP_SIZE;
-            indices[e] = expert_id;
-            scores[e] = my_smem[expert_id] + token_bias[expert_id]; // Add bias for topk selection
-        }
-
-        // Use reduceTopK to find top-k experts
-        float topk_values[topK];
-        int32_t topk_indices[topK];
-        constexpr float minValue = -1e30f;
-        reduce_topk::reduceTopK<topK, float, kExpertsPerThread>(
-            warp, topk_values, topk_indices, scores, indices, minValue, topK);
-
-        // Gather original weights (without bias) from shared memory
-        if (lane_id < topK)
-        {
-            int expert_id = topk_indices[lane_id];
-            my_topk_index = expert_id;
-            my_topk_value = my_smem[expert_id]; // Read original score (no bias)
         }
     }
 
