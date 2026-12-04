@@ -92,6 +92,17 @@ fails loudly rather than silently disabling a feature you turned on.
 - The router of a disaggregated server uses the same cache for its routing
   token ids when its `context_servers` / `generation_servers` section sets
   `enable_tokenization_cache`. The candidate scan runs outside the cache lock.
+- A diverging prompt is compared in full only with the 16 most recently added
+  entries of its bucket. Prompts that share a long preamble and then diverge
+  (one document, many questions) all land in one bucket, and each comparison
+  scans the preamble.
+- For a byte-level BPE tokenizer whose pre-tokenizer splits are known to make a
+  cut before a space exact (the DeepSeek-V3 family's), a tail or missed prompt
+  of at least 2048 characters is cut at such spaces into up to 8 pieces and
+  encoded with one `encode_batch` call, which runs the pieces in parallel
+  outside the GIL. The tokenizer is checked against a probe text when the cache
+  is created; any other tokenizer gets the single call. The ids are identical
+  either way.
 - An unexpected exception inside the cache disables it, with a warning, and the
   request is tokenized normally. A cache problem never fails a request.
 - The cache logs its configuration at startup and, every 1000 cache-eligible
