@@ -100,6 +100,7 @@ from ._v4 import (
     _remap_deepseek_v4_checkpoint_keys,
     weight_dequant,
 )
+from . import tail_moe_graph
 from .csa2_module import DeepseekV41Attention as CSA2Attention
 from .ops.comm.lamport import (
     ATTN_EARLY_TRIGGER_MAX_ROWS,
@@ -1878,6 +1879,26 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             torch.cuda.current_stream().wait_event(attn_coeff_event)
         if attn_join is not None:
             attn_join.join()
+        if (
+            attn_bounds is None
+            and not ffn_split
+            and lamport is None
+            and nvfp4_scale is None
+            and not self._shared_fp8_1x128
+            and unrouted_rows is None
+            and capture_rows is None
+            and tail_moe_graph.eligible(self, x_attn, attn_metadata, spec_metadata, image_mask)
+        ):
+            # The 128-row eager replay tail: replay this layer's captured MoE window.
+            graphed = tail_moe_graph.run(
+                self, x_attn, residual, post_mix, comb_mix, attn_pre, attn_metadata, input_ids
+            )
+            if graphed is not None:
+                if self._v41_defer_post_mapping:
+                    residual, post_mix, comb_mix, x_ffn, ffn_pre = graphed
+                    return HCState.deferred(residual, post_mix, comb_mix, x_ffn, pre_mix=ffn_pre)
+                residual, ffn_pre = graphed
+                return HCState.resolved(residual, pre_mix=ffn_pre)
         ffn_lagged_join = None
         lagged = (
             self._lagged_split(
