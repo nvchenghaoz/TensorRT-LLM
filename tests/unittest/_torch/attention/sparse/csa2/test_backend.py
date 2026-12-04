@@ -1529,6 +1529,130 @@ def test_shared_native_context_matches_selected_rows(
         torch.testing.assert_close(actual[2], torch.zeros_like(actual[2]), atol=0, rtol=0)
 
 
+def _fi_prefill_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.fi_sparse_prefill import (
+        fi_prefill_available,
+    )
+
+    return fi_prefill_available(torch.cuda.current_device())
+
+
+@pytest.mark.skipif(
+    not _fi_prefill_available(), reason="FlashInfer's SM120 FullBF16 sparse prefill required"
+)
+@pytest.mark.parametrize("has_main", [False, True])
+@torch.inference_mode()
+def test_flashinfer_sparse_prefill_matches_staged_shared_context(has_main, monkeypatch):
+    """SM120 shared-context tiles read the packed pools in place through FlashInfer's direct
+    sparse prefill and match the staged bank + FA2 path on the same selections, holes,
+    invisible and unmapped main positions included."""
+    from tensorrt_llm._torch.attention.backends.interface import (
+        AttentionForwardArgs,
+        AttentionInputType,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import fi_sparse_prefill
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+        CSA2SharedKVPlan,
+        CSA2TrtllmMetadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2BackendForwardArgs
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
+
+    torch.manual_seed(1201)
+    lengths, heads, width, page = [48, 40], 64, 512, 128
+    count = sum(lengths)
+    attn = _backend(heads, compute_backend="flashinfer")
+    q = torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16)
+    requests = torch.cat(
+        [torch.full((n,), r, device="cuda", dtype=torch.int64) for r, n in enumerate(lengths)]
+    )
+    # Request 0 starts at position 0; request 1 continues a 1000-token prefix.
+    positions = torch.cat(
+        [
+            torch.arange(lengths[0], device="cuda"),
+            1000 + torch.arange(lengths[1], device="cuda"),
+        ]
+    )
+    swa_pages = torch.full((2, 9), -1, device="cuda", dtype=torch.int32)
+    swa_pages[0, 0] = 2
+    swa_pages[1, 7:] = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    main_pages = torch.full((2, 9), -1, device="cuda", dtype=torch.int32)
+    main_pages[0, 0] = 9
+    main_pages[1] = torch.arange(9, device="cuda", dtype=torch.int32)
+    swa = pack_rows(torch.randn(384, 512, device="cuda", dtype=torch.bfloat16), "swa")
+    main = pack_rows(torch.randn(1280, 512, device="cuda", dtype=torch.bfloat16), "main")
+    swa_logical = positions[:, None] - 127 + torch.arange(128, device="cuda")
+    swa_page = swa_pages[requests[:, None], swa_logical.clamp_min(0) // page].long()
+    swa_slots = torch.where(
+        (swa_logical >= 0) & (swa_page >= 0), swa_page * page + swa_logical.remainder(page), -1
+    )
+    swa_slots[:, 1::11] = -1
+    swa_slots[5] = -1  # an empty SWA selection
+    main_logical = torch.randint(-1, 1040, (count, width), device="cuda")
+    visible = (positions + 1).clamp_max(1024)
+    sink = torch.randn(heads, device="cuda")
+    floors = torch.tensor([0, 873], device="cuda", dtype=torch.int64)
+    plan = CSA2SharedKVPlan(
+        query_requests=requests,
+        query_positions=positions,
+        swa_starts=torch.zeros(2, device="cuda", dtype=torch.int64),
+        swa_offsets=torch.tensor([1, 1 + lengths[0], 1 + lengths[0] + 127 + lengths[1]],
+                                 device="cuda", dtype=torch.int64),
+        main_offsets=torch.tensor([216, 216 + 48, 216 + 48 + 1040], device="cuda",
+                                  dtype=torch.int64),
+        swa_pages=swa_pages,
+        main_pages=main_pages,
+        swa_page_size=page,
+        main_page_size=page,
+        num_requests=2,
+        swa_rows=215,
+        main_rows=1088,
+        swa_first=torch.tensor([0, lengths[0]], device="cuda", dtype=torch.int64),
+        swa_floors=floors,
+        window=128,
+    )
+    taken = []
+    native = fi_sparse_prefill.FISharedPrefill.__call__
+
+    def spy(self, *args, **kwargs):
+        taken.append(True)
+        return native(self, *args, **kwargs)
+
+    monkeypatch.setattr(fi_sparse_prefill.FISharedPrefill, "__call__", spy)
+    outputs = []
+    for direct in (False, True):
+        monkeypatch.setattr(CSA2FlashInfer, "_use_fi_prefill", lambda *args, d=direct: d)
+        attn.__dict__.pop("_test_flash_helper", None)
+        metadata = CSA2TrtllmMetadata.for_query_tile(
+            q,
+            width,
+            staging_dtype=attn.staging_dtype,
+            context_lengths=lengths,
+            shared_rows=1 + plan.swa_rows + plan.main_rows,
+        )
+        metadata.shared_plan = plan
+        args = AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only,
+            attention_sinks=sink,
+            sparse_backend_args=CSA2BackendForwardArgs(
+                swa_pool=swa,
+                swa_indices=swa_slots,
+                main_pool=main if has_main else None,
+                topk_indices=main_logical if has_main else None,
+                main_logical_indices=main_logical if has_main else None,
+                main_mapping=(main_pages, page, 1040, requests, visible) if has_main else None,
+            ),
+        )
+        outputs.append(_helper_forward(attn, q.flatten(1), metadata, args).view_as(q))
+    torch.cuda.synchronize()
+    assert taken == [True]
+    torch.testing.assert_close(outputs[1], outputs[0], atol=0.03, rtol=0.03)
+    if not has_main:
+        torch.testing.assert_close(outputs[1][5], torch.zeros_like(q[5]), atol=0, rtol=0)
+
+
 @pytest.mark.cpu_only
 def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypatch):
     """Eager context phases must not accumulate one paged plan per query count."""

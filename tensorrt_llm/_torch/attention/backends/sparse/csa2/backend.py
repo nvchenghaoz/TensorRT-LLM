@@ -1262,6 +1262,9 @@ class CSA2FlashInfer:
         self._plans: dict[tuple[int, int, int, torch.device, float], CSA2FlashInfer._Plan] = {}
         self._workspaces: dict[torch.device, torch.Tensor] = {}
         self._paged_plans: dict[tuple, CSA2FlashInfer._Plan] = {}
+        # Shared-context prefill on SM120/SM121: FlashInfer's DeepSeek-V4.1 FullBF16
+        # direct sparse prefill reads the packed pools in place (no bank decode).
+        self._fi_prefill = None
 
     def __call__(
         self,
@@ -1405,22 +1408,117 @@ class CSA2FlashInfer:
             raise ValueError("CSA2 generation helper requires generation_only inputs")
         return self._forward_selected(q, metadata, forward_args)
 
-    def _forward_selected(self, q, metadata, forward_args):
-        if self.attention is None:
-            raise ValueError("CSA2 helper requires its attention backend")
-        inputs = self.attention.prepare_selected(q, metadata, forward_args)
-        shared = metadata.shared_plan is not None
-        query, values, selection, _, scale = inputs
-        width = selection.shape[1] if shared else values.shape[1]
-        key = (query.shape[0], query.shape[1], width, q.device, scale)
-        real_context = metadata.num_contexts > 0
-        if real_context:
+    def _evict_eager_plans(self, metadata, key) -> None:
+        if metadata.num_contexts > 0:
             # Whole eager phases have variable Q. Preserve plans that CUDA graphs
             # warm up or capture, but do not retain every historical eager shape.
             for cache in (self._plans, self._paged_plans):
                 for previous, plan in tuple(cache.items()):
                     if previous != key and previous[1:] == key[1:] and not plan.protected:
                         del cache[previous]
+
+    def _use_fi_prefill(self, q, metadata, forward_args) -> bool:
+        from .fi_sparse_prefill import MIN_QUERY_ROWS, fi_prefill_available
+
+        return (
+            q.is_cuda
+            and q.dtype == torch.bfloat16
+            and forward_args.attention_input_type == AttentionInputType.context_only
+            and metadata.shared_plan is not None
+            and self.attention is not None
+            and not self.attention.sparse_params.use_packed_sparse_attention
+            and getattr(metadata, "shared_pool", None) is not None
+            and metadata.shared_pool.dtype == torch.bfloat16
+            and metadata.num_tokens >= MIN_QUERY_ROWS
+            and not torch.cuda.is_current_stream_capturing()
+            and fi_prefill_available(q.device.index)
+        )
+
+    def _forward_fi_prefill(self, q, metadata, forward_args):
+        """Shared-context rows through FlashInfer's FullBF16 direct sparse prefill.
+
+        Reads the packed SWA/main pools in place; replaces the bank staging
+        (``stage_shared_rows``), the FA2 paged prefill and the sink correction. Falls
+        back to that staged path, on the same prepared inputs, for geometry the route
+        does not cover.
+        """
+        from . import fi_sparse_prefill as fsp
+
+        attention = self.attention
+        attention._validate_helper_output(q, forward_args)
+        # Publishes this layer's rows and runs its indexer: exactly once per call.
+        inputs = attention.prepare_sparse_inputs(q, metadata, forward_args)
+        count, heads = metadata.num_tokens, attention.num_heads
+        query = q.view(count, heads, _HEAD_DIM)
+        scale = 1.0 / (attention.q_scaling * math.sqrt(_HEAD_DIM))
+        sink = forward_args.attention_sinks
+        output = forward_args.output
+        has_main = inputs.topk_indices is not None
+        main_logical = inputs.main_logical_indices if has_main else None
+        mapping = inputs.main_mapping if has_main else None
+        if (
+            not inputs.projected_q_unit_scale
+            and (not has_main or (main_logical is not None and mapping is not None))
+            and fsp.supported(
+                query,
+                inputs.swa_pool,
+                inputs.swa_indices,
+                inputs.main_pool,
+                main_logical,
+                mapping,
+                metadata.shared_plan,
+            )
+        ):
+            if self._fi_prefill is None:
+                self._fi_prefill = fsp.FISharedPrefill()
+            if inputs.query_ready is not None:
+                inputs.query_ready.wait()
+            out = torch.empty_like(query) if output is None else output.view_as(query)
+            with torch.cuda.device(q.device):
+                self._fi_prefill(
+                    query,
+                    inputs.swa_pool,
+                    inputs.swa_indices,
+                    inputs.main_pool if has_main else None,
+                    main_logical,
+                    mapping,
+                    metadata.shared_plan,
+                    sink,
+                    scale,
+                    out,
+                )
+            # No bank was compacted: the next layer of this staging group that takes
+            # the staged path must compact its own.
+            metadata._csa2_shared_serial = None
+            return output if output is not None else out.flatten(1)
+        # The staged path on these prepared inputs (``prepare_selected``'s shared tail).
+        metadata.stage_selected(inputs, main_logical=inputs.main_logical_indices)
+        selection = metadata.prepared_indices
+        self._evict_eager_plans(metadata, (count, heads, selection.shape[1], q.device, scale))
+        with torch.cuda.device(q.device):
+            result = self.run_shared(
+                query,
+                metadata.shared_pool,
+                selection,
+                sink,
+                scale,
+                protect=metadata._csa2_graph_reserved,
+            ).flatten(1)
+        if output is not None:
+            output.copy_(result)
+            return output
+        return result
+
+    def _forward_selected(self, q, metadata, forward_args):
+        if self.attention is None:
+            raise ValueError("CSA2 helper requires its attention backend")
+        if self._use_fi_prefill(q, metadata, forward_args):
+            return self._forward_fi_prefill(q, metadata, forward_args)
+        inputs = self.attention.prepare_selected(q, metadata, forward_args)
+        shared = metadata.shared_plan is not None
+        query, values, selection, _, scale = inputs
+        width = selection.shape[1] if shared else values.shape[1]
+        self._evict_eager_plans(metadata, (query.shape[0], query.shape[1], width, q.device, scale))
         if shared:
             with torch.cuda.device(q.device):
                 result = self.run_shared(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
