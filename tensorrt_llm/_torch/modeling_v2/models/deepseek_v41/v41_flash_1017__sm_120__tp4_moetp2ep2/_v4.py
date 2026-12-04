@@ -3681,11 +3681,13 @@ class DeepseekV4Model(DecoderModel):
         if self.splits_mhc_boundaries:
             self.aux_stream_dict[AuxStreamType.MhcCoefficients] = torch.cuda.Stream()
 
+        # One gather launch per lookup: the masked lookup's CuTe DSL kernel serves only
+        # SM100-family GPUs, and its eager fallback is several launches per step.
         self.embed_tokens = Embedding(
             config.vocab_size,
             config.hidden_size,
             dtype=config.torch_dtype,
-            use_masked_embedding_kernel=True,
+            use_gather_kernel=True,
         )
 
         self.hc_head = HCHead(config.hc_mult, config.hidden_size) if self.uses_hc_head else None

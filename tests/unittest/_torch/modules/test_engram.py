@@ -864,3 +864,29 @@ def test_v41_wkv_shards_match_replicated_columns(monkeypatch: pytest.MonkeyPatch
         method.mark_flashinfer_autotuned()
     with flashinfer_mxfp8_decode_graph_capture():
         check()
+
+
+def test_engram_prewarm_covers_every_engram_subclass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Startup prewarm compiles the kernels of any Engram that has them, not only the
+    built-in DeepseekV41Engram (the modeling_v2 ModelCores carry their own copies)."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+    from tensorrt_llm._torch.modules.engram import Engram
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import DecoderWarmup
+
+    warmed = []
+
+    class _ModelCoreEngram(Engram):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+
+        def warmup_kernels(self) -> None:
+            warmed.append(type(self).__name__)
+
+    class _PlainEngram(_ModelCoreEngram):
+        warmup_kernels = None  # an Engram without kernels to compile
+
+    model = torch.nn.ModuleList([_ModelCoreEngram(), _PlainEngram(), torch.nn.Linear(1, 1)])
+    warmup = SimpleNamespace(model=model, mapping=SimpleNamespace(tp_size=1), dist=None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    DecoderWarmup._prewarm_engram_kernels(warmup, CSA2CacheManager.__new__(CSA2CacheManager))
+    assert warmed == ["_ModelCoreEngram"]
