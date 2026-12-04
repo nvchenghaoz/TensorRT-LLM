@@ -554,15 +554,21 @@ def ipc_combine(
 
 
 def ipc_all_gather_rows(
-    x: torch.Tensor, batch: Optional[int] = None, *, pdl: bool = False, trigger_early: bool = False
+    x: torch.Tensor,
+    batch: Optional[int] = None,
+    *,
+    pdl: bool = False,
+    trigger_early: bool = False,
+    band: Tuple[int, int] = SMALL_BAND,
 ) -> Optional[torch.Tensor]:
     """allgather(x, dim=0) in rank order ([W * rows, ...]; a byte copy, bitwise any all-gather) on the BF16 slab,
-    or None. batch: the decode batch the SMALL_BAND is checked on (default rows)."""
+    or None. batch: the decode batch the band is checked on (default rows); band: the caller's served decode
+    batches (default SMALL_BAND)."""
     st = _STATE
     if st is None or st.bf16 is None or not x.is_cuda or x.dim() < 1 or not x.is_contiguous():
         return None
     b = x.shape[0] if batch is None else int(batch)
-    if not SMALL_BAND[0] <= b <= SMALL_BAND[1] or not _stream_ok(st, x.device.index):
+    if not band[0] <= b <= band[1] or not _stream_ok(st, x.device.index):
         return None
     nb = x.numel() * x.element_size()
     if nb <= 0 or nb % 16 or not _aligned(x) or (nb // 16) * st.world > st.bf16.region:

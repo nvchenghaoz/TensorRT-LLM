@@ -120,18 +120,31 @@ def paged_decode_scores(
     rows: int,
     positions: Optional[torch.Tensor] = None,
     lengths: Optional[torch.Tensor] = None,
+    split: Optional[tuple[int, int]] = None,
+    limits: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """The reference of ``scores.paged_decode_scores`` (same signature): FP32 [rows, width] of batch rows
-    ``[row0, row0 + rows)``; also fills ``lengths`` when given."""
+    """The reference of ``scores.paged_decode_scores`` (same signature): FP32 [rows, out width] of batch
+    rows ``[row0, row0 + rows)``; also fills ``lengths`` when given."""
+    from . import scores as _scores
+
     batch = torch.arange(row0, row0 + rows, device=q_data.device)
     count, heads = q_data.shape[0], q_data.shape[1]
     q = decode_rows(q_data, q_scale.contiguous().view(torch.uint8).reshape(count, heads, 4))[batch]
-    columns = torch.arange(width, device=q_data.device)[None, :].expand(rows, -1)
-    logical = positions[batch].long() if positions is not None else columns
+    tp, rank = split if split is not None else (1, 0)
+    out_width = _scores.split_width(width, tp) if split is not None else width
+    source = _scores.split_columns(torch.arange(out_width, device=q_data.device), tp, rank)
+    inside = (source < width)[None, :].expand(rows, -1)
+    columns = source[None, :].expand(rows, -1)
+    if positions is not None:
+        logical = positions[batch].long().gather(1, columns.clamp(max=width - 1))
+    else:
+        logical = columns
+    logical = torch.where(inside, logical, -1)
     slot = slots(table, requests[batch], page_size, max_positions, pages.shape[0] * 64, logical)
     codes, scale = read_rows(pages, slot)
     keys = decode_rows(codes, scale)
     valid = (slot >= 0) & (logical < visible[batch].long()[:, None])
     if lengths is not None:
-        lengths.copy_(visible[batch].clamp(0, width).to(torch.int32))
+        limit = (limits if limits is not None else visible)[batch]
+        lengths.copy_(_scores.split_lengths(limit, width, tp, rank).clamp(max=out_width))
     return scores(q, keys, weights[batch], valid)

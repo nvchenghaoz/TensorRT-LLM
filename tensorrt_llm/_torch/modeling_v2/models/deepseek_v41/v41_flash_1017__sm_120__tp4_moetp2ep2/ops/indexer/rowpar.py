@@ -33,17 +33,19 @@ def row_split(b: int, tp: int, rank: int) -> tuple[int, int, int]:
     return m, first, max(0, min(m, b - first))
 
 
-def gather_rows(local: torch.Tensor, batch: int, mapping) -> torch.Tensor:
+def gather_rows(
+    local: torch.Tensor, batch: int, mapping, band: Optional[tuple[int, int]] = None
+) -> torch.Tensor:
     """All-gather ``local`` [m, k] over the TP group in rank order -> [tp * m, k].
 
     The ModelCore's IPC byte all-gather (``ops/comm/ipc.py``) serves it inside the decode graphs; it
-    answers ``None`` outside its batch band, its stream or its setup, and then TensorRT-LLM's NCCL
-    all-gather (equal sizes) runs. The route depends on shapes and process-wide state only, so every
-    rank takes the same one.
+    answers ``None`` outside its batch band (``band``, default its own), its stream or its setup, and
+    then TensorRT-LLM's NCCL all-gather (equal sizes) runs. The route depends on shapes and
+    process-wide state only, so every rank takes the same one.
     """
     from ..comm.ipc import ipc_all_gather_rows
 
-    full = ipc_all_gather_rows(local, batch)
+    full = ipc_all_gather_rows(local, batch, **({"band": band} if band is not None else {}))
     if full is None:
         from tensorrt_llm._torch.distributed.ops import allgather
 

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""This ModelCore's CSA2 indexer on SM120: row-parallel decode, and dense candidate consumers.
+"""This ModelCore's CSA2 indexer on SM120: row-parallel and split-key decode, and dense candidate
+consumers.
 
 Row-parallel decode. On SM120 the shared indexer scores decode rows as packed groups (there is no
 native paged decode scoring): each rank gathers every decode row's compressed prefix at the full
@@ -13,6 +14,15 @@ them with the shared exact decode Top-K and finalize, and the ranks all-gather t
 selections. Every indexer layer of the forward takes the same route (the gate depends on the batch
 geometry and the process only). The candidate source publishes candidates for its own rows only;
 its consumers, on the same rank and with the same split, read only those rows.
+
+Split-key decode. Generation-only batches of ``SPLITKEY_MIN_ROWS..SPLITKEY_MAX_ROWS`` rows with
+attention TP > 1 are too few rows to split: each rank instead scores every row over 1/tp of its keys
+(``ops/indexer/splitkey.py``: the key range dealt to the ranks in 64-column tiles, so any visible
+prefix splits evenly), selects each row's exact top-k among its keys, and the ranks all-gather the
+selected positions with their FP32 scores; every rank then selects the exact top-k of the ``tp *
+top_k`` candidates of each row (the shared decode Top-K and the shared mapped finalize). The
+candidate source keeps the packed groups (its publication needs every key's score on every rank),
+so its consumers read full candidate rows; a consumer splits its candidate columns the same way.
 
 Candidate consumers otherwise (a Reindex layer with a candidate source, layer 24 of the 1017
 checkpoint, selects its keys among the candidate positions its source, layer 20, published). The
@@ -44,6 +54,7 @@ from tensorrt_llm._torch.modules.top_k import TopKImplementation
 
 from .ops.indexer import rowpar as _rowpar
 from .ops.indexer import scores as _rowpar_scores
+from .ops.indexer import splitkey as _splitkey
 
 
 def candidate_logits(
@@ -65,6 +76,9 @@ def candidate_logits(
 # range. Smaller and larger batches keep the dense path.
 ROWPAR_MIN_ROWS = 9
 ROWPAR_MAX_ROWS = 128
+# Decode batches the split-key route serves (the c1 .. c8 decode graphs): every batch below the row split.
+SPLITKEY_MIN_ROWS = 1
+SPLITKEY_MAX_ROWS = ROWPAR_MIN_ROWS - 1
 
 # metadata attribute: {candidate source layer: its row-sharded publication tensor of this forward}
 _ROW_SHARDED = "_dsv41_rowpar_sharded_candidates"
@@ -118,7 +132,8 @@ def row_sharded(metadata: CSA2TrtllmMetadata, source: int, candidates: torch.Ten
 
 
 class Sm120Indexer(CSA2Indexer):
-    """``CSA2Indexer`` with the row-parallel SM120 decode and dense SM120 candidate consumers."""
+    """``CSA2Indexer`` with the row-parallel and split-key SM120 decode and dense SM120 candidate
+    consumers."""
 
     def sparse_attn_indexer(
         self,
@@ -143,6 +158,14 @@ class Sm120Indexer(CSA2Indexer):
             route = self._rowpar_route(metadata, count, q_fp8, q_scale, weights, source_candidates)
         if route is not None:
             return self._rowpar_indexer(
+                metadata, count, q_fp8, q_scale, weights, source_candidates, *route
+            )
+        if is_generation is None:
+            route = self._splitkey_route(
+                metadata, count, q_fp8, q_scale, weights, source_candidates
+            )
+        if route is not None:
+            return self._splitkey_indexer(
                 metadata, count, q_fp8, q_scale, weights, source_candidates, *route
             )
         if source_candidates is not None and row_sharded(
@@ -237,15 +260,66 @@ class Sm120Indexer(CSA2Indexer):
     ) -> Optional[tuple[int, int]]:
         """``(tp, rank)`` when this forward's rows take the row-parallel decode, else None.
 
-        Generation-only batches of ``ROWPAR_MIN_ROWS..ROWPAR_MAX_ROWS`` rows with attention TP > 1
-        (no attention DP) on SM120, with the exact radix decode Top-K and no GVR prior, and operands
-        the paged scorer serves. Every input is a host value of the batch geometry or the process,
-        identical on every rank and every indexer layer of the forward.
+        Generation-only batches of ``ROWPAR_MIN_ROWS..ROWPAR_MAX_ROWS`` rows, see ``_paged_route``.
+        """
+        if not ROWPAR_MIN_ROWS <= count <= ROWPAR_MAX_ROWS:
+            return None
+        return self._paged_route(metadata, count, q_data, q_scale, weights, candidates)
+
+    def _splitkey_route(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        q_data: torch.Tensor,
+        q_scale: Optional[torch.Tensor],
+        weights: torch.Tensor,
+        candidates: Optional[torch.Tensor],
+    ) -> Optional[tuple[int, int]]:
+        """``(tp, rank)`` when this layer's rows take the split-key decode, else None.
+
+        Generation-only batches of ``SPLITKEY_MIN_ROWS..SPLITKEY_MAX_ROWS`` rows (``_paged_route``)
+        on every layer but the candidate source, whose rank's share of the split columns holds at
+        least ``index_topk`` columns. Host values only: every rank takes the same route.
+        """
+        if not SPLITKEY_MIN_ROWS <= count <= SPLITKEY_MAX_ROWS:
+            return None
+        layer = self.layout.layer(self.layer_idx)
+        if layer.candidate_source == self.layer_idx:
+            return None
+        route = self._paged_route(metadata, count, q_data, q_scale, weights, candidates)
+        if route is None:
+            return None
+        width = (
+            candidates.shape[1]
+            if layer.consumes_candidates
+            else metadata.csa2_global_max_positions[layer.kv_source]
+        )
+        if _rowpar_scores.split_width(int(width), route[0]) < self.index_topk:
+            return None
+        if layer.consumes_candidates and not metadata.csa2_candidate_counts[
+            layer.candidate_source
+        ].is_contiguous():
+            return None
+        return route
+
+    def _paged_route(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        q_data: torch.Tensor,
+        q_scale: Optional[torch.Tensor],
+        weights: torch.Tensor,
+        candidates: Optional[torch.Tensor],
+    ) -> Optional[tuple[int, int]]:
+        """``(tp, rank)`` when this forward's ``count`` rows can take a paged TP-parallel decode.
+
+        Generation-only batches with attention TP > 1 (no attention DP) on SM120, with the exact
+        radix decode Top-K and no GVR prior, and operands the paged scorer serves. Every input is a
+        host value of the batch geometry or the process, identical on every rank and every indexer
+        layer of the forward.
         """
         mapping = getattr(metadata, "mapping", None)
         if mapping is None or mapping.enable_attention_dp or mapping.tp_size <= 1:
-            return None
-        if not ROWPAR_MIN_ROWS <= count <= ROWPAR_MAX_ROWS:
             return None
         if metadata.csa2_num_context_requests != 0 or q_scale is None or not q_data.is_cuda:
             return None
@@ -457,6 +531,88 @@ class Sm120Indexer(CSA2Indexer):
             gather=lambda local: _rowpar.gather_rows(local, count, metadata.mapping),
             candidates=candidates,
             publish=publish,
+        )
+        metadata.csa2_indices[self.layer_idx] = logical
+        return logical
+
+    def splitkey_local_select(
+        self, scores: torch.Tensor, out: torch.Tensor, lengths: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact top-k columns of FP32 ``scores`` [rows, width] over each row's leading ``lengths``
+        columns -> ``out`` [rows, top_k] (unordered; the pack drops -1 and ``-inf`` entries): the
+        shared exact decode Top-K, as ``rowpar_dense_select`` runs it."""
+        aux = self._radix_scratch(scores.shape[0], scores.device)
+        return self.select_prepared_scores(
+            scores,
+            out,
+            None,
+            lengths,
+            is_prefill=False,
+            radix_aux_indices=aux[0],
+            radix_aux_logits=aux[1],
+        )
+
+    def splitkey_merge(
+        self, scores: torch.Tensor, positions: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact top-k of the gathered candidates' FP32 ``scores`` [rows, tp * top_k] mapped to their
+        ``positions`` -> ``out`` [rows, top_k]: the shared exact decode Top-K, then the shared mapped
+        finalize (ascending positions of the finite selections, -1 padding)."""
+        rows, width = scores.shape
+        aux = self._radix_scratch(rows, scores.device)
+        self.select_prepared_scores(
+            scores,
+            out,
+            None,
+            None,
+            is_prefill=False,
+            radix_aux_indices=aux[0],
+            radix_aux_logits=aux[1],
+        )
+        return finalize_selection_(out, width, scores=scores, positions=positions)
+
+    def _splitkey_indexer(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        q_data: torch.Tensor,
+        q_scale: torch.Tensor,
+        weights: torch.Tensor,
+        candidates: Optional[torch.Tensor],
+        tp: int,
+        rank: int,
+    ) -> torch.Tensor:
+        """Split-key decode of every row (``ops/indexer/splitkey.py``) -> ``[count, index_topk]``."""
+        layer = self.layout.layer(self.layer_idx)
+        source = layer.kv_source
+        # Everything below may read the side stream's index weights.
+        self._join_index_ready()
+        counts = None
+        if candidates is not None:
+            counts = metadata.csa2_candidate_counts[layer.candidate_source].reshape(-1)
+            metadata.wait_candidates(layer.candidate_source)
+        logical = _splitkey.splitkey_decode(
+            q_data,
+            q_scale,
+            weights,
+            pages=metadata.kv_cache_manager.get_index_pages(source),
+            table=metadata.csa2_global_page_tables[source],
+            requests=metadata.csa2_token_requests,
+            visible=metadata.csa2_visible_lengths[self.layer_idx],
+            page_size=metadata.csa2_global_page_sizes[source],
+            max_positions=metadata.csa2_global_max_positions[source],
+            top_k=self.index_topk,
+            row_start=0,
+            row_end=count,
+            tp=tp,
+            rank=rank,
+            select=self.splitkey_local_select,
+            merge=self.splitkey_merge,
+            gather=lambda packed: _rowpar.gather_rows(
+                packed, count, metadata.mapping, band=(SPLITKEY_MIN_ROWS, SPLITKEY_MAX_ROWS)
+            ),
+            candidates=candidates,
+            counts=counts,
         )
         metadata.csa2_indices[self.layer_idx] = logical
         return logical

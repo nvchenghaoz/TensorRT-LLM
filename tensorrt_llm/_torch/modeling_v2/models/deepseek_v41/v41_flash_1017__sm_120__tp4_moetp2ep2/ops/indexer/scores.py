@@ -25,6 +25,13 @@ negative, not visible, past ``max_positions``, unmapped or past the pool score `
 with no valid column reads no keys, so the static decode width (``max_positions``) costs scoring
 time only for the visible prefix.
 
+Key split (``split=(tp, rank)``, the split-key decode of ``splitkey.py``): the source columns (the
+logical positions or the candidate columns) are dealt to the ranks in tiles of ``DECODE_BLOCK``,
+tile ``t`` to rank ``t % tp``, and output column ``j`` of rank ``rank`` is source column
+``((j // DECODE_BLOCK) * tp + rank) * DECODE_BLOCK + j % DECODE_BLOCK``. Any visible prefix is
+then shared evenly (to within a tile) and each rank's visible columns stay a prefix of its own.
+Every score is the same per-(row, key) computation as without the split, so it is bitwise equal.
+
 ``paged_decode_scores`` returns ``None`` when the route does not apply (no Triton or CUDA, other
 dtypes or layouts), so callers keep their path.
 """
@@ -114,6 +121,7 @@ if triton is not None:
     @triton.jit(
         do_not_specialize=[
             "row0",
+            "split_rank",
             "table_rows",
             "table_cols",
             "table_stride",
@@ -124,6 +132,7 @@ if triton is not None:
             "req_ptr",
             "vis_ptr",
             "len_ptr",
+            "lim_ptr",
         ]
     )
     def _paged_decode_scores_kernel(
@@ -137,8 +146,12 @@ if triton is not None:
         pos_ptr,
         out_ptr,
         len_ptr,
+        lim_ptr,
         row0,
         width,
+        src_width,
+        split_tp,
+        split_rank,
         w_stride,
         out_stride,
         pos_stride,
@@ -155,28 +168,43 @@ if triton is not None:
         BC: tl.constexpr,
         HAS_POS: tl.constexpr,
         WRITE_LEN: tl.constexpr,
+        HAS_LIM: tl.constexpr,
         ALIGN: tl.constexpr,
         QALIGN: tl.constexpr,
     ):
         """One program per (output row i, tile of BC columns); output row i is batch row row0 + i.
-        With WRITE_LEN, the first tile also writes the row's visible width min(max(vis, 0), width)."""
+        Output tile ``cb`` holds source tile ``cb * split_tp + split_rank`` (the key split; tp 1,
+        rank 0 without it); source columns at or past ``src_width`` score -inf. With WRITE_LEN, the
+        first tile also writes how many of the row's output columns lie below its limit (the visible
+        length, or ``lim_ptr``'s with HAS_LIM) clamped to ``[0, src_width]``: without the split,
+        ``min(max(limit, 0), width)``."""
         i = tl.program_id(0)
         cb = tl.program_id(1)
         g = (row0 + i).to(tl.int64)
         c = cb * BC + tl.arange(0, BC)
+        sc = (cb * split_tp + split_rank).to(tl.int64) * BC + tl.arange(0, BC)
         cm = c < width
+        sm = cm & (sc < src_width)
         if HAS_POS:
-            pos = tl.load(pos_ptr + g * pos_stride + c, mask=cm, other=-1).to(tl.int64)
+            pos = tl.load(pos_ptr + g * pos_stride + sc, mask=sm, other=-1).to(tl.int64)
         else:
-            pos = c.to(tl.int64)
+            pos = sc
         req = tl.load(req_ptr + g).to(tl.int64)
         vis = tl.load(vis_ptr + g).to(tl.int64)
         if WRITE_LEN:
             if cb == 0:
-                tl.store(len_ptr + i, tl.minimum(tl.maximum(vis, 0), width).to(tl.int32))
+                if HAS_LIM:
+                    lim = tl.load(lim_ptr + g).to(tl.int64)
+                else:
+                    lim = vis
+                v = tl.minimum(tl.maximum(lim, 0), src_width)
+                tiles = v // BC
+                full = (tiles - split_rank + split_tp - 1) // split_tp
+                part = tl.where(tiles % split_tp == split_rank, v - tiles * BC, 0)
+                tl.store(len_ptr + i, tl.minimum(full * BC + part, width).to(tl.int32))
         safe = tl.maximum(pos, 0)
         col = safe // page_size
-        valid = cm & (pos >= 0) & (pos < vis) & (pos < max_positions) & (col < table_cols)
+        valid = sm & (pos >= 0) & (pos < vis) & (pos < max_positions) & (col < table_cols)
         valid = valid & (req >= 0) & (req < table_rows)
         req_c = tl.minimum(tl.maximum(req, 0), table_rows - 1)
         phys = tl.load(table_ptr + req_c * table_stride + col, mask=valid, other=-1).to(tl.int64)
@@ -207,6 +235,28 @@ if triton is not None:
 
 def triton_available() -> bool:
     return triton is not None
+
+
+def split_width(width: int, tp: int) -> int:
+    """Output columns of one rank under the key split of ``width`` source columns over ``tp`` ranks:
+    ``ceil(ceil(width / DECODE_BLOCK) / tp)`` tiles."""
+    return -(-(-(-width // DECODE_BLOCK)) // tp) * DECODE_BLOCK
+
+
+def split_columns(columns: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
+    """The source columns of output ``columns`` (int64) of rank ``rank`` under the key split."""
+    columns = columns.long()
+    return ((columns // DECODE_BLOCK) * tp + rank) * DECODE_BLOCK + columns % DECODE_BLOCK
+
+
+def split_lengths(limits: torch.Tensor, width: int, tp: int, rank: int) -> torch.Tensor:
+    """int32: how many output columns of rank ``rank`` lie below each row's ``limits`` (clamped to
+    ``[0, width]``) under the key split of ``width`` source columns: the kernel's WRITE_LEN."""
+    v = limits.long().clamp(0, width)
+    tiles = v // DECODE_BLOCK
+    full = (tiles - rank + tp - 1) // tp
+    part = torch.where(tiles % tp == rank, v - tiles * DECODE_BLOCK, 0)
+    return (full * DECODE_BLOCK + part).clamp(max=split_width(width, tp)).to(torch.int32)
 
 
 def _align(t: torch.Tensor, *strides: int) -> int:
@@ -316,6 +366,8 @@ def paged_decode_scores(
     rows: int,
     positions: Optional[torch.Tensor] = None,
     lengths: Optional[torch.Tensor] = None,
+    split: Optional[tuple[int, int]] = None,
+    limits: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """FP32 ``[rows, width]`` scores of batch rows ``[row0, row0 + rows)`` over paged FP4 index keys.
 
@@ -326,8 +378,13 @@ def paged_decode_scores(
     token -> request row; ``visible`` [count] the visible key counts. Column ``j`` of output row i is
     logical position ``j`` or ``positions[row0 + i, j]`` (int32/int64 [count, width]: published
     candidates, -1 padded). Every column that is not a valid, visible, backed position is ``-inf``.
-    ``lengths`` (int32 [rows], dense columns only): receives each row's visible width
-    ``min(max(visible, 0), width)``. ``None`` when the route does not apply.
+    ``lengths`` (int32 [rows]): receives each row's visible width ``min(max(visible, 0), width)``
+    (dense columns), or with ``limits`` (int32/int64 [count]: the candidate counts) each row's
+    ``min(max(limits, 0), width)``.
+
+    ``split=(tp, rank)``: the key split (module docstring). ``width`` stays the source width; the
+    output is ``[rows, split_width(width, tp)]`` and ``lengths`` count this rank's output columns
+    below the row's limit (``split_lengths``). ``None`` when the route does not apply.
     """
     if (
         rows <= 0
@@ -337,21 +394,33 @@ def paged_decode_scores(
         )
     ):
         return None
+    tp, rank = (int(split[0]), int(split[1])) if split is not None else (1, 0)
+    if tp < 1 or not 0 <= rank < tp:
+        return None
     if lengths is not None and (
-        positions is not None
+        (positions is not None) != (limits is not None)
         or lengths.dtype != torch.int32
         or lengths.shape != (rows,)
         or not lengths.is_contiguous()
     ):
         return None
+    if limits is not None and (
+        lengths is None
+        or limits.dim() != 1
+        or limits.shape[0] < row0 + rows
+        or limits.dtype not in (torch.int32, torch.int64)
+        or limits.stride(0) != 1
+    ):
+        return None
+    out_width = split_width(width, tp) if split is not None else int(width)
     count, heads = q_data.shape[0], q_data.shape[1]
     words = scale_words(q_scale, count * heads)
     page_bytes = pages.stride(0)
     align = _align(pages, page_bytes, INDEX_CODE_BYTES)
     qalign = _align(q_data, INDEX_CODE_BYTES)
-    out = torch.empty((rows, width), dtype=torch.float32, device=q_data.device)
+    out = torch.empty((rows, out_width), dtype=torch.float32, device=q_data.device)
     table_rows, table_cols = int(table.shape[0]), int(table.shape[1])
-    _paged_decode_scores_kernel[(rows, triton.cdiv(width, DECODE_BLOCK))](
+    _paged_decode_scores_kernel[(rows, triton.cdiv(out_width, DECODE_BLOCK))](
         q_data.view(torch.uint8),
         words,
         weights,
@@ -362,8 +431,12 @@ def paged_decode_scores(
         positions if positions is not None else requests,
         out,
         lengths if lengths is not None else out,
+        limits if limits is not None else requests,
         int(row0),
+        out_width,
         int(width),
+        tp,
+        rank,
         int(weights.stride(0)),
         int(out.stride(0)),
         int(positions.stride(0)) if positions is not None else 0,
@@ -380,6 +453,7 @@ def paged_decode_scores(
         BC=DECODE_BLOCK,
         HAS_POS=positions is not None,
         WRITE_LEN=lengths is not None,
+        HAS_LIM=limits is not None,
         ALIGN=align,
         QALIGN=qalign,
         num_warps=DECODE_WARPS,
