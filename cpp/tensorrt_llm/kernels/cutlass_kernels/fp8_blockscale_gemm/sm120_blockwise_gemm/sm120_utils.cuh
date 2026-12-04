@@ -72,7 +72,12 @@ struct SM120BlockScaledBuilder
     using PermMmaTileM = Int<32>;
     // using PermMmaTileN = Int<64>;
     // using PermMmaTileM = Layout<Shape<_16,_2,_2>, Stride<_1, _32, _16>>;
-    using PermMmaTileN = Layout<Shape<_8, _4, _4>, Stride<_1, _32, _8>>;
+    // N permutation: each of the 4 N-warps owns a contiguous kTileN/4 column slice. TileN 64 (the narrow-N tiles of
+    // the M > 64 tile heuristic) runs the same MMA instruction chain over K per output element, so its result is
+    // bitwise identical to TileN 128.
+    static_assert(kTileN == 64 || kTileN == 128, "kTileN must be 64 or 128");
+    using PermMmaTileN = std::conditional_t<(kTileN == 128), Layout<Shape<_8, _4, _4>, Stride<_1, _32, _8>>,
+        Layout<Shape<_8, _4, _2>, Stride<_1, _16, _8>>>;
     using PermMmaTileK = Underscore;
     using MMA_Atom = MMA_Atom<SM120::BLOCKSCALED::SM120_16x8x32_TN_VS<float_e4m3_t, float_e4m3_t, float, float_ue8m0_t,
         32>>; // sm120 16x8x32 fp8 mma

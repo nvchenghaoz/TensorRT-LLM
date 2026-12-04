@@ -386,6 +386,41 @@ def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
     _assert_fp8_close(cute_dsl_output, output_expected, max_diff=1e-3)
 
 
+def _sm120_gemm(a: torch.Tensor, b_fp8: torch.Tensor,
+                b_sf: torch.Tensor) -> torch.Tensor:
+    a_fp8, a_sf = fp8_utils.per_token_quant_and_transform(a)
+    return torch.ops.trtllm.fp8_block_scaling_gemm(a_fp8, b_fp8, a_sf, b_sf)
+
+
+@pytest.mark.skipif(not isSM120Family(),
+                    reason="The test is for SM120 family only. "
+                    "Current SM is %d." % getSMVersion())
+@pytest.mark.parametrize("k, n", [(5120, 2304), (4096, 1024)])
+def test_fp8_block_scale_gemm_sm120_tiles_bitwise(k, n):
+    """M > 64 picks its tile by wave cost; every tile gives the same bits.
+
+    Per-token activation quantization is row-local, so the first m rows of the
+    M = 2048 problem are the m-row problem. These prefixes select every tile
+    (32x64, 64x64, 64x128, 96x128, 128x128) on 170-188 SMs.
+    """
+    a, b = _make_bf16_gemm_inputs(2048, n, k, seed=0)
+    b_fp8, b_sf = per_block_cast_to_fp8_e8m0(b)
+    b_sf = fp8_utils.transform_sf_into_required_layout(b_sf,
+                                                       mn=b_fp8.shape[0],
+                                                       k=b_fp8.shape[1],
+                                                       recipe=(1, 128, 128),
+                                                       is_sfa=False)
+    full = _sm120_gemm(a, b_fp8, b_sf)
+    _assert_fp8_close(full, a.float() @ b.float().t(), max_diff=1e-3)
+    for m in (65, 200, 256, 384, 768, 1024, 1500):
+        torch.testing.assert_close(_sm120_gemm(a[:m].contiguous(), b_fp8,
+                                               b_sf),
+                                   full[:m],
+                                   rtol=0,
+                                   atol=0,
+                                   msg=lambda msg: f"m={m}: {msg}")
+
+
 @pytest.mark.skipif(
     getSMVersion() not in (90, 89, 120, 121),
     reason="The test is for Hopper, Ada, and SM120 family only. "
