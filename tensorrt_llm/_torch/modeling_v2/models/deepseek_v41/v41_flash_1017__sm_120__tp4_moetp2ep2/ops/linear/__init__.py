@@ -15,6 +15,7 @@ Modules:
   wo_a_smallm         grouped wo_a with o's FP8 1x32 quant in the prologue (M <= 32) or quant_act + MX GEMM (above).
   linear_bf16_smallm  M 9..16 BF16 split-K for the indexer weights_proj / wk shapes.
   mm_arms             32 < M <= 128 and prefill FlashInfer mm_mxfp8 arms (cuDNN / CUTLASS tactic).
+  mxfp8_ws            persistent warp-specialized MXFP8 GEMM (native czie_mxfp8_ws_mm) for the prefill Engram WKV.
   quant, mx_kstep,    shared Triton helpers (DeepSeek act_quant semantics, dot_scaled k-step, rmsnorm / swiglu
   elementwise, pdl    with fused FP8 swizzled-scale epilogues, PDL launch switches).
 """

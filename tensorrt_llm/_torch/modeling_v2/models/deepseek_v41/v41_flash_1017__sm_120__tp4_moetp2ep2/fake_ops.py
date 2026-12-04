@@ -190,3 +190,8 @@ def _(
 ):
     rank = w.numel() // o.shape[1]
     return o.new_empty((o.shape[0], groups * rank))
+
+
+@torch.library.register_fake(f"{_NS}::czie_mxfp8_ws_mm")
+def _(xq, xs, w, s, out, bn, bk, stages, epi, ctas):
+    return None

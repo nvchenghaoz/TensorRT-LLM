@@ -828,11 +828,19 @@ class DeepseekV41Engram(Engram):
             _copy_wkv_shard_scales(self._kv_shard.proj, proj, self.tp_rank)
         return True
 
-    def _kv_projection_for(self, rows: int) -> tuple[nn.Module, bool]:
+    def _replicated_kv(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """The replicated WKV: on SM120 at prefill M 2049..2112 the persistent warp-specialized MXFP8
+        GEMM (``ops/linear/mxfp8_ws``, bitwise the Linear's CUTLASS GEMM), else ``kv_proj``."""
+        from .ops.linear.api import engram_wkv_prefill
+
+        kv = engram_wkv_prefill(self.kv_proj, embeddings)
+        return kv if kv is not None else self.kv_proj(embeddings)
+
+    def _kv_projection_for(self, rows: int) -> tuple[Callable[[torch.Tensor], torch.Tensor], bool]:
         """The projection a precomputed WKV of ``rows`` rows runs: this rank's shard while the
         peer-memory gather takes ``[rows, out / tp]``, else the replicated WKV (logged once)."""
         if self._kv_shard is None:
-            return self.kv_proj, False
+            return self._replicated_kv, False
         shard = self._kv_shard.proj
         limit = self._ll_allgather.max_shard_words * 4
         if rows * shard.out_features * self.config.dtype.itemsize <= limit:
@@ -844,7 +852,7 @@ class DeepseekV41Engram(Engram):
                 f"peer-memory gather ({limit // 1024} KB per rank); such batches project the "
                 "replicated WKV"
             )
-        return self.kv_proj, False
+        return self._replicated_kv, False
 
     def precompute(
         self,
@@ -989,7 +997,7 @@ class DeepseekV41Engram(Engram):
         which ``forward`` gathers.
         """
         if self.stream is None:
-            return self.kv_proj(self._combine_embeddings(embeddings))
+            return self._replicated_kv(self._combine_embeddings(embeddings))
 
         caller_stream = torch.cuda.current_stream()
         caller_stream.wait_event(self.sync_event)
@@ -1055,7 +1063,7 @@ class DeepseekV41Engram(Engram):
                 embeddings = self._combine_embeddings(embeddings)
             if hidden_states.shape[0] == 0:
                 return hidden_states if add_residual else torch.zeros_like(hidden_states)
-            kv = self.kv_proj(embeddings)
+            kv = self._replicated_kv(embeddings)
         elif isinstance(precomputed_kv, _EngramKvShard):
             # precompute_kv shards only what the gather takes; every rank gathers the same shape.
             kv = self._ll_allgather.gather(precomputed_kv.shard)
