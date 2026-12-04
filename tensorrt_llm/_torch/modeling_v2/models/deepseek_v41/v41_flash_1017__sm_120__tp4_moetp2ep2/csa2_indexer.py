@@ -21,8 +21,13 @@ attention TP > 1 are too few rows to split: each rank instead scores every row o
 prefix splits evenly), selects each row's exact top-k among its keys, and the ranks all-gather the
 selected positions with their FP32 scores; every rank then selects the exact top-k of the ``tp *
 top_k`` candidates of each row (the shared decode Top-K and the shared mapped finalize). The
-candidate source keeps the packed groups (its publication needs every key's score on every rank),
-so its consumers read full candidate rows; a consumer splits its candidate columns the same way.
+candidate source cannot split (its publication needs every key's score on every rank): at these
+batches every rank scores all of its rows' keys with the paged scorer (``rowpar_decode`` with one
+rank, a single launch over every key tile instead of one under-occupied DeepGEMM call per packed
+group) and publishes full candidate rows; a consumer splits its candidate columns like any layer.
+Every selection of these batches (per rank, merge, and the source's) runs the exact CuTe DSL
+radix-filter decode Top-K where CuTe DSL is available (``small_decode_select``), else the exact
+CUDA radix decode Top-K.
 
 Candidate consumers otherwise (a Reindex layer with a candidate source, layer 24 of the 1017
 checkpoint, selects its keys among the candidate positions its source, layer 20, published). The
@@ -38,6 +43,7 @@ from __future__ import annotations
 from typing import Callable, Optional
 
 import torch
+import torch.nn.functional as F
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
@@ -49,8 +55,9 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
     CSA2TrtllmMetadata,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import INDEX_PAGE_ROWS
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.distributed.ops import allgather
-from tensorrt_llm._torch.modules.top_k import TopKImplementation
+from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 
 from .ops.indexer import rowpar as _rowpar
 from .ops.indexer import scores as _rowpar_scores
@@ -167,6 +174,12 @@ class Sm120Indexer(CSA2Indexer):
         if route is not None:
             return self._splitkey_indexer(
                 metadata, count, q_fp8, q_scale, weights, source_candidates, *route
+            )
+        if is_generation is None and self._small_source_route(
+            metadata, count, q_fp8, q_scale, weights
+        ):
+            return self._rowpar_indexer(
+                metadata, count, q_fp8, q_scale, weights, None, 1, 0, sharded=False, small=True
             )
         if source_candidates is not None and row_sharded(
             metadata, layer.candidate_source, source_candidates
@@ -302,6 +315,23 @@ class Sm120Indexer(CSA2Indexer):
             return None
         return route
 
+    def _small_source_route(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        count: int,
+        q_data: torch.Tensor,
+        q_scale: Optional[torch.Tensor],
+        weights: torch.Tensor,
+    ) -> bool:
+        """Whether the candidate source scores this forward's rows itself on every rank (one-rank
+        ``rowpar_decode``, full publication): the split-key batches, gated as ``_paged_route``."""
+        if not SPLITKEY_MIN_ROWS <= count <= SPLITKEY_MAX_ROWS:
+            return False
+        layer = self.layout.layer(self.layer_idx)
+        if layer.candidate_source != self.layer_idx or layer.consumes_candidates:
+            return False
+        return self._paged_route(metadata, count, q_data, q_scale, weights, None) is not None
+
     def _paged_route(
         self,
         metadata: CSA2TrtllmMetadata,
@@ -371,13 +401,14 @@ class Sm120Indexer(CSA2Indexer):
         count: int,
         max_positions: int,
         visible: torch.Tensor,
+        sharded: bool = True,
     ) -> Callable[[torch.Tensor, int, Optional[torch.Tensor]], None]:
         """The candidate source's publication buffers (as the shared indexer allocates them), and
         the hook that publishes one rank's rows from its FP32 scores.
 
-        Only this rank's rows are published (the rest keep -1 candidates and zero counts) and the
-        publication is marked row-sharded: its consumers take the row-parallel decode too and read
-        only the rows this rank owns.
+        Only this rank's rows are published (the rest keep -1 candidates and zero counts) and, with
+        ``sharded``, the publication is marked row-sharded: its consumers take the row-parallel
+        decode too and read only the rows this rank owns. Without it the rank publishes every row.
         """
         device = visible.device
         self._configure_candidate_topk(max_positions)
@@ -396,7 +427,8 @@ class Sm120Indexer(CSA2Indexer):
             counts = torch.zeros((count, 1), dtype=torch.int32, device=device)
             metadata.csa2_candidate_blocks[self.layer_idx] = blocks
             metadata.csa2_candidate_counts[self.layer_idx] = counts
-        metadata.__dict__.setdefault(_ROW_SHARDED, {})[self.layer_idx] = published
+        if sharded:
+            metadata.__dict__.setdefault(_ROW_SHARDED, {})[self.layer_idx] = published
 
         def publish(scores: torch.Tensor, first: int, lengths: Optional[torch.Tensor]) -> None:
             # Dense columns are logical positions and every unbacked or invisible one is -inf
@@ -426,24 +458,88 @@ class Sm120Indexer(CSA2Indexer):
         indices = torch.empty((rows, 10, self.index_topk), dtype=torch.int32, device=device)
         return indices, torch.empty_like(indices, dtype=torch.float32)
 
+    def _small_decode_top_k(self) -> Optional[TopK]:
+        """The exact CuTe DSL radix-filter decode Top-K of the split-key batches, or None."""
+        if not IS_CUTLASS_DSL_AVAILABLE:
+            return None
+        selector = self.__dict__.get("_small_top_k")
+        if selector is None:
+            selector = TopK(
+                self.index_topk,
+                prefill_implementation=self._exact_top_k,
+                decode_implementation=TopKImplementation.CUTE_DSL_RADIX,
+                wide_fp32_rows=True,
+                split_long_rows=True,
+            )
+            # A plain attribute: the selector holds no state worth registering.
+            self.__dict__["_small_top_k"] = selector
+        return selector
+
+    def small_decode_select(
+        self, scores: torch.Tensor, out: torch.Tensor, lengths: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        """Exact top-k columns of FP32 ``scores`` [rows, width] over each row's leading ``lengths``
+        columns (all when None) -> ``out`` [rows, top_k], unordered: the CuTe DSL radix-filter
+        decode Top-K (one launch per call, padded to its 32-byte rows when needed), or without
+        CuTe DSL the shared CUDA radix decode Top-K."""
+        rows, width = scores.shape
+        selector = self._small_decode_top_k()
+        if selector is None or rows == 0 or width == 0:
+            aux = self._radix_scratch(rows, scores.device)
+            return self.select_prepared_scores(
+                scores,
+                out,
+                None,
+                lengths,
+                is_prefill=False,
+                radix_aux_indices=aux[0],
+                radix_aux_logits=aux[1],
+            )
+        if lengths is None:
+            lengths = self._constant_rows(rows, width, scores.device)
+        if (
+            scores.stride(1) != 1
+            or scores.stride(0) % 8
+            or scores.data_ptr() % 32
+            or scores.shape[1] % 8
+        ):
+            scores = F.pad(scores.contiguous(), (0, -width % 8), value=-torch.inf)
+        return selector(
+            scores,
+            out,
+            is_prefill=False,
+            sequence_lengths=lengths,
+            scan_lengths=lengths,
+            next_n=1,
+            max_seq_len=scores.shape[1],
+        )
+
     def rowpar_dense_select(
-        self, scores: torch.Tensor, out: torch.Tensor, lengths: torch.Tensor
+        self,
+        scores: torch.Tensor,
+        out: torch.Tensor,
+        lengths: torch.Tensor,
+        small: bool = False,
     ) -> torch.Tensor:
         """Exact top-k of dense FP32 ``scores`` [rows, width] (column = logical position, -inf where
         not selectable) over each row's leading ``lengths`` columns -> ``out`` [rows, top_k]: the
-        shared exact decode Top-K, then the shared finalize (ascending positions of the finite
-        selections, -1 padding), as the packed decode groups select."""
+        shared exact decode Top-K (``small``: ``small_decode_select``), then the shared finalize
+        (ascending positions of the finite selections, -1 padding), as the packed decode groups
+        select."""
         rows, width = scores.shape
-        aux = self._radix_scratch(rows, scores.device)
-        self.select_prepared_scores(
-            scores,
-            out,
-            None,
-            lengths,
-            is_prefill=False,
-            radix_aux_indices=aux[0],
-            radix_aux_logits=aux[1],
-        )
+        if small:
+            self.small_decode_select(scores, out, lengths)
+        else:
+            aux = self._radix_scratch(rows, scores.device)
+            self.select_prepared_scores(
+                scores,
+                out,
+                None,
+                lengths,
+                is_prefill=False,
+                radix_aux_indices=aux[0],
+                radix_aux_logits=aux[1],
+            )
         return finalize_selection_(
             out,
             width,
@@ -486,8 +582,13 @@ class Sm120Indexer(CSA2Indexer):
         candidates: Optional[torch.Tensor],
         tp: int,
         rank: int,
+        sharded: bool = True,
+        small: bool = False,
     ) -> torch.Tensor:
-        """Row-parallel decode of every row (``ops/indexer/rowpar.py``) -> ``[count, index_topk]``."""
+        """Row-parallel decode of every row (``ops/indexer/rowpar.py``) -> ``[count, index_topk]``.
+
+        ``sharded``: a candidate source's publication is row-sharded (False with one rank: it
+        publishes every row). ``small``: dense rows select with ``small_decode_select``."""
         layer = self.layout.layer(self.layer_idx)
         source = layer.kv_source
         visible = metadata.csa2_visible_lengths[self.layer_idx]
@@ -498,7 +599,7 @@ class Sm120Indexer(CSA2Indexer):
 
         publish = None
         if layer.candidate_source == self.layer_idx:
-            publish = self._rowpar_publication(metadata, count, max_positions, visible)
+            publish = self._rowpar_publication(metadata, count, max_positions, visible, sharded)
         if candidates is not None:
             counts = metadata.csa2_candidate_counts[layer.candidate_source].reshape(-1)
             metadata.wait_candidates(layer.candidate_source)
@@ -510,7 +611,7 @@ class Sm120Indexer(CSA2Indexer):
         else:
 
             def select(scores, out, first, lengths) -> None:
-                self.rowpar_dense_select(scores, out, lengths)
+                self.rowpar_dense_select(scores, out, lengths, small)
 
         logical = _rowpar.rowpar_decode(
             q_data,
@@ -539,37 +640,18 @@ class Sm120Indexer(CSA2Indexer):
         self, scores: torch.Tensor, out: torch.Tensor, lengths: torch.Tensor
     ) -> torch.Tensor:
         """Exact top-k columns of FP32 ``scores`` [rows, width] over each row's leading ``lengths``
-        columns -> ``out`` [rows, top_k] (unordered; the pack drops -1 and ``-inf`` entries): the
-        shared exact decode Top-K, as ``rowpar_dense_select`` runs it."""
-        aux = self._radix_scratch(scores.shape[0], scores.device)
-        return self.select_prepared_scores(
-            scores,
-            out,
-            None,
-            lengths,
-            is_prefill=False,
-            radix_aux_indices=aux[0],
-            radix_aux_logits=aux[1],
-        )
+        columns -> ``out`` [rows, top_k] (unordered; the pack drops -1 and ``-inf`` entries):
+        ``small_decode_select``."""
+        return self.small_decode_select(scores, out, lengths)
 
     def splitkey_merge(
         self, scores: torch.Tensor, positions: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
         """Exact top-k of the gathered candidates' FP32 ``scores`` [rows, tp * top_k] mapped to their
-        ``positions`` -> ``out`` [rows, top_k]: the shared exact decode Top-K, then the shared mapped
+        ``positions`` -> ``out`` [rows, top_k]: ``small_decode_select``, then the shared mapped
         finalize (ascending positions of the finite selections, -1 padding)."""
-        rows, width = scores.shape
-        aux = self._radix_scratch(rows, scores.device)
-        self.select_prepared_scores(
-            scores,
-            out,
-            None,
-            None,
-            is_prefill=False,
-            radix_aux_indices=aux[0],
-            radix_aux_logits=aux[1],
-        )
-        return finalize_selection_(out, width, scores=scores, positions=positions)
+        self.small_decode_select(scores, out, None)
+        return finalize_selection_(out, scores.shape[1], scores=scores, positions=positions)
 
     def _splitkey_indexer(
         self,

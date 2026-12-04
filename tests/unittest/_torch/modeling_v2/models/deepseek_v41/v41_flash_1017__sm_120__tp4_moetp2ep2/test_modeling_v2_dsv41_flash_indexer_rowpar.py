@@ -10,7 +10,8 @@
 - SM120: the Triton paged decode scores against the PyTorch reference; the ModelCore's selections
   (the shared exact decode Top-K and finalize, and the consumer's mapped selection) are exact top-k
   sets of those scores. The key-split scores are the unsplit scores' columns, bitwise, and the
-  Triton pack / unpack equal their PyTorch forms.
+  Triton pack / unpack equal their PyTorch forms. The small-batch CuTe DSL decode Top-K selects
+  what the CUDA radix decode Top-K selects.
 - 4 SM120 GPUs: the row-parallel route (rows 10 and 16) and the split-key route (rows 1, 4 and 8 over
   10240 positions) with an NCCL all-gather (eager) and the IPC all-gather inside a captured CUDA graph
   (replayed after the visible lengths change) equal one rank scoring every row and key, bitwise.
@@ -474,6 +475,31 @@ def test_split_scores_and_pack(candidates):
     merged = splitkey.unpack(gathered, tp, count, _TOP_K)
     want = splitkey.unpack(gathered.cpu(), tp, count, _TOP_K)
     assert all(torch.equal(g.cpu(), w) for g, w in zip(merged, want))
+
+
+@_needs_sm120
+def test_small_decode_select_matches_radix():
+    indexer = _indexer()
+    if indexer._small_decode_top_k() is None:
+        pytest.skip("no CuTe DSL")
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    # 10240: one long row; 2560 / 2048: a split-key rank's columns and the merge; 4001: padded rows
+    for rows, width in ((1, 10240), (8, 2560), (4, 2048), (8, 4001)):
+        scores = torch.randn((rows, width), generator=gen).cuda()
+        scores[:, ::7] = float("-inf")
+        lengths = torch.full((rows,), width, dtype=torch.int32)
+        if rows > 1:
+            lengths[1] = _TOP_K // 3
+        if rows > 2:
+            lengths[2] = 0
+        lengths = lengths.cuda()
+        small = torch.empty((rows, _TOP_K), dtype=torch.int32, device="cuda")
+        radix = torch.empty_like(small)
+        indexer.rowpar_dense_select(scores, small, lengths, small=True)
+        indexer.rowpar_dense_select(scores, radix, lengths)
+        assert torch.equal(small, radix), (rows, width)
+        beyond = torch.arange(width, device="cuda")[None, :] >= lengths[:, None]
+        _assert_exact_topk(small, scores.masked_fill(beyond, float("-inf")), _TOP_K)
 
 
 # ---- 4 SM120 GPUs: the row-parallel and split-key routes, eager and captured ----------------------------------
