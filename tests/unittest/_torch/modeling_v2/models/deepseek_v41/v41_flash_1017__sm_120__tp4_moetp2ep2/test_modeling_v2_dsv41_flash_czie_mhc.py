@@ -120,6 +120,23 @@ def test_hc_mixes_matches_reference_and_trt(m):
 
 
 @_needs_sm120
+def test_hc_mixes_takes_inference_tensor_weights():
+    """Weights made under inference mode (no version counter) prepare and run like any other."""
+    _, mixes, _, boundary, _ = _mods()
+    g = torch.Generator(device="cuda").manual_seed(150)
+    mhc = _mhc(g)
+    h = torch.randn((8, 4, _H), generator=g, device="cuda").to(torch.bfloat16)
+    with torch.inference_mode():
+        fn = mhc.fn.detach().clone()
+    mixes.prepare(fn)
+    boundary.warm_hc_mixes("cuda", _H, sizes=(8,))
+    out = mixes.hc_mixes_fused(h, fn, mhc.scale, mhc.base, _EPS, _ITERS, _EPS)
+    ref = mixes.hc_mixes_fused(h, mhc.fn, mhc.scale, mhc.base, _EPS, _ITERS, _EPS)
+    for a, b in zip(out, ref):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@_needs_sm120
 @pytest.mark.parametrize("m", [1, 16, 17, 64, 100, 128])
 def test_boundary_forms_bitwise_and_trt_compatible(m):
     _, mixes, stream, boundary, counters = _mods()

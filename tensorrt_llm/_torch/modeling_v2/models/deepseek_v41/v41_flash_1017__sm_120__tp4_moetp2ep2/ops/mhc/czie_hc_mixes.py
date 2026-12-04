@@ -173,7 +173,9 @@ _FN32: dict = {}  # key -> ([K, 32] FP32, fn)
 
 
 def _key(fn: torch.Tensor) -> tuple:
-    return (fn.data_ptr(), tuple(fn.shape), tuple(fn.stride()), fn.dtype, fn.device, fn._version)
+    # Inference tensors carry no version counter: their in-place reloads go through clear_cache().
+    version = -1 if fn.is_inference() else fn._version
+    return (fn.data_ptr(), tuple(fn.shape), tuple(fn.stride()), fn.dtype, fn.device, version)
 
 
 def _split3(fn: torch.Tensor) -> Optional[torch.Tensor]:

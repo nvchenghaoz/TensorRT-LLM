@@ -4430,7 +4430,7 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
         first = layers[0]
         device, hidden = first.hc_attn.fn.device, first.hc_attn.hidden_size
         sizes = tuple(rows for rows in (1, 2, 4, 8, 16, 32, 64, 128) if rows <= CZIE_MHC_MAX_ROWS)
-        with torch.inference_mode():
+        with torch.no_grad():
             czie_boundary.warm(device, hidden, first.input_layernorm.variance_epsilon)
             czie_boundary.warm_hc_mixes(device, hidden, sizes=sizes)
             czie_stream.warm_post_collapse(device, hidden, sizes=sizes)
