@@ -100,6 +100,7 @@ from ._v4 import (
 )
 from .csa2_module import DeepseekV41Attention as CSA2Attention
 from .ops.comm.lamport import lamport_allreduce, lamport_rows, prepare_lamport_allreduce
+from .ops.mhc.lagged_split import K1_FOLD_MAX_ROWS, SPLIT_MAX_ROWS
 from .decoder_graph import (
     ENCODER_MAX_PAD,
     DecoderPassGraph,
@@ -406,8 +407,10 @@ class _EngramKvShard:
 
 # Row counts up to which the initial one-hot ``pre`` mix is a kept, read-only buffer.
 _STATIC_PRE_MIX_MAX_ROWS = 64
-# Rows up to which SM120 decode boundaries run the czie kernels (ops/mhc): the coefficient half forks
-# to the coefficient stream up to this size (czie_boundary.HC_SIDE_MAX_T).
+# Rows of the SM120 decode boundaries that run the czie kernels (ops/mhc): the coefficient half forks
+# to the coefficient stream up to CZIE_MHC_MAX_ROWS (czie_boundary.HC_SIDE_MAX_T). Fewer rows take
+# the lagged split (ops/mhc/lagged_split.py).
+CZIE_MHC_MIN_ROWS = SPLIT_MAX_ROWS + 1
 CZIE_MHC_MAX_ROWS = 128
 # SM107 pairs the small TP8 WKV projections and gathers on the consuming stream.
 _SM107_ENGRAM_PAIR_MAX_ROWS = 8
@@ -1277,7 +1280,9 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         keep its arithmetic), the coefficients and the norm in a different summation order.
         """
         rows = residual.shape[0]
-        if not (self._czie_mhc and 0 < rows <= CZIE_MHC_MAX_ROWS and do_multi_stream()):
+        if not (
+            self._czie_mhc and CZIE_MHC_MIN_ROWS <= rows <= CZIE_MHC_MAX_ROWS and do_multi_stream()
+        ):
             return None
         from .ops.mhc import czie_boundary
 
@@ -1318,6 +1323,55 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 *torch.ops.trtllm.mxfp8_quantize(layer_input, True), is_sf_swizzled=True
             )
         return residual, pre, post, comb, layer_input, layer_input_mxfp8, join
+
+    def _lagged_split(
+        self,
+        mhc: "mHC",
+        norm,
+        residual: torch.Tensor,
+        pre_mix: torch.Tensor,
+        events: tuple,
+        update: tuple,
+        trigger_first: bool = False,
+        defer_k1: bool = False,
+    ) -> Optional[tuple]:
+        """A deferred decode boundary of 1..SPLIT_MAX_ROWS rows on SM120 (``ops/mhc/lagged_split``),
+        or None: K1 (post update + lagged collapse + RMSNorm -> layer_input) on this stream, the
+        shared ``fused_hc_lagged`` (K2) on the coefficient stream under multi-stream, else after K1.
+        Returns ``((residual, pre, post, comb, layer_input), join)``; all but layer_input are valid
+        after ``join.join()``. ``defer_k1``: the MoE's fused router computes layer_input (K1 fold)."""
+        if not (self._czie_mhc and residual.shape[0] <= SPLIT_MAX_ROWS):
+            return None
+        from .ops.mhc import lagged_split
+
+        multi_stream = do_multi_stream() and self._mhc_coeff_stream is not None
+        x_prev, post_prev, comb_prev = update
+        return lagged_split.split_boundary(
+            mhc,
+            x_prev,
+            residual,
+            post_prev,
+            comb_prev,
+            pre_mix,
+            norm.weight,
+            norm.variance_epsilon,
+            aux_stream=self._mhc_coeff_stream if multi_stream else None,
+            events=events,
+            defer_k1=defer_k1 and multi_stream,
+            trigger_first=trigger_first,
+        )
+
+    def _k1_fold_eligible(self, rows: int, image_mask) -> bool:
+        """Whether the FFN boundary hands its K1 to the MoE's fused router (1..K1_FOLD_MAX_ROWS rows,
+        no image mask, no attention DP, an MoE that can take it)."""
+        supported = getattr(self.mlp, "k1_fold_supported", None)
+        return (
+            1 <= rows <= K1_FOLD_MAX_ROWS
+            and image_mask is None
+            and not self.mapping.enable_attention_dp
+            and supported is not None
+            and supported(rows)
+        )
 
     def _attn_combine(self, rows: int, lamport) -> Optional[str]:
         """How this step sums the attention output (o_b_proj's partial) outside o_b_proj, where
@@ -1505,9 +1559,31 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # The entry boundary (split or single-pass) also emits the MXFP8 input of the fused
         # query/SWA projection.
         layer_input_mxfp8 = None
+        # 1..SPLIT_MAX_ROWS rows on SM120: the lagged split (K1 here, K2 on the coefficient stream,
+        # joined after the attention), with K1 launching the attention's input GEMM first. Not when
+        # this layer captures its entry residual, which K2 writes.
+        lagged = (
+            self._lagged_split(
+                self.hc_attn,
+                self.input_layernorm,
+                residual,
+                pre_mix,
+                self._mhc_attn_events,
+                (hc_state.reduced_x_prev(), hc_state.post_mix, hc_state.comb_mix),
+                trigger_first=True,
+            )
+            if deferred and not split and capture_rows is None and not dspark_capture
+            else None
+        )
+        if lagged is not None:
+            (residual, attn_pre, post_mix, comb_mix, layer_input), attn_join = lagged
+            if self.self_attn.takes_mxfp8_input_for(residual.shape[0]):
+                layer_input_mxfp8 = MxFp8QuantizedTensor(
+                    *torch.ops.trtllm.mxfp8_quantize(layer_input, True), is_sf_swizzled=True
+                )
         czie = (
             None
-            if split
+            if split or lagged is not None
             else self._czie_boundary(
                 self.hc_attn,
                 self.input_layernorm,
@@ -1522,7 +1598,9 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 mxfp8=self.self_attn.takes_mxfp8_input_for(residual.shape[0]),
             )
         )
-        if czie is not None:
+        if lagged is not None:
+            pass
+        elif czie is not None:
             residual, attn_pre, post_mix, comb_mix, layer_input, layer_input_mxfp8, attn_join = czie
         elif split:
             entry_allreduce = None
@@ -1628,9 +1706,31 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             torch.cuda.current_stream().wait_event(attn_coeff_event)
         if attn_join is not None:
             attn_join.join()
+        ffn_lagged_join = None
+        lagged = (
+            self._lagged_split(
+                self.hc_ffn,
+                self.post_attention_layernorm,
+                residual,
+                attn_pre,
+                self._mhc_ffn_events,
+                (x_attn, post_mix, comb_mix),
+                defer_k1=self._k1_fold_eligible(residual.shape[0], image_mask),
+            )
+            if not (ffn_split or nvfp4_scale is not None or self._shared_fp8_1x128)
+            else None
+        )
+        if lagged is not None:
+            (residual, ffn_pre, post_mix, comb_mix, layer_input), ffn_lagged_join = lagged
+            if ffn_lagged_join.k1_fold is not None:
+                # The MoE's fused router writes layer_input (K1 fold), or materializes it first.
+                self.mlp.stash_k1_fold(ffn_lagged_join.k1_fold)
         czie = (
             None
-            if ffn_split or nvfp4_scale is not None or self._shared_fp8_1x128
+            if ffn_split
+            or nvfp4_scale is not None
+            or self._shared_fp8_1x128
+            or lagged is not None
             else self._czie_boundary(
                 self.hc_ffn,
                 self.post_attention_layernorm,
@@ -1640,7 +1740,9 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 update=(x_attn, post_mix, comb_mix),
             )
         )
-        if czie is not None:
+        if lagged is not None:
+            pass
+        elif czie is not None:
             residual, ffn_pre, post_mix, comb_mix, layer_input, _, ffn_join = czie
             # The next boundary waits for these coefficients (HCState.wait_coefficients); their
             # side-stream input is ``residual``, which the returned state holds.
@@ -1712,6 +1814,9 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 scales=expert_scales.view(shared_out.shape[0], -1),
                 perm=permuted_idx.view(shared_out.shape[0], -1),
             )
+        if ffn_lagged_join is not None:
+            # K2 wrote this boundary's residual and coefficients: no HCState leaves with it pending.
+            ffn_lagged_join.join()
         if self._v41_defer_post_mapping:
             # Defer hc_ffn.post_mapping into the next layer's fused entry boundary; the
             # next layer materializes it itself if it cannot absorb it (see forward entry).
@@ -4439,7 +4544,7 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
             or torch.cuda.is_current_stream_capturing()
         ):
             return
-        from .ops.mhc import czie_boundary, czie_hc_mixes, czie_stream
+        from .ops.mhc import czie_boundary, czie_hc_mixes, czie_stream, lagged_split
 
         for layer in layers:
             czie_hc_mixes.prepare(layer.hc_attn.fn)
@@ -4447,10 +4552,12 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
         first = layers[0]
         device, hidden = first.hc_attn.fn.device, first.hc_attn.hidden_size
         sizes = tuple(rows for rows in (1, 2, 4, 8, 16, 32, 64, 128) if rows <= CZIE_MHC_MAX_ROWS)
+        czie_sizes = tuple(rows for rows in sizes if rows >= CZIE_MHC_MIN_ROWS)
         with torch.no_grad():
             czie_boundary.warm(device, hidden, first.input_layernorm.variance_epsilon)
-            czie_boundary.warm_hc_mixes(device, hidden, sizes=sizes)
+            czie_boundary.warm_hc_mixes(device, hidden, sizes=czie_sizes)
             czie_stream.warm_post_collapse(device, hidden, sizes=sizes)
+            lagged_split.warm(device, hidden, first.input_layernorm.variance_epsilon)
         torch.cuda.synchronize()
 
     def _prepare_sm120_attention(self) -> None:

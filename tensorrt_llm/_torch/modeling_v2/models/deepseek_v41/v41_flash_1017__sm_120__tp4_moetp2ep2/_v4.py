@@ -1631,7 +1631,19 @@ class DeepseekV4Gate(nn.Module):
             return router_partials.router_logit_partials(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
-    def fused_forward(self, hidden_states: torch.Tensor, decode_state=None):
+    def k1_fold_supported(self, num_tokens: int) -> bool:
+        """Whether :meth:`fused_forward` can take a K1 fold (``k1_fold=``) of this many tokens."""
+        return (
+            not self.is_hashed
+            and self.top_k == 6
+            and 1 <= num_tokens <= 4
+            and tuple(self.weight.shape) == (384, 5120)
+            and self.weight.dtype == torch.bfloat16
+            and self.e_score_correction_bias is not None
+            and self.e_score_correction_bias.dtype == torch.float32
+        )
+
+    def fused_forward(self, hidden_states: torch.Tensor, decode_state=None, k1_fold=None):
         """Decode router GEMV and top-6 gate in one launch (``dsv4_fused_router``, 1..8 tokens).
 
         Returns ``(indices, weights)``: bitwise ``forward`` + ``routing_method.apply`` (gate_forward), or
@@ -1639,7 +1651,24 @@ class DeepseekV4Gate(nn.Module):
         ``decode_state`` (the ``Sm12xW4a8DecodeState`` that runs these tokens next) at most
         ``DSV4_FUSED_ROUTER_ROUTE_MAX_M`` tokens, the launch also writes that chain's route and stashes it on
         the state, whose next ``run`` of exactly these tensors skips its route kernels.
+
+        ``k1_fold`` (``ops/mhc/lagged_split.K1FoldPending`` of exactly ``hidden_states``): the launch
+        also computes ``hidden_states`` (the FFN boundary's K1, bitwise) after its PDL wait and writes
+        it; when the call does not take it, K1 runs first (``materialize``).
         """
+        if k1_fold is not None and not (
+            k1_fold.out is hidden_states
+            and hidden_states.dim() == 2
+            and self.k1_fold_supported(hidden_states.shape[0])
+        ):
+            k1_fold.materialize()
+            k1_fold = None
+        routing = self._fused_forward(hidden_states, decode_state, k1_fold)
+        if routing is None and k1_fold is not None:
+            k1_fold.materialize()
+        return routing
+
+    def _fused_forward(self, hidden_states: torch.Tensor, decode_state, k1_fold):
         if (
             self.is_hashed
             or self.top_k != 6
@@ -1673,12 +1702,23 @@ class DeepseekV4Gate(nn.Module):
         pre = None
         if decode_state is not None and hidden_states.shape[0] <= DSV4_FUSED_ROUTER_ROUTE_MAX_M:
             pre = decode_state.preroute_buffers(hidden_states, self.top_k)
+        fold_args = ()
+        if k1_fold is not None:
+            fold_args = k1_fold.fold_args()
         if pre is None:
-            indices, weights, _ = native_ops.dsv4_fused_router(*args)
+            router = native_ops.dsv4_fused_router_k1fold if fold_args else native_ops.dsv4_fused_router
+            indices, weights, _ = router(hidden_states, *fold_args, *args[1:])
             return indices, weights
         ws, buf = pre
-        indices, weights, _ = native_ops.dsv4_fused_router_route(
-            *args,
+        route = (
+            native_ops.dsv4_fused_router_route_k1fold
+            if fold_args
+            else native_ops.dsv4_fused_router_route
+        )
+        indices, weights, _ = route(
+            hidden_states,
+            *fold_args,
+            *args[1:],
             int(decode_state.slot_start),
             int(decode_state.num_experts),
             ws.offsets,
@@ -1898,6 +1938,8 @@ class DeepseekV4MoE(nn.Module):
     _shared_decode_split = None
     _czie = None
     _linear_shared = None
+    # The FFN boundary's K1 that the next forward's fused router computes (stash_k1_fold).
+    _k1_fold = None
 
     def __init__(
         self,
@@ -2454,12 +2496,43 @@ class DeepseekV4MoE(nn.Module):
             and not torch.compiler.is_compiling()
         )
 
-    def _fi_decode_routed_output(self, hidden_states, input_ids, moe_hooks):
-        """Routed output of a decode call of at most FI_DECODE_MAX_TOKENS tokens on the SM12x chain, or None."""
+    def k1_fold_supported(self, num_tokens: int) -> bool:
+        """Whether this MoE's decode fused router can take the FFN boundary's K1 (K1 fold)."""
+        return (
+            self._fi_decode is not None
+            and self.shared_experts is not None
+            and not self.use_dp
+            and not self._per_layer_dynamic_eplb_enabled
+            and self.gate.k1_fold_supported(num_tokens)
+        )
+
+    def stash_k1_fold(self, pending) -> None:
+        """The next forward() of exactly ``pending.out`` produces it through the fused router."""
+        self._k1_fold = pending
+
+    def _take_k1_fold(self, hidden_states, foldable: bool):
+        """The stashed K1 fold of ``hidden_states`` when this forward can fold it, else None (and
+        any stashed K1 has run)."""
+        pending = self._k1_fold
+        if pending is None:
+            return None
+        self._k1_fold = None
+        if pending.out is not hidden_states or not foldable:
+            pending.materialize()
+            return None
+        return pending
+
+    def _fi_decode_routed_output(self, hidden_states, input_ids, moe_hooks, k1_fold=None):
+        """Routed output of a decode call of at most FI_DECODE_MAX_TOKENS tokens on the SM12x chain, or None.
+
+        ``k1_fold``: the fused router also writes ``hidden_states`` (the FFN boundary's K1), or K1
+        runs before anything reads it."""
         state = self._fi_decode
         if state is None:
+            if k1_fold is not None:
+                k1_fold.materialize()
             return None
-        routing = self.gate.fused_forward(hidden_states, decode_state=state)
+        routing = self.gate.fused_forward(hidden_states, decode_state=state, k1_fold=k1_fold)
         if routing is None:
             routing = self.gate.routing_method.apply(self.gate(hidden_states), input_ids)
         if moe_hooks is not None:
@@ -2558,7 +2631,9 @@ class DeepseekV4MoE(nn.Module):
         image_mask: Optional[torch.Tensor] = None,
         moe_hooks: Optional[MoEForwardHooks] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
+        k1_fold=None,
     ):
+        """``k1_fold``: the FFN boundary's pending K1 of ``hidden_states`` (see ``forward``)."""
         # max-throughput
         use_dp_padding = False
         # Add DP padding on SM120 for context comm performance
@@ -2590,9 +2665,14 @@ class DeepseekV4MoE(nn.Module):
             1,
             FI_DECODE_MAX_TOKENS,
         ):
-            routed_output = self._fi_decode_routed_output(hidden_states, input_ids, moe_hooks)
+            routed_output = self._fi_decode_routed_output(
+                hidden_states, input_ids, moe_hooks, k1_fold
+            )
+            k1_fold = None
             if routed_output is not None:
                 return routed_output
+        if k1_fold is not None:
+            k1_fold.materialize()
 
         takes_partials = getattr(self.experts, "routes_from_logit_partials", None)
         if (
@@ -2644,6 +2724,17 @@ class DeepseekV4MoE(nn.Module):
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip."""
         if not do_finalize:
             assert not self.use_dp
+
+        # K1 fold: the FFN boundary's layer_input (``hidden_states``) is written by the routed
+        # path's fused router launch. The shared expert reads it after the routing (forked after
+        # routing, or run after the routed path), so only a finalized FlashInfer decode call folds.
+        k1_fold = self._take_k1_fold(
+            hidden_states,
+            self.shared_experts is not None
+            and self._decode_input(
+                hidden_states, hidden_states_fp4, do_finalize, image_mask, 1, FI_DECODE_MAX_TOKENS
+            ),
+        )
 
         if self.shared_experts is None:
             # The routed experts' fused kernel also ran the shared expert and added its output.
@@ -2715,6 +2806,7 @@ class DeepseekV4MoE(nn.Module):
                 image_mask=image_mask,
                 moe_hooks=moe_hooks,
                 unrouted_rows=unrouted_rows,
+                k1_fold=k1_fold,
             )
             return routed_output
 

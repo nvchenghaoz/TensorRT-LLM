@@ -50,6 +50,54 @@ def _(
     return _router_outputs(x, weight)
 
 
+@torch.library.register_fake(f"{_NS}::dsv4_fused_router_k1fold")
+def _(
+    x,
+    x_prev,
+    residual,
+    post,
+    comb,
+    pre,
+    norm_weight,
+    norm_eps,
+    reducer_threads,
+    weight,
+    bias,
+    counter,
+    route_scale,
+):
+    return _router_outputs(x, weight)
+
+
+@torch.library.register_fake(f"{_NS}::dsv4_fused_router_route_k1fold")
+def _(
+    x,
+    x_prev,
+    residual,
+    post,
+    comb,
+    pre,
+    norm_weight,
+    norm_eps,
+    reducer_threads,
+    weight,
+    bias,
+    counter,
+    route_scale,
+    slot_start,
+    num_local,
+    offsets,
+    token_map,
+    token_weights,
+    dst_rows,
+    scale_dst_rows,
+    q_out,
+    scale_out,
+    zero_buf,
+):
+    return _router_outputs(x, weight)
+
+
 @torch.library.register_fake(f"{_NS}::cake_sparse_mla_dsv41_mixed_decode")
 def _(
     q,

@@ -11,6 +11,9 @@ Claims checked:
 * with ARITH_CZIE the stream is bitwise czie's torch reference ``hc_post``;
 * post_collapse is bitwise ``post_mapping`` + ``mHC.collapse``; final_collapse is bitwise at any M;
 * rmsnorm_fp8_swz's y is rmsnorm's and its codes / swizzled scales are the MXFP8 round trip of y.
+* the lagged split (1..8 rows): K1 is bitwise the fused layer_input at BigFuse width 512, the split
+  is bitwise the replicated ``fused_hc_lagged`` (side stream under a graph too), and the router K1
+  fold writes K1 bitwise.
 """
 
 import pytest
@@ -275,3 +278,97 @@ def test_rmsnorm_fp8_swz(m):
     s = (exp << 23).view(torch.float32).unsqueeze(-1)
     ref = ((gy / s).clamp(-448, 448).to(torch.float8_e4m3fn).float() * s).view(m, -1)
     torch.testing.assert_close(deq, ref, rtol=0, atol=0)
+
+
+def _split():
+    import importlib
+
+    return importlib.import_module(f"{_PKG}.ops.mhc.lagged_split")
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [1, 4, 8])
+def test_lagged_split_k1_bitwise_and_side_stream_under_graph(m):
+    """K1 is bitwise the fused op's layer_input at BigFuse width 512 (with and without trigger first);
+    the split's stream and coefficients are bitwise the replicated ``fused_hc_lagged``'s, eager and
+    with K2 on a side stream under a CUDA graph."""
+    import importlib
+
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+
+    mc = importlib.import_module("tensorrt_llm._torch.modules.mhc.mhc_cuda")
+    split = _split()
+    g = torch.Generator(device="cuda").manual_seed(700 + m)
+    mhc = _mhc(g)
+    mhc.replicated = True
+    x, r, post, comb, pre, w = _state(g, m)
+    runner = mc._get_fused_hc_runner(4, _H, _EPS, _EPS, _EPS, 2.0, _ITERS)
+    tn = next(tn for tn, ks in mc._FUSED_HC_HALF_FMA_TN_KS if ks == 1)
+    *_, li_ref, _ = runner(
+        inputs=[x, r, post, comb, mhc.fn, mhc.scale, mhc.base],
+        tactic=("fused_half_fma", tn, 1, 512, 1),
+        norm_weight=w,
+        norm_eps=_EPS,
+        pre_mix_ext=pre,
+    )
+    for trigger_first in (False, True):
+        li = split.mhc_lagged_layer_input(x, r, post, comb, pre, w, _EPS, trigger_first=trigger_first)
+        torch.testing.assert_close(li, li_ref, rtol=0, atol=0)
+
+    want = mhc.fused_hc_lagged(x, r, post.unsqueeze(-1), comb, pre.unsqueeze(-1), norm_weight=w, norm_eps=_EPS)
+    events = (torch.cuda.Event(), torch.cuda.Event())
+    eager, join = split.split_boundary(
+        mhc, x, r, post.unsqueeze(-1), comb, pre.unsqueeze(-1), w, _EPS, None, events
+    )
+    join.join()
+    for a, b in zip(eager[:4], want[:4]):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    torch.testing.assert_close(eager[4].reshape(m, _H), li_ref, rtol=0, atol=0)
+
+    split.warm("cuda", _H, _EPS)
+    aux = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    cap = torch.cuda.Stream()
+    cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(cap), with_multi_stream(True):
+        # Warm K2's allocations on the side stream before capture.
+        _, j = split.split_boundary(
+            mhc, x, r, post.unsqueeze(-1), comb, pre.unsqueeze(-1), w, _EPS, aux, events, trigger_first=True
+        )
+        j.join()
+        with torch.cuda.graph(graph, stream=cap):
+            out, j = split.split_boundary(
+                mhc, x, r, post.unsqueeze(-1), comb, pre.unsqueeze(-1), w, _EPS, aux, events, trigger_first=True
+            )
+            j.join()
+    torch.cuda.current_stream().wait_stream(cap)
+    graph.replay()
+    torch.cuda.synchronize()
+    for a, b in zip(out, eager):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [1, 2])
+def test_k1_fold_router_bitwise(m):
+    """The fused router's K1 fold writes K1's layer_input bitwise and routes it like the plain router."""
+    import importlib
+
+    native = importlib.import_module(_PKG).native_ops
+    if not hasattr(native, "dsv4_fused_router_k1fold"):
+        pytest.skip("the target's native library is not built")
+    split = _split()
+    g = torch.Generator(device="cuda").manual_seed(800 + m)
+    x, r, post, comb, pre, w = _state(g, m)
+    weight = (torch.randn((384, _H), generator=g, device="cuda") * 0.02).to(torch.bfloat16)
+    bias = torch.randn(384, generator=g, device="cuda") * 0.01
+    li = split.mhc_lagged_layer_input(x, r, post, comb, pre, w, _EPS)
+    want = native.dsv4_fused_router(li, weight, bias, torch.zeros(1, dtype=torch.int32, device="cuda"), 2.5)
+    out = torch.empty_like(x)
+    pending = split.K1FoldPending(out, (x, r, post, comb, pre, w), _EPS)
+    got = native.dsv4_fused_router_k1fold(
+        out, *pending.fold_args(), weight, bias, torch.zeros(1, dtype=torch.int32, device="cuda"), 2.5
+    )
+    torch.testing.assert_close(out, li, rtol=0, atol=0)
+    for a, b in zip(got, want):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
