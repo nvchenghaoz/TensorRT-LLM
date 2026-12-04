@@ -1242,6 +1242,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and o_b_allreduce is not None
             and prepare_lamport_allreduce(o_b_allreduce.mapping)
         )
+        # Prefill all-reduce -> boundary row-chunk pipeline (ops/mhc/ar_pipeline.py). Set by
+        # DeepseekV41ForCausalLM.post_load_weights: the model's pipeline and whether this layer's
+        # attention-side / MoE-side all-reduce may feed it (layers below the replay split only).
+        self._v41_ar_pipe = None
+        self._v41_ar_pipe_attn = False
+        self._v41_ar_pipe_moe = False
 
     def _engram_live_rows(
         self, residual: torch.Tensor, live: PassRows, image_mask: Optional[torch.Tensor]
@@ -1425,6 +1431,38 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and supported is not None
             and supported(rows)
         )
+
+    def _ar_pipe_bounds(self, rows: torch.Tensor, spec_metadata, image_mask, mhc) -> Optional[list]:
+        """Chunk bounds for a pipelined eager prefill boundary over ``rows`` [T, hidden] fed by an
+        all-reduce (``ops/mhc/ar_pipeline``), or None (the boundary runs unpipelined)."""
+        from .ops.mhc import ar_pipeline
+
+        if self._v41_ar_pipe is None or image_mask is not None:
+            return None
+        if (
+            not isinstance(rows, torch.Tensor)
+            or rows.dim() != 2
+            or rows.shape[0] < ar_pipeline.PIPELINE_MIN_ROWS
+        ):
+            return None
+        if self.mapping.tp_size != 4 or self.mapping.enable_attention_dp:
+            return None
+        if spec_metadata is not None and (
+            spec_metadata.is_layer_capture(self.layer_idx)
+            or spec_metadata.is_layer_capture(self.layer_idx + 1)
+        ):
+            return None
+        if (
+            torch.cuda.is_current_stream_capturing()
+            or is_in_breakable_cuda_graph()
+            or do_multi_stream()
+        ):
+            return None
+        from tensorrt_llm._torch.autotuner import AutoTuner
+
+        if AutoTuner.get().is_tuning_mode or not ar_pipeline.boundary_applies(mhc):
+            return None
+        return ar_pipeline.plan(rows.shape[0])
 
     def _attn_combine(self, rows: int, lamport) -> Optional[str]:
         """How this step sums the attention output (o_b_proj's partial) outside o_b_proj, where
@@ -1630,6 +1668,28 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # The entry boundary (split or single-pass) also emits the MXFP8 input of the fused
         # query/SWA projection.
         layer_input_mxfp8 = None
+        entry_piped = None
+        if deferred and not split and hc_state.x_prev_allreduce is not None:
+            # The previous layer left its MoE partial (prefill pipeline, MoE side): all-reduce it in
+            # row chunks overlapped with this entry boundary, or below in full when not eligible.
+            entry_bounds = self._ar_pipe_bounds(
+                hc_state.x_prev, spec_metadata, image_mask, self.hc_attn
+            )
+            if entry_bounds is not None:
+                pending_allreduce = hc_state.x_prev_allreduce
+                hc_state.x_prev_allreduce = None
+                entry_piped = self._v41_ar_pipe.run(
+                    pending_allreduce,
+                    self.hc_attn,
+                    hc_state.x_prev,
+                    residual,
+                    hc_state.post_mix,
+                    hc_state.comb_mix,
+                    pre_mix,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    entry_bounds,
+                )
         # 1..SPLIT_MAX_ROWS rows on SM120: the lagged split (K1 here, K2 on the coefficient stream,
         # joined after the attention), with K1 launching the attention's input GEMM first. Not when
         # this layer captures its entry residual, which K2 writes.
@@ -1643,7 +1703,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 (hc_state.reduced_x_prev(), hc_state.post_mix, hc_state.comb_mix),
                 trigger_first=True,
             )
-            if deferred and not split and capture_rows is None and not dspark_capture
+            if deferred
+            and not split
+            and entry_piped is None
+            and capture_rows is None
+            and not dspark_capture
             else None
         )
         if lagged is not None:
@@ -1654,7 +1718,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 )
         czie = (
             None
-            if split or lagged is not None
+            if split or lagged is not None or entry_piped is not None
             else self._czie_boundary(
                 self.hc_attn,
                 self.input_layernorm,
@@ -1671,6 +1735,8 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         )
         if lagged is not None:
             pass
+        elif entry_piped is not None:
+            residual, attn_pre, post_mix, comb_mix, layer_input = entry_piped
         elif czie is not None:
             residual, attn_pre, post_mix, comb_mix, layer_input, layer_input_mxfp8, attn_join = czie
         elif split:
@@ -1737,23 +1803,48 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 residual.reshape(residual.shape[0], -1),
                 getattr(attn_metadata, "csa2_replay_query_rows", None),
             )
-        attn_combine = self._attn_combine(layer_input.shape[0], lamport)
-        x_attn = self.self_attn(
-            position_ids=position_ids,
-            hidden_states=layer_input,
-            attn_metadata=attn_metadata,
-            hidden_states_mxfp8=layer_input_mxfp8,
-            # The split FFN boundary loads its constant inputs, and after a split entry also
-            # its residual, before its PDL wait, so the all-reduce may release it once its own
-            # wait returns.
-            all_reduce_params=AllReduceParams(
-                enable_allreduce=not self.disable_attn_allreduce
-                and lamport is None
-                and attn_combine is None,
-                trigger_completion_at_end=not ffn_split,
-            ),
-            **kwargs,
+        # Prefill pipeline, attention side: o_b_proj returns this rank's partial and the FFN
+        # boundary below all-reduces it in row chunks (ops/mhc/ar_pipeline.py).
+        attn_bounds = None
+        o_b = self.self_attn.o_b_proj
+        if (
+            self._v41_ar_pipe_attn
+            and not self.disable_attn_allreduce
+            and lamport is None
+            and not ffn_split
+            and not self._moe_nvfp4_input
+            and not self._shared_fp8_1x128
+            and o_b.reduce_output
+            and o_b.all_reduce is not None
+            and not getattr(o_b, "use_fused_gemm_allreduce", False)
+        ):
+            attn_bounds = self._ar_pipe_bounds(layer_input, spec_metadata, image_mask, self.hc_ffn)
+        attn_combine = (
+            None if attn_bounds is not None else self._attn_combine(layer_input.shape[0], lamport)
         )
+        if attn_bounds is not None:
+            o_b.reduce_output = False
+        try:
+            x_attn = self.self_attn(
+                position_ids=position_ids,
+                hidden_states=layer_input,
+                attn_metadata=attn_metadata,
+                hidden_states_mxfp8=layer_input_mxfp8,
+                # The split FFN boundary loads its constant inputs, and after a split entry also
+                # its residual, before its PDL wait, so the all-reduce may release it once its own
+                # wait returns.
+                all_reduce_params=AllReduceParams(
+                    enable_allreduce=not self.disable_attn_allreduce
+                    and lamport is None
+                    and attn_combine is None
+                    and attn_bounds is None,
+                    trigger_completion_at_end=not ffn_split,
+                ),
+                **kwargs,
+            )
+        finally:
+            if attn_bounds is not None:
+                o_b.reduce_output = True
         if attn_combine == "lamport":
             # o_b_proj returned this rank's partial; the one-shot Lamport all-reduce sums it. Up to
             # ATTN_EARLY_TRIGGER_MAX_ROWS rows it triggers its PDL dependents after its own wait:
@@ -1798,7 +1889,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 (x_attn, post_mix, comb_mix),
                 defer_k1=self._k1_fold_eligible(residual.shape[0], image_mask),
             )
-            if not (ffn_split or nvfp4_scale is not None or self._shared_fp8_1x128)
+            if not (
+                ffn_split
+                or nvfp4_scale is not None
+                or self._shared_fp8_1x128
+                or attn_bounds is not None
+            )
             else None
         )
         if lagged is not None:
@@ -1812,6 +1908,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             or nvfp4_scale is not None
             or self._shared_fp8_1x128
             or lagged is not None
+            or attn_bounds is not None
             else self._czie_boundary(
                 self.hc_ffn,
                 self.post_attention_layernorm,
@@ -1823,6 +1920,19 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         )
         if lagged is not None:
             pass
+        elif attn_bounds is not None:
+            residual, ffn_pre, post_mix, comb_mix, layer_input = self._v41_ar_pipe.run(
+                o_b.all_reduce,
+                self.hc_ffn,
+                x_attn,
+                residual,
+                post_mix,
+                comb_mix,
+                attn_pre,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                attn_bounds,
+            )
         elif czie is not None:
             residual, ffn_pre, post_mix, comb_mix, layer_input, _, ffn_join = czie
             # The next boundary waits for these coefficients (HCState.wait_coefficients); their
@@ -1878,6 +1988,18 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and not spec_metadata.spec_dec_mode.is_dspark()
         )
         moe_unfinalized = moe_partial and self._moe_supports_unfinalized() and not materializes_next
+        # Prefill pipeline, MoE side: the MoE returns this rank's partial and the next layer's entry
+        # boundary all-reduces it in row chunks (HCState.x_prev_allreduce).
+        moe_pipe = bool(
+            self._v41_ar_pipe_moe
+            and self._v41_defer_post_mapping
+            and not moe_partial
+            and ffn_coeff_event is None
+            and moe_allreduce is not None
+            and not self.fusion_config.POST_MOE_FUSION
+            and self._ar_pipe_bounds(layer_input, spec_metadata, image_mask, self.hc_ffn)
+            is not None
+        )
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
@@ -1885,7 +2007,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             input_ids=input_ids,
             hidden_states_normalized=True,
             unrouted_rows=unrouted_rows,
-            skip_allreduce=moe_partial,
+            skip_allreduce=moe_partial or moe_pipe,
             trigger_allreduce_at_end=trigger_allreduce_at_end,
             unfinalized=moe_unfinalized,
             **({"image_mask": image_mask} if image_mask is not None else {}),
@@ -1915,7 +2037,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     (lambda parts: moe_allreduce(parts.finalize()))
                     if moe_unfinalized
                     else moe_allreduce
-                    if moe_partial
+                    if moe_partial or moe_pipe
                     else None
                 ),
             )
@@ -4276,8 +4398,28 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             )
             # Look up the all-reduce workspace now rather than during CUDA-graph capture.
             layer._mhc_fused_allreduce()
+        self._prepare_ar_pipeline(layers)
         self._prepare_engram_adp_exchange()
         self._prepare_engram_ll_allgather()
+
+    def _prepare_ar_pipeline(self, layers) -> None:
+        """Enable the prefill all-reduce -> boundary row-chunk pipeline (``ops/mhc/ar_pipeline``) on
+        the layers below the decoder replay split: their attention-side all-reduce always, their
+        MoE-side one when the next layer is below the split too (the last MoE all-reduce before the
+        split feeds the replay entry, which materializes its state unsplit) and the post update is
+        deferred into it. Without a replay split nothing is pipelined."""
+        from .ops.mhc import ar_pipeline
+
+        split = self.model.decoder_replay_split
+        if split is None or self.model_config.mapping.has_pp():
+            return
+        pipe = ar_pipeline.ArBoundaryPipeline()
+        for idx, layer in enumerate(layers):
+            if not isinstance(layer, DeepseekV41DecoderLayer) or idx >= split:
+                continue
+            layer._v41_ar_pipe = pipe
+            layer._v41_ar_pipe_attn = True
+            layer._v41_ar_pipe_moe = bool(layer._v41_defer_post_mapping and idx + 1 < split)
 
     def _prepare_engram_ll_allgather(self) -> None:
         """Gather the Engram head shards of tensor-parallel attention with one peer-memory launch
