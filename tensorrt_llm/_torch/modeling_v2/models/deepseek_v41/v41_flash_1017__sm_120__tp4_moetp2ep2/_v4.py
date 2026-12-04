@@ -2509,9 +2509,24 @@ class DeepseekV4MoE(nn.Module):
         return y.add_(part)
 
     def _combine_partial(self, partial, final_all_reduce_params):
-        """The TP sum of this rank's MoE partial (the czie decode path's FP32 partial, rounded to BF16)."""
+        """The TP sum of this rank's MoE partial (BF16, or the czie decode path's FP32 partial).
+
+        In a captured decode step the IPC combine (``ops/comm``, ``"moe"``) sums it; otherwise, and
+        whenever it declines, TensorRT-LLM's all-reduce sums the BF16 partial (an FP32 one rounded
+        once to BF16 first)."""
+        from .ops.comm.ipc import ipc_combine
         from .ops.moe.combine import partials_to_bf16
 
+        p = final_all_reduce_params
+        if (
+            not self.use_dp
+            and self.mapping.tp_size > 1
+            and partial.dim() == 2
+            and (p is None or (p.enable_allreduce and p.fusion_op == AllReduceFusionOp.NONE))
+        ):
+            reduced = ipc_combine(partial, "moe")
+            if reduced is not None:
+                return reduced
         if partial.dtype == torch.float32:
             bf16 = partials_to_bf16(partial)
             partial = bf16 if bf16 is not None else partial.to(torch.bfloat16)
@@ -2778,12 +2793,7 @@ class DeepseekV4MoE(nn.Module):
                 fork_in_eager=fork_in_eager,
             )
 
-            if not self.use_dp and self.mapping.tp_size > 1:
-                final_hidden_states = self.allreduce(
-                    final_hidden_states, all_reduce_params=final_all_reduce_params
-                )
-
-            return final_hidden_states
+            return self._combine_partial(final_hidden_states, final_all_reduce_params)
 
     def _fork_after_routing(self, routed, shared):
         """Wrap the routed and shared paths of a forking forward so that the shared expert, on the

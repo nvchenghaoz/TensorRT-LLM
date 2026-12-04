@@ -10,6 +10,8 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 
+from .ops.comm import fakes as _ipc_comm_fakes  # noqa: F401  (IPC collective data ops)
+
 _NS = namespace_of(__name__)
 
 

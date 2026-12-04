@@ -1242,6 +1242,22 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and (num_tokens <= MMA_SYNC_MAX_TOKENS or self._mhc_fused_allreduce() is None)
         )
 
+    def _ipc_attn_combine(self, rows: int, lamport) -> bool:
+        """Whether this step sums the attention output (o_b_proj's partial) with the IPC combine
+        (``ops/comm``): a captured decode step whose o_b_proj would run its plain all-reduce."""
+        from .ops.comm.ipc import ipc_combine_ready
+
+        o_b = self.self_attn.o_b_proj
+        return (
+            not self.disable_attn_allreduce
+            and lamport is None
+            and o_b.reduce_output
+            and o_b.all_reduce is not None
+            and not getattr(o_b, "use_fused_gemm_allreduce", False)
+            and not is_in_breakable_cuda_graph()
+            and ipc_combine_ready("attn", rows)
+        )
+
     def _capture_pass_rows(self, residual: torch.Tensor, live: PassRows) -> None:
         """Capture live decoder rows into this forward's speculative buffer."""
 
@@ -1470,6 +1486,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 residual.reshape(residual.shape[0], -1),
                 getattr(attn_metadata, "csa2_replay_query_rows", None),
             )
+        ipc_attn = self._ipc_attn_combine(layer_input.shape[0], lamport)
         x_attn = self.self_attn(
             position_ids=position_ids,
             hidden_states=layer_input,
@@ -1479,11 +1496,20 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             # its residual, before its PDL wait, so the all-reduce may release it once its own
             # wait returns.
             all_reduce_params=AllReduceParams(
-                enable_allreduce=not self.disable_attn_allreduce and lamport is None,
+                enable_allreduce=not self.disable_attn_allreduce
+                and lamport is None
+                and not ipc_attn,
                 trigger_completion_at_end=not ffn_split,
             ),
             **kwargs,
         )
+        if ipc_attn:
+            # Decode graph: o_b_proj returned this rank's partial; the IPC BF16-wire combine sums it
+            # (bf16 of the FP32 rank-order sum), or o_b_proj's own all-reduce when it declines.
+            from .ops.comm.ipc import ipc_combine
+
+            reduced = ipc_combine(x_attn, "attn")
+            x_attn = reduced if reduced is not None else self.self_attn.o_b_proj.all_reduce(x_attn)
         if after_attention_callback is not None:
             after_attention_callback()
         if capture_done is not None:
@@ -1889,6 +1915,10 @@ class DeepseekV41Model(DeepseekV4Model):
     def forward(self, attn_metadata, *args, **kwargs):
         from tensorrt_llm._torch.pyexecutor.ced_replay import uses_private_decoder_cache
 
+        from .ops.comm.ipc import note_forward
+
+        # The IPC collectives serve only the capturing decode forward's stream (ops/comm/ipc.py).
+        note_forward()
         self._prologue_start = self._prologue_event if self._prologue_pending else None
         self._prologue_pending = False
         attn_metadata.begin_model_forward()
@@ -4243,6 +4273,7 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
                 for engram in engrams:
                     engram.warmup_kernels()
             torch.cuda.synchronize()
+        self._prepare_ipc_collectives()
         self._prepare_sm120_moe()
         self._prepare_sm120_attention()
 
@@ -4257,6 +4288,22 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
             attention.prepare_sm120_lowm()
         if attentions:
             torch.cuda.synchronize()
+
+    def _prepare_ipc_collectives(self) -> None:
+        """Open the TP group's IPC collectives (``ops/comm``) before the KV-cache budget and any
+        CUDA-graph capture. Collective: every rank runs it at the same point of model loading."""
+        mapping = self.model_config.mapping
+        if (
+            not torch.cuda.is_available()
+            or mapping.tp_size <= 1
+            or mapping.enable_attention_dp
+            or torch.cuda.get_device_capability() != (12, 0)
+        ):
+            return
+        from .ops.comm.ipc import init_ipc_collectives
+
+        route = init_ipc_collectives(mapping, hidden=self.config.hidden_size)
+        logger.info(f"DeepSeek-V4.1 sm120 IPC collectives: {route}")
 
     def _prepare_sm120_moe(self) -> None:
         """Build and warm the MoE layers' SM120 ports (``_v4.DeepseekV4MoE.prepare_sm120_ports``).
