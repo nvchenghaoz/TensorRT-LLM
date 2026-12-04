@@ -203,3 +203,35 @@ class TestStableGreedyFromGreedyTokens:
         batch = self._batch(live, dummy)
 
         assert not all(greedy_tokens_usable(request) for request in batch.generation_requests)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("rows,vocab", [(1, 129280), (5, 4097), (64, 2048)])
+def test_fused_greedy_argmax_matches_torch(dtype: torch.dtype, rows: int, vocab: int) -> None:
+    """One multi-CTA launch gives torch.argmax's ids: leftmost max, first NaN, -0 == +0."""
+    from tensorrt_llm._torch.pyexecutor.sampler.ops.greedy_argmax import (
+        fused_greedy_argmax_scatter,
+    )
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import scatter_new_tokens
+
+    generator = torch.Generator(device="cuda").manual_seed(rows * vocab)
+    logits = torch.randn(rows, vocab, device="cuda", generator=generator).to(dtype)
+    last = vocab - 1
+    logits[0, [3, last]] = 1e4  # a tie across chunks: the leftmost wins
+    if rows > 2:
+        logits[1].fill_(-0.0)
+        logits[1, 7] = 0.0  # -0 and +0 compare equal: index 0 wins
+        logits[2, [5, last]] = float("nan")  # the first NaN wins
+    dest = torch.randperm(2 * rows, device="cuda")[:rows]
+    for _ in range(2):  # the scratch resets itself between calls
+        fused = torch.zeros(1, 2 * rows, 1, dtype=torch.int32, device="cuda")
+        out = fused_greedy_argmax_scatter(logits, fused, dest, 1)
+        assert out is not None
+        expected = torch.zeros_like(fused)
+        reference = torch.argmax(logits, dim=-1).to(torch.int32)
+        scatter_new_tokens(reference, expected, dest, 1)
+        torch.testing.assert_close(out, reference, rtol=0, atol=0)
+        torch.testing.assert_close(fused, expected, rtol=0, atol=0)
+    # Beam search keeps torch's path.
+    assert fused_greedy_argmax_scatter(logits, fused, dest, 2) is None
