@@ -213,7 +213,10 @@ th::Tensor dsv3_router_gemm_op(th::Tensor const& mat_a, th::Tensor const& mat_b,
     }
     else if (shape_ok && num_experts == kNumExperts384 && hidden_dim == kHiddenDim5120)
     {
-        LoopUnroller<1, 16, kNumExperts384, kHiddenDim5120>::unroll(num_tokens,
+        // DeepSeek-V4.1: tensor-core kernel. Measured SM120 (RTX PRO 6000), 40-layer cold-L2 graph, us/layer,
+        // M=1/2/4/8/16: 4.8/4.9/5.2/5.4/6.0 vs the scalar router_gemm_kernel 5.0/5.1/5.7/7.1/11.1 (FFMA issue-bound
+        // from M=4) and the cuBLAS fallback 13.7/6.3/6.4/6.5/7.0.
+        LoopUnroller<1, 16, kNumExperts384, kHiddenDim5120, /*kUseMma=*/true>::unroll(num_tokens,
             reinterpret_cast<float*>(out.mutable_data_ptr()), reinterpret_cast<__nv_bfloat16 const*>(input.data_ptr()),
             reinterpret_cast<__nv_bfloat16 const*>(weights.data_ptr()), stream);
     }
