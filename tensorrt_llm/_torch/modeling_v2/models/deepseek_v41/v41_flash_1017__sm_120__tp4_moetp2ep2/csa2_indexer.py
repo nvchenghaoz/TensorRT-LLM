@@ -385,7 +385,12 @@ class Sm120Indexer(CSA2Indexer):
         counts: torch.Tensor,
     ) -> torch.Tensor:
         """Exact top-k of candidate-ordered FP32 ``scores`` [rows, cw] -> ``out``: the shared
-        consumer selection over each row's leading ``counts`` columns, mapped to ``candidates``."""
+        consumer selection over each row's leading ``counts`` columns, mapped to ``candidates``.
+
+        As in the shared contract, every selected column below ``counts`` is emitted, finite or not.
+        The source publishes only visible, backed positions there, so they all score finite; were
+        some -inf, which of them fill a short row would follow the radix Top-K's launch (it depends
+        on the row count), and the row split would no longer reproduce one rank's selection."""
         aux = self._radix_scratch(out.shape[0], scores.device)
         return self._select_mapped_logits(
             scores,

@@ -43,22 +43,43 @@ _needs_sm120 = pytest.mark.skipif(not _sm120(), reason="the row-parallel indexer
 # ---- cases ------------------------------------------------------------------------------------------------------
 
 
+# UE8M0 scale bytes 126..128 (scales 2^-1..2^1): every decoded value is a multiple of 2^-2 of magnitude
+# at most 12, so every product is a multiple of 2^-4 and a 128-term q.k dot stays below 2^15: the dot
+# is exact in FP32 whatever the summation order, so the kernel and the reference see the same dots.
+_SCALE_BYTES = (126, 129)
+
+
+def _candidates(gen, table, requests, visible, page_size, max_positions, num_pages, width=2048):
+    """Candidate rows as the source publishes them: distinct ascending positions that are visible and
+    backed (at most ``width``, a random subset), then -1. Every leading valid column scores finite."""
+    ref = _ops("reference")
+    count = requests.shape[0]
+    logical = torch.arange(max_positions)[None, :].expand(count, -1)
+    slot = ref.slots(table, requests, page_size, max_positions, num_pages * 64, logical)
+    usable = (slot >= 0) & (logical < visible[:, None])
+    positions = torch.full((count, width), -1, dtype=torch.int32)
+    for r in range(count):
+        pool = torch.nonzero(usable[r]).flatten()
+        pick = pool[torch.randperm(pool.numel(), generator=gen)[:width]].sort().values
+        positions[r, : pick.numel()] = pick.int()
+    return positions
+
+
 def _case(seed, count, page_size, max_positions, candidates, device="cpu"):
-    """Packed queries (UE8M0 scales 2^-2..2^2: every q.k dot is exact in FP32), BF16 * 2^-6 head
-    weights, paged keys with page-table holes, per-row requests and visible lengths, and optional
-    ascending candidate positions with -1 tails."""
+    """Packed queries and paged keys (``_SCALE_BYTES``), BF16 * 2^-6 head weights, page-table holes,
+    per-row requests and visible lengths, and optional published candidates (``_candidates``)."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     requests_n = 3
     cols = -(-max_positions // page_size)
     num_pages = requests_n * cols * page_size // 64 + 2
     codes = torch.randint(0, 256, (num_pages, 64 * 64), dtype=torch.uint8, generator=gen)
-    kscale = torch.randint(125, 130, (num_pages, 64 * 4), dtype=torch.uint8, generator=gen)
+    kscale = torch.randint(*_SCALE_BYTES, (num_pages, 64 * 4), dtype=torch.uint8, generator=gen)
     pages = torch.cat((codes, kscale), dim=1).view(num_pages, 64, 1, 68)
     global_pages = num_pages * 64 // page_size
     perm = torch.randperm(global_pages, generator=gen)[: requests_n * cols].view(requests_n, cols)
     table = torch.where(torch.rand((requests_n, cols), generator=gen) < 0.1, -1, perm).int()
     q_data = torch.randint(-128, 128, (count, _HEADS, 64), dtype=torch.int8, generator=gen)
-    q_scale = torch.randint(125, 130, (count, _HEADS, 4), dtype=torch.uint8, generator=gen)
+    q_scale = torch.randint(*_SCALE_BYTES, (count, _HEADS, 4), dtype=torch.uint8, generator=gen)
     weights = torch.randn((count, _HEADS), generator=gen).bfloat16().float() * 2.0**-6
     requests = torch.randint(0, requests_n, (count,), generator=gen)
     visible = torch.randint(0, max_positions + 1, (count,), generator=gen)
@@ -67,15 +88,7 @@ def _case(seed, count, page_size, max_positions, candidates, device="cpu"):
         visible[1] = _TOP_K // 3  # fewer than top_k visible keys: a -1 tail
     positions = None
     if candidates:
-        width = 2048  # distinct ascending positions, as the source publishes them
-        pos = torch.stack(
-            [
-                torch.randperm(max_positions, generator=gen)[:width].sort().values
-                for _ in range(count)
-            ]
-        )
-        tail = torch.randint(width // 2, width + 1, (count, 1), generator=gen)
-        positions = torch.where(torch.arange(width)[None, :] < tail, pos, -1).int()
+        positions = _candidates(gen, table, requests, visible, page_size, max_positions, num_pages)
     tensors = dict(
         q_data=q_data,
         q_scale=q_scale,
@@ -271,8 +284,16 @@ def test_paged_decode_scores_and_selection(candidates, page_size):
     want = ref.paged_decode_scores(*args, positions=case["positions"], lengths=want_lengths)
     assert got is not None and got.dtype == torch.float32 and got.shape == (rows, width)
     assert torch.equal(got == float("-inf"), want == float("-inf"))
+    # The dots are exact (``_SCALE_BYTES``); what differs is the FP32 head reduction of
+    # relu(s_h) * w_h: its order, and whether the kernel contracts products into FMAs. Each side is
+    # within H * 2^-24 * sum_h |relu(s_h) * w_h| of the exact sum (the magnitude: the reference with
+    # |w|), so they differ by at most twice that.
     finite = want > float("-inf")
-    torch.testing.assert_close(got[finite], want[finite], rtol=1e-5, atol=1e-6)
+    magnitude = ref.paged_decode_scores(
+        *args[:2], case["weights"].abs(), *args[3:], positions=case["positions"]
+    )
+    bound = 2 * _HEADS * 2.0**-24 * magnitude[finite]
+    assert bool(((got[finite] - want[finite]).abs() <= bound).all())
     if not candidates:
         assert torch.equal(lengths, want_lengths)
 
@@ -280,7 +301,7 @@ def test_paged_decode_scores_and_selection(candidates, page_size):
     out = torch.empty((rows, _TOP_K), dtype=torch.int32, device="cuda")
     if candidates:
         positions = case["positions"][row0 : row0 + rows].contiguous()
-        counts = (positions >= 0).sum(1).int()
+        counts = (positions >= 0).sum(1, dtype=torch.int32)
         indexer.rowpar_candidate_select(got, out, positions, counts)
         _assert_exact_topk(_candidate_columns(out, positions), got, _TOP_K)
     else:
@@ -341,7 +362,7 @@ def _rowpar_case(rowpar, ref, ipc, rank, world):
         for candidates in (False, True):
             case = _case(7 * b + candidates, b, page_size, max_positions, candidates, device="cuda")
             positions = case["positions"]
-            counts = (positions >= 0).sum(1).int() if candidates else None
+            counts = (positions >= 0).sum(1, dtype=torch.int32) if candidates else None
 
             def select(scores, out, first, lengths):
                 if candidates:
@@ -399,7 +420,21 @@ def _rowpar_case(rowpar, ref, ipc, rank, world):
             for step in range(3):
                 if step:
                     gen = torch.Generator(device="cpu").manual_seed(100 * step + b)
-                    case["visible"].copy_(torch.randint(0, max_positions + 1, (b,), generator=gen))
+                    visible = torch.randint(0, max_positions + 1, (b,), generator=gen)
+                    case["visible"].copy_(visible)
+                    if candidates:  # the source would publish for the new visible lengths
+                        positions.copy_(
+                            _candidates(
+                                gen,
+                                case["table"].cpu(),
+                                case["requests"].cpu(),
+                                visible,
+                                page_size,
+                                max_positions,
+                                case["pages"].shape[0],
+                            )
+                        )
+                        counts.copy_((positions >= 0).sum(1, dtype=torch.int32))
                 graph.replay()
                 torch.cuda.synchronize()
                 assert torch.equal(captured, run(1, None)), ("graph", b, candidates, step)
