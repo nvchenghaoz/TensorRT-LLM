@@ -160,15 +160,16 @@ def from_block128(
     return Fp8Weight(weight, raw, swizzled_from_raw32(raw, n) if with_swizzled else None)
 
 
-def wo_a_weight(o_a_proj: torch.Tensor, block_scale: torch.Tensor) -> Fp8Weight:
-    """CSA2 grouped wo_a: o_a_proj [G, R, Din] E4M3 (the live, 128x128-requantized bytes) and its power-of-two
-    128x128 scales [G, R/128, Din/128] (module._o_a_proj_block_scale) -> Fp8Weight over [G*R, Din]."""
+def wo_a_weight(o_a_proj: torch.Tensor, block_bytes: torch.Tensor) -> Fp8Weight:
+    """CSA2 grouped wo_a: o_a_proj [G, R, Din] E4M3 (the live, 128x128-requantized bytes) and its 128x128 UE8M0 scale
+    bytes [G, R/128, Din/128] (attention/lowm_wo.ue8m0_block_scales of the live scales) -> Fp8Weight over [G*R, Din]
+    with each 128x128 byte over its sixteen 32x32 blocks: the same weight, exactly."""
     if o_a_proj.dim() != 3 or not o_a_proj.is_contiguous() or o_a_proj.dtype != torch.float8_e4m3fn:
         raise ValueError("expected a contiguous E4M3 [G, R, Din] o_a_proj")
     g, r, din = o_a_proj.shape
-    if tuple(block_scale.shape) != (g, r // 128, din // 128):
+    if r % 128 or din % 128 or tuple(block_bytes.shape) != (g, r // 128, din // 128):
         raise ValueError(
-            f"wo_a block scale {tuple(block_scale.shape)} != {(g, r // 128, din // 128)}"
+            f"wo_a block scale bytes {tuple(block_bytes.shape)} != {(g, r // 128, din // 128)}"
         )
-    raw = torch.cat([raw32_from_block128(block_scale[i], r, din) for i in range(g)]).contiguous()
-    return Fp8Weight(o_a_proj.view(g * r, din), raw, None)
+    raw = block_bytes.to(torch.uint8).repeat_interleave(4, 1).repeat_interleave(4, 2)
+    return Fp8Weight(o_a_proj.view(g * r, din), raw.reshape(g * r // 32, din // 32).contiguous())

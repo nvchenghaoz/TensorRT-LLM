@@ -9,8 +9,13 @@ Mirrors the engine's tests/deepseek_v41/check_ops.py checks for these kernels:
   * fused epilogues (reduce + rmsnorm / swiglu / widen, rmsnorm / swiglu + FP8 swizzled quant): bitwise the unfused
     chain;
   * FlashInfer arms (when available): rel_l2, repeat bitwise; CUDA-graph replays bitwise their eager twins.
+  * the attention's 9..128-row projections (api.AttnInputProjections / AttnOutputProjection / linear_bf16_decode)
+    against the path they replace on SM120 (mxfp8_quantize + trtllm::flashinfer_mm_mxfp8 for the MXFP8 Linears,
+    mla_rope_inplace + the 1x128 FP8 block-scaling BMM for O-A, cuBLAS for the index head weights) and against
+    the exact-product reference; captured replays bitwise eager.
 Shapes are one TP4 rank's (RTX PRO 6000 target): wq_a 1280x5120, wkv 512x5120, wq_b 8192x1280, index_wq_b
-4096x1280, o_b_proj 5120x2048, shared gate/up 1152x5120 and down 5120x1152.
+4096x1280, wo_a 2 x 1024x4096, o_b_proj 5120x2048, index weights_proj 32x5120, shared gate/up 1152x5120 and down
+5120x1152.
 """
 
 import importlib
@@ -117,6 +122,19 @@ def test_raw32_from_block128_describes_the_same_weight():
     assert torch.equal(s128, s32)
     with pytest.raises(ValueError):
         w.raw32_from_block128(table * 1.5, n, k)  # not powers of two
+
+
+def test_wo_a_weight_expands_ue8m0_blocks():
+    w = _mod("weights")
+    g, r, din = 2, 256, 512
+    o_a = torch.zeros(g, r, din, dtype=torch.float8_e4m3fn)
+    exps = torch.randint(110, 140, (g, r // 128, din // 128), dtype=torch.int32).to(torch.uint8)
+    lin = w.wo_a_weight(o_a, exps)
+    assert lin.weight.shape == (g * r, din) and lin.weight.data_ptr() == o_a.data_ptr()
+    table = torch.exp2(exps.float() - 127).reshape(g * r // 128, din // 128)
+    assert torch.equal(lin.scale32, w.raw32_from_block128(table, g * r, din))
+    with pytest.raises(ValueError):
+        w.wo_a_weight(o_a, exps[:, :1])
 
 
 @_needs_sm120
@@ -315,3 +333,240 @@ def test_stageb_fold_bitwise_two_launch(m):
     assert torch.equal(y, y2) and torch.equal(h, h2)
     assert torch.equal(h, el.swiglu(y2, lsm.linear_fp8_smallm(x, w3, s3), 10.0))
     assert lsm.counters_all_zero()
+
+
+# ---- mm_arms: FlashInfer's tuning pass leaves a signature unresolved -----------------------------------------------
+
+
+@_needs_sm120
+def test_mm_arms_resolve_after_flashinfer_tuning():
+    flashinfer = pytest.importorskip("flashinfer")
+    arms, qm, w_mod = _mod("mm_arms"), _mod("quant"), _mod("weights")
+    m, n, k = 34, 1280, 5120  # a row count no other test resolves
+    w, s32 = _weight(n, k, "cuda", 51)
+    swz = w_mod.swizzled_from_raw32(s32, n)
+    xq, xs = qm.quant_act(_act(m, k, "cuda", 52), swizzle=True)
+    with flashinfer.autotune():
+        assert arms.mm(xq, xs, w, swz) is None
+    if arms.mm(xq, xs, w, swz) is None:
+        pytest.skip(f"no FlashInfer arm runs here for {arms.arm_for(m, n, k)!r}")
+    assert arms.resolved(m, n, k)
+
+
+# ---- CSA2 attention projections at 9..128 rows (api) ---------------------------------------------------------------
+
+_Q_RANK, _HIDDEN, _GROUPS, _RANK, _DEPTH, _HEADS, _HEAD_DIM, _ROPE = (
+    1280,
+    5120,
+    2,
+    1024,
+    4096,
+    16,
+    512,
+    64,
+)
+
+
+def _current_mxfp8_linear(a, w, swz):
+    """The MXFP8 Linear's SM120 forward: mxfp8_quantize, then FlashInfer's CUTLASS MXFP8 GEMM."""
+    import tensorrt_llm._torch.custom_ops  # noqa: F401  (registers trtllm::flashinfer_mm_mxfp8)
+
+    if not hasattr(torch.ops.trtllm, "flashinfer_mm_mxfp8"):
+        pytest.skip("trtllm::flashinfer_mm_mxfp8 is not registered (no FlashInfer mm_mxfp8)")
+    aq, asf = torch.ops.trtllm.mxfp8_quantize(a.contiguous(), True)
+    return torch.ops.trtllm.flashinfer_mm_mxfp8(aq, asf, w, swz, torch.bfloat16)
+
+
+def _input_projections():
+    api, w_mod = _mod("api"), _mod("weights")
+    fused, fused_s = _weight(_Q_RANK + 512, _HIDDEN, "cuda", 31)
+    wq_b, wq_b_s = _weight(8192, _Q_RANK, "cuda", 32)
+    idx, idx_s = _weight(4096, _Q_RANK, "cuda", 33)
+    norm_w = (torch.rand(_Q_RANK, generator=torch.Generator().manual_seed(34)) + 0.5).to(
+        torch.bfloat16
+    )
+    raw = {"fused": (fused, fused_s), "wq_b": (wq_b, wq_b_s), "idx": (idx, idx_s)}
+    swz = {key: w_mod.swizzled_from_raw32(s, w.shape[0]) for key, (w, s) in raw.items()}
+    proj = api.AttnInputProjections(
+        fused,
+        swz["fused"],
+        _Q_RANK,
+        wq_b,
+        swz["wq_b"],
+        norm_w.cuda(),
+        1e-20,
+        idx,
+        swz["idx"],
+    )
+    return proj, raw, swz, norm_w.cuda()
+
+
+def _rope_table(positions=4096):
+    angles = torch.arange(positions, device="cuda").float()[:, None] * torch.exp2(
+        -torch.arange(_ROPE // 2, device="cuda").float() / 4
+    )
+    return torch.stack((angles.cos(), angles.sin()), dim=1).contiguous()
+
+
+def _output_projection():
+    from tensorrt_llm.quantization.utils import fp8_utils
+
+    api, w_mod = _mod("api"), _mod("weights")
+    g = torch.Generator(device="cpu").manual_seed(41)
+    o_a = (torch.randn(_GROUPS, _RANK, _DEPTH, generator=g) * 64).clamp(-448, 448)
+    o_a = o_a.to(torch.float8_e4m3fn).cuda()
+    exps = torch.randint(118, 124, (_GROUPS, _RANK // 128, _DEPTH // 128), generator=g)
+    packed = fp8_utils.transform_sf_into_required_layout(
+        torch.exp2(exps.float() - 127).cuda(),
+        mn=_RANK,
+        k=_DEPTH,
+        recipe=(1, 128, 128),
+        num_groups=_GROUPS,
+        is_sfa=False,
+    )
+    o_b, o_b_s = _weight(_HIDDEN, _GROUPS * _RANK, "cuda", 42)
+    o_b_swz = w_mod.swizzled_from_raw32(o_b_s, _HIDDEN)
+    cos_sin = _rope_table()
+    proj = api.AttnOutputProjection(
+        o_a, exps.to(torch.uint8).cuda(), cos_sin, _HEADS, _HEAD_DIM, _ROPE, o_b, o_b_swz
+    )
+    return proj, o_a, exps.cuda(), packed, (o_b, o_b_s, o_b_swz), cos_sin
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [9, 16, 32, 64, 128])
+def test_attention_inputs_match_current_path(m):
+    qm = _mod("quant")
+    proj, raw, swz, norm_w = _input_projections()
+    x = _act(m, _HIDDEN, "cuda", m)
+    qr, q, swa, index_q = proj(x, True)
+    assert proj(x, False)[3] is None
+
+    # Same activation codes as the Linears' mxfp8_quantize (no block of x has amax < 1e-4).
+    codes, _ = qm.quant_act(x, swizzle=True)
+    ref_codes, _ = torch.ops.trtllm.mxfp8_quantize(x, True)
+    assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8))
+
+    # Q-A || KV: the current fused GEMM and the exact-product reference.
+    fused, fused_s = raw["fused"]
+    combined = _current_mxfp8_linear(x, fused, swz["fused"])
+    assert _rel_l2(swa, combined[:, _Q_RANK:]) <= REL_L2_MAX
+    assert _rel_l2(swa, _ref_linear(x, fused[_Q_RANK:], fused_s[_Q_RANK // 32 :])) <= REL_L2_MAX
+    latent = combined[:, :_Q_RANK].float()
+    qr_ref = latent * torch.rsqrt(latent.pow(2).mean(-1, keepdim=True) + 1e-20) * norm_w.float()
+    assert _rel_l2(qr, qr_ref.to(torch.bfloat16)) <= 1e-2  # through the latent's BF16 rounding
+
+    # Q-B and index-Q on this qr: the current Linears and the exact-product reference.
+    for out, key in ((q, "wq_b"), (index_q, "idx")):
+        w, s = raw[key]
+        assert out.shape == (m, w.shape[0]) and out.is_contiguous()
+        assert _rel_l2(out, _current_mxfp8_linear(qr, w, swz[key])) <= REL_L2_MAX
+        assert _rel_l2(out, _ref_linear(qr, w, s)) <= REL_L2_MAX
+    again = proj(x, True)
+    assert all(torch.equal(a, b) for a, b in zip((qr, q, swa, index_q), again))
+    assert _mod("linear_fp8_smallm").counters_all_zero()
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [9, 16, 32, 64, 128])
+def test_attention_output_matches_current_path(m):
+    from tensorrt_llm._torch.attention.mla import fp8_block_scaling_bmm_out
+
+    proj, o_a, exps, packed, (o_b, o_b_s, o_b_swz), cos_sin = _output_projection()
+    g = torch.Generator(device="cpu").manual_seed(m)
+    output = (torch.randn(m, _HEADS * _HEAD_DIM, generator=g) * 2).to(torch.bfloat16).cuda()
+    positions = torch.randint(0, cos_sin.shape[0], (m,), generator=g).int().cuda()
+    rotated = output.clone()
+    assert proj.accepts(output, positions)
+    latent = proj.o_lora(output, positions)
+    projected = proj.o_b(latent)
+
+    # The current path: the same in-place inverse RoPE, the 1x128 FP8 block-scaling BMM, the O-B Linear.
+    torch.ops.trtllm.mla_rope_inplace(
+        rotated.view(m, _HEADS, _HEAD_DIM),
+        positions,
+        cos_sin,
+        _HEADS,
+        _HEAD_DIM - _ROPE,
+        _ROPE,
+        True,
+        False,
+    )
+    assert torch.equal(output, rotated)
+    current = torch.empty(m, _GROUPS, _RANK, dtype=torch.bfloat16, device="cuda")
+    fp8_block_scaling_bmm_out(
+        rotated.view(m, _GROUPS, _DEPTH), o_a, packed, current.transpose(0, 1)
+    )
+    current = current.view(m, _GROUPS * _RANK)
+
+    # O-A: exact against its own 1x32 quantization; one quantization step of o like the current
+    # path's, on finer blocks, so no larger error against the unquantized product.
+    w = o_a.float() * torch.exp2(exps.float() - 127).repeat_interleave(128, 1).repeat_interleave(
+        128, 2
+    )
+    q, e = _ref_quant(rotated)
+    act = _dequant_act(q, e).view(m, _GROUPS, _DEPTH).double()
+    exact = torch.einsum("mgk,grk->mgr", act, w.double()).reshape(m, -1).to(torch.bfloat16)
+    assert _rel_l2(latent, exact) <= REL_L2_MAX
+    unquantized = torch.einsum(
+        "mgk,grk->mgr", rotated.view(m, _GROUPS, _DEPTH).double(), w.double()
+    ).reshape(m, -1)
+    assert _rel_l2(latent, unquantized) <= 1.05 * _rel_l2(current, unquantized)
+    assert _rel_l2(latent, current) <= 5e-2
+
+    # O-B on this latent: the current Linear and the exact-product reference.
+    assert projected.shape == (m, _HIDDEN)
+    assert _rel_l2(projected, _current_mxfp8_linear(latent, o_b, o_b_swz)) <= REL_L2_MAX
+    assert _rel_l2(projected, _ref_linear(latent, o_b, o_b_s)) <= REL_L2_MAX
+    assert _mod("linear_fp8_smallm").counters_all_zero()
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [9, 16])
+def test_index_weights_bf16_decode(m):
+    api = _mod("api")
+    g = torch.Generator(device="cpu").manual_seed(m)
+    x = torch.randn(m, _HIDDEN, generator=g).to(torch.bfloat16).cuda()
+    w = (torch.randn(32, _HIDDEN, generator=g) / 64).to(torch.bfloat16).cuda()
+    y = api.linear_bf16_decode(x, w)
+    assert y is not None and _rel_l2(y, torch.nn.functional.linear(x, w)) <= REL_L2_MAX
+    assert api.linear_bf16_decode(x[:8], w) is None  # small_n_gemv's rows
+    assert api.linear_bf16_decode(torch.cat((x, x[:8])), w) is None  # cuBLAS keeps 17+
+
+
+@_needs_sm120
+@pytest.mark.parametrize("m", [16, 64])
+def test_attention_projections_graph_replay(m):
+    inputs = _input_projections()[0]
+    output_proj, *_, cos_sin = _output_projection()
+    x = _act(m, _HIDDEN, "cuda", m)
+    attn = (torch.randn(m, _HEADS * _HEAD_DIM, device="cuda") * 2).to(torch.bfloat16)
+    positions = torch.randint(0, cos_sin.shape[0], (m,), device="cuda").int()
+    buffer = attn.clone()
+
+    def step():
+        latent = output_proj.o_lora(buffer, positions)
+        return (*inputs(x, True), latent, output_proj.o_b(latent))
+
+    inputs.warmup("cuda", (m,))
+    output_proj.warmup("cuda", (m,))
+    eager = step()  # rotates buffer: restore it before every run
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        buffer.copy_(attn)
+        step()
+        torch.cuda.current_stream().synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            buffer.copy_(attn)
+            outs = step()
+            # a row count never run eagerly stays on the caller's path
+            assert inputs(x[: m - 1], True) is None
+            assert not output_proj.accepts(buffer[: m - 1], positions[: m - 1])
+    torch.cuda.current_stream().wait_stream(stream)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert all(torch.equal(a, b) for a, b in zip(outs, eager))
+    assert _mod("linear_fp8_smallm").counters_all_zero()

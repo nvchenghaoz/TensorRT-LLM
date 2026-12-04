@@ -4437,14 +4437,16 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
         torch.cuda.synchronize()
 
     def _prepare_sm120_attention(self) -> None:
-        """Build and warm the attention layers' SM120 low-M decode projections
-        (``CSA2Attention.prepare_sm120_lowm``): eager, before any CUDA-graph capture, so their
-        kernels are configured and compiled outside it. A no-op off SM120."""
+        """Build and warm the attention layers' SM120 decode projections
+        (``CSA2Attention.prepare_sm120_lowm``: the low-M kernels and, at the CUDA-graph batch sizes
+        of 9..128 rows, ``ops/linear``'s): eager, before any CUDA-graph capture, so their kernels
+        are configured and compiled outside it. A no-op off SM120."""
         if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
             return
+        sizes = tuple(int(b) for b in self.model_config.cuda_graph_batch_sizes or ())
         attentions = [m for m in self.modules() if isinstance(m, CSA2Attention)]
         for attention in attentions:
-            attention.prepare_sm120_lowm()
+            attention.prepare_sm120_lowm(sizes)
         if attentions:
             torch.cuda.synchronize()
 

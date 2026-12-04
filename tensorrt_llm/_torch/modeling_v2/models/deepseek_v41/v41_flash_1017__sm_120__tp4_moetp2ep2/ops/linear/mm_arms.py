@@ -12,8 +12,10 @@ An arm is (backend, tactic): 'cudnn' / 'cutlass' = mm_mxfp8's own runner object 
 flat swizzled 1x32 UE8M0 scales (quant.quant_act(x, swizzle=True) / TRT-LLM's mxfp8_quantize(x, True)) and the
 weight [N, K] with its 1-D swizzled 1x32 scales (TRT-LLM's MXFP8 Linear.weight_scale).
 Resolution (one mm_mxfp8 call observing AutoTuner.choose_one for the runner objects, as the engine does) happens on
-the first EAGER call per operand signature; during a capture an unresolved signature returns None (the caller runs
-its existing GEMM). The arm is a pure function of (M, N, K), so a graph replay and its eager twin run the same kernel.
+the first EAGER call per operand signature outside FlashInfer's tuning mode; during a capture or a tuning pass an
+unresolved signature returns None (the caller runs its existing GEMM) and stays unresolved, so a later eager call
+outside tuning still resolves it. The arm is a pure function of (M, N, K), so a graph replay and its eager twin run
+the same kernel.
 
 Race-freedom (engine experiments/czeo/midm_stage1.py, jobs 1972/1978): stock b12x multi-stage tiles at these M vary
 beside a concurrent copy stream (1..26 of 30 calls), so no arm here uses them; cuDNN and CUTLASS were 0/30 beside a
@@ -183,6 +185,17 @@ def _observe_mm_mxfp8(xq, xs, w8, ws):
     return seen[0] if seen else None
 
 
+def _tuning() -> bool:
+    """Whether FlashInfer's autotuner is in tuning mode (a warmup pass profiling its GEMMs): the observation call
+    of ``_resolve`` would see no runner then, so the signature is left for a later eager call."""
+    try:
+        from flashinfer.autotuner import AutoTuner
+
+        return bool(AutoTuner.get().is_tuning_mode)
+    except Exception:  # noqa: BLE001  (no FlashInfer: _resolve finds no runner either)
+        return False
+
+
 def _resolve(arm, xq, xs, w8, ws):
     """(runner, tactic, own-workspace bytes or 0, shared workspace) or None (this arm cannot run here)."""
     backend, want = arm
@@ -269,7 +282,7 @@ def mm(
     skey = ((m, n, k),) + _signature(None, xq, xs, w8, ws)[1:]
     hit = _SERVED.get(skey, ())
     if hit == ():
-        if torch.cuda.is_current_stream_capturing():
+        if torch.cuda.is_current_stream_capturing() or _tuning():
             return None
         hit = None
         for cand in (arm, _fallback_arm(arm, m, n, k)):
