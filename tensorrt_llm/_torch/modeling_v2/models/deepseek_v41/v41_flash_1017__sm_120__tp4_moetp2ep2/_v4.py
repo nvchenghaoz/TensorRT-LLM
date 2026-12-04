@@ -120,6 +120,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from . import native_ops
+from .ops.comm.lamport import lamport_allreduce, lamport_rows, prepare_lamport_allreduce
 from .ops.moe.sm12x.decode_state import FI_DECODE_MAX_TOKENS
 
 
@@ -2065,6 +2066,14 @@ class DeepseekV4MoE(nn.Module):
                 strategy=model_config.allreduce_strategy,
                 dtype=config.torch_dtype,
             )
+        # Decode steps of at most LAMPORT_MAX_ROWS rows sum the output with the one-shot Lamport
+        # all-reduce (ops/comm/lamport.py), built here on every rank; one instance per TP group,
+        # looked up per call rather than held as a submodule.
+        self._lamport = (
+            self.allreduce is not None
+            and is_sm_120f()
+            and prepare_lamport_allreduce(model_config.mapping)
+        )
         self.aux_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self.event_dict = {key: torch.cuda.Event() for key in [EventType.Main, EventType.MoeShared]}
         # Recorded by the routed path where a forked shared expert starts (_fork_after_routing).
@@ -2511,19 +2520,22 @@ class DeepseekV4MoE(nn.Module):
     def _combine_partial(self, partial, final_all_reduce_params):
         """The TP sum of this rank's MoE partial (BF16, or the czie decode path's FP32 partial).
 
-        In a captured decode step the IPC combine (``ops/comm``, ``"moe"``) sums it; otherwise, and
-        whenever it declines, TensorRT-LLM's all-reduce sums the BF16 partial (an FP32 one rounded
-        once to BF16 first)."""
+        At most ``LAMPORT_MAX_ROWS`` rows: the one-shot Lamport all-reduce (``ops/comm/lamport.py``)
+        sums the BF16 partial. In a captured decode step of more rows the IPC combine (``ops/comm``,
+        ``"moe"``) sums it; otherwise, and whenever it declines, TensorRT-LLM's all-reduce sums the
+        BF16 partial (an FP32 one rounded once to BF16 first)."""
         from .ops.comm.ipc import ipc_combine
         from .ops.moe.combine import partials_to_bf16
 
         p = final_all_reduce_params
-        if (
+        plain = (
             not self.use_dp
             and self.mapping.tp_size > 1
             and partial.dim() == 2
             and (p is None or (p.enable_allreduce and p.fusion_op == AllReduceFusionOp.NONE))
-        ):
+        )
+        lamport = plain and self._lamport and lamport_rows(partial.shape[0])
+        if plain and not lamport:
             reduced = ipc_combine(partial, "moe")
             if reduced is not None:
                 return reduced
@@ -2532,6 +2544,8 @@ class DeepseekV4MoE(nn.Module):
             partial = bf16 if bf16 is not None else partial.to(torch.bfloat16)
         if self.use_dp or self.mapping.tp_size <= 1:
             return partial
+        if lamport:
+            return lamport_allreduce(self.mapping).forward(partial, all_reduce_params=p)
         return self.allreduce(partial, all_reduce_params=final_all_reduce_params)
 
     def compute_routed_output(

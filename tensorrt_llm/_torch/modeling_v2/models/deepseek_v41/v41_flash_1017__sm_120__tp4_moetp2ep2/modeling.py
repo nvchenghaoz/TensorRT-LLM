@@ -99,6 +99,7 @@ from ._v4 import (
     weight_dequant,
 )
 from .csa2_module import DeepseekV41Attention as CSA2Attention
+from .ops.comm.lamport import lamport_allreduce, lamport_rows, prepare_lamport_allreduce
 from .decoder_graph import (
     ENCODER_MAX_PAD,
     DecoderPassGraph,
@@ -1177,6 +1178,14 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # SM120 has none of the split or single-pass boundary kernels: decode boundaries there run
         # this ModelCore's czie kernels (ops/mhc) instead of the three-launch fused fallback.
         self._czie_mhc = get_sm_version() == 120
+        # Decode steps of at most LAMPORT_MAX_ROWS rows sum o_b_proj's partial with the one-shot
+        # Lamport all-reduce (ops/comm/lamport.py), built here on every rank.
+        o_b_allreduce = getattr(self.self_attn.o_b_proj, "all_reduce", None)
+        self._lamport_attn = (
+            self._czie_mhc
+            and o_b_allreduce is not None
+            and prepare_lamport_allreduce(o_b_allreduce.mapping)
+        )
 
     def _engram_live_rows(
         self, residual: torch.Tensor, live: PassRows, image_mask: Optional[torch.Tensor]
@@ -1310,21 +1319,26 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             )
         return residual, pre, post, comb, layer_input, layer_input_mxfp8, join
 
-    def _ipc_attn_combine(self, rows: int, lamport) -> bool:
-        """Whether this step sums the attention output (o_b_proj's partial) with the IPC combine
-        (``ops/comm``): a captured decode step whose o_b_proj would run its plain all-reduce."""
+    def _attn_combine(self, rows: int, lamport) -> Optional[str]:
+        """How this step sums the attention output (o_b_proj's partial) outside o_b_proj, where
+        o_b_proj would run its plain all-reduce: ``"lamport"`` (at most ``LAMPORT_MAX_ROWS`` rows,
+        the one-shot Lamport all-reduce), ``"ipc"`` (a captured decode step of more rows, the IPC
+        combine of ``ops/comm``) or None (o_b_proj's own all-reduce)."""
         from .ops.comm.ipc import ipc_combine_ready
 
         o_b = self.self_attn.o_b_proj
-        return (
-            not self.disable_attn_allreduce
-            and lamport is None
-            and o_b.reduce_output
-            and o_b.all_reduce is not None
-            and not getattr(o_b, "use_fused_gemm_allreduce", False)
-            and not is_in_breakable_cuda_graph()
-            and ipc_combine_ready("attn", rows)
-        )
+        if (
+            self.disable_attn_allreduce
+            or lamport is not None
+            or not o_b.reduce_output
+            or o_b.all_reduce is None
+            or getattr(o_b, "use_fused_gemm_allreduce", False)
+            or is_in_breakable_cuda_graph()
+        ):
+            return None
+        if self._lamport_attn and lamport_rows(rows):
+            return "lamport"
+        return "ipc" if ipc_combine_ready("attn", rows) else None
 
     def _capture_pass_rows(self, residual: torch.Tensor, live: PassRows) -> None:
         """Capture live decoder rows into this forward's speculative buffer."""
@@ -1574,7 +1588,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 residual.reshape(residual.shape[0], -1),
                 getattr(attn_metadata, "csa2_replay_query_rows", None),
             )
-        ipc_attn = self._ipc_attn_combine(layer_input.shape[0], lamport)
+        attn_combine = self._attn_combine(layer_input.shape[0], lamport)
         x_attn = self.self_attn(
             position_ids=position_ids,
             hidden_states=layer_input,
@@ -1586,12 +1600,15 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             all_reduce_params=AllReduceParams(
                 enable_allreduce=not self.disable_attn_allreduce
                 and lamport is None
-                and not ipc_attn,
+                and attn_combine is None,
                 trigger_completion_at_end=not ffn_split,
             ),
             **kwargs,
         )
-        if ipc_attn:
+        if attn_combine == "lamport":
+            # o_b_proj returned this rank's partial; the one-shot Lamport all-reduce sums it.
+            x_attn = lamport_allreduce(self.self_attn.o_b_proj.all_reduce.mapping)(x_attn)
+        elif attn_combine == "ipc":
             # Decode graph: o_b_proj returned this rank's partial; the IPC BF16-wire combine sums it
             # (bf16 of the FP32 rank-order sum), or o_b_proj's own all-reduce when it declines.
             from .ops.comm.ipc import ipc_combine
