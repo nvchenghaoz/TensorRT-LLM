@@ -85,7 +85,7 @@ struct SM120BlockScaledBuilder
         Tile<PermMmaTileM, PermMmaTileN, PermMmaTileK>>;
     static_assert(kTileM % cute::size(PermMmaTileM{}) == 0, "size<0>(TileShape{}) % size(PermMmaTileM{}) == 0");
     static_assert(kTileN % cute::size(PermMmaTileN{}) == 0, "size<1>(TileShape{}) % size(PermMmaTileN{}) == 0");
-    static constexpr int kNumMathThreads = size(TiledMma::ThrLayoutVMNK{});
+    static constexpr int kNumMathThreads = size(typename TiledMma::ThrLayoutVMNK{});
     static constexpr int kNumMathWarps = kNumMathThreads / 32;
 
     CUTE_HOST_DEVICE
