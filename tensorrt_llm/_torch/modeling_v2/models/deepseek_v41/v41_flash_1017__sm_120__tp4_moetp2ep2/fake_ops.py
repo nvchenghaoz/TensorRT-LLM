@@ -68,3 +68,75 @@ def _(
     body_trigger_entry,
 ):
     return None
+
+
+@torch.library.register_fake(f"{_NS}::csa2_mxfp8_low_m_gemm")
+def _(
+    x,
+    w,
+    wsf,
+    warps,
+    cluster_k,
+    row_tiles,
+    n_split,
+    pdl,
+    xq=None,
+    xsf=None,
+    xq_out=None,
+    xsf_out=None,
+    dbg_ts=None,
+    stages=1,
+    debug_flags=0,
+    pf_w=None,
+    pf_sf=None,
+    pf_frac=256,
+):
+    n = w.shape[0]
+    if n_split == 0:
+        return [x.new_empty((x.shape[0], n))]
+    return [x.new_empty((x.shape[0], n_split)), x.new_empty((x.shape[0], n - n_split))]
+
+
+@torch.library.register_fake(f"{_NS}::csa2_qnorm_low_m_gemm")
+def _(
+    x,
+    w,
+    wsf,
+    norm_w,
+    eps,
+    warps,
+    cluster_k,
+    row_tiles,
+    n_split,
+    pdl,
+    debug_flags=0,
+    xq_out=None,
+    xsf_out=None,
+):
+    n = w.shape[0]
+    qr = x.new_empty((x.shape[0], x.shape[1]))
+    if n_split == 0:
+        return [qr, x.new_empty((x.shape[0], n))]
+    return [qr, x.new_empty((x.shape[0], n_split)), x.new_empty((x.shape[0], n - n_split))]
+
+
+@torch.library.register_fake(f"{_NS}::csa2_lowm_wo_a")
+def _(
+    o,
+    positions,
+    cos_sin,
+    w,
+    wsc,
+    groups,
+    head_dim,
+    nope_dim,
+    warps,
+    cluster_k,
+    row_tiles,
+    pdl,
+    xq_dbg=None,
+    xs_dbg=None,
+    debug_flags=0,
+):
+    rank = w.numel() // o.shape[1]
+    return o.new_empty((o.shape[0], groups * rank))
