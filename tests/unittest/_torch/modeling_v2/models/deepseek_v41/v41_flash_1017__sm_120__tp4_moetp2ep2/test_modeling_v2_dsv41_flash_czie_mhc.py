@@ -370,5 +370,7 @@ def test_k1_fold_router_bitwise(m):
         out, *pending.fold_args(), weight, bias, torch.zeros(1, dtype=torch.int32, device="cuda"), 2.5
     )
     torch.testing.assert_close(out, li, rtol=0, atol=0)
+    # The shared expert's own copy of the folded K1 (forked at the MoE entry).
+    torch.testing.assert_close(pending.run_copy(), li, rtol=0, atol=0)
     for a, b in zip(got, want):
         torch.testing.assert_close(a, b, rtol=0, atol=0)

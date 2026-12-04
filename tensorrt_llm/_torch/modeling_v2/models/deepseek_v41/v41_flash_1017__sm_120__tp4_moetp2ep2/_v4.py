@@ -2726,8 +2726,9 @@ class DeepseekV4MoE(nn.Module):
             assert not self.use_dp
 
         # K1 fold: the FFN boundary's layer_input (``hidden_states``) is written by the routed
-        # path's fused router launch. The shared expert reads it after the routing (forked after
-        # routing, or run after the routed path), so only a finalized FlashInfer decode call folds.
+        # path's fused router launch. The shared expert computes its own copy of that K1 (decode
+        # block split, forked at entry) or reads it after the routing (forked after routing, or run
+        # after the routed path), so only a finalized FlashInfer decode call folds.
         k1_fold = self._take_k1_fold(
             hidden_states,
             self.shared_experts is not None
@@ -2761,17 +2762,23 @@ class DeepseekV4MoE(nn.Module):
         if partial is not None:
             return self._combine_partial(partial, final_all_reduce_params)
 
+        # Decode of at most SHARED_DECODE_SPLIT_MAX_TOKENS rows: the shared expert's block split,
+        # forked at the MoE entry (beside the router) rather than after the routing; with a K1
+        # fold it computes its own copy of the boundary's K1 (bitwise the router's) on its stream.
+        shared_decode = self._shared_decode_split is not None and self._decode_input(
+            hidden_states, hidden_states_fp4, True, None, 1, SHARED_DECODE_SPLIT_MAX_TOKENS
+        )
+
         def _compute_shared_output():
             if hidden_states.shape[0] == 0:
                 # Shared experts have no collectives and need no empty GEMMs.
                 return torch.empty_like(hidden_states)
-            if self._shared_decode_split is not None and self._decode_input(
-                hidden_states, hidden_states_fp4, True, None, 1, SHARED_DECODE_SPLIT_MAX_TOKENS
-            ):
+            if shared_decode:
                 # This rank's blocks of its column shard, unscaled (_prepare_shared_decode_split).
                 from .ops.fp8_shared_decode import shared_decode_mlp
 
-                return shared_decode_mlp(hidden_states, *self._shared_decode_split)
+                shared_in = k1_fold.run_copy() if k1_fold is not None else hidden_states
+                return shared_decode_mlp(shared_in, *self._shared_decode_split)
             if (
                 self._linear_shared is not None
                 and hidden_states_fp4 is None
@@ -2885,6 +2892,7 @@ class DeepseekV4MoE(nn.Module):
             routed_fn, shared_fn = _compute_routed_output, _compute_shared_output
             if (
                 self.aux_stream is not None
+                and not shared_decode
                 and not torch.compiler.is_compiling()
                 and forks_now(fork_in_eager)
             ):

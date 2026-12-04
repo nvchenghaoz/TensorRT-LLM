@@ -24,6 +24,9 @@ from tensorrt_llm.mapping import Mapping
 
 # Rows a decode step may have for its TP all-reduces to take the one-shot Lamport kernel.
 LAMPORT_MAX_ROWS = 8
+# Rows up to which the attention output's all-reduce also triggers its PDL dependents early, the
+# tuned range of the earlier full port (the MoE output's does at every Lamport row count).
+ATTN_EARLY_TRIGGER_MAX_ROWS = 4
 
 _ALLREDUCES: Dict[Mapping, AllReduce] = {}
 

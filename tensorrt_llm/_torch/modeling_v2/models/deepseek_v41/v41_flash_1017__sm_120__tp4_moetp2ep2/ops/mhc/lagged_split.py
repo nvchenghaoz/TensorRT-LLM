@@ -385,7 +385,8 @@ def mhc_lagged_layer_input(
 class K1FoldPending:
     """The K1 of one split boundary, not launched yet: ``out`` (the boundary's layer_input) is
     written by the consumer's fused router launch (:meth:`fold_args`), or by :meth:`materialize`
-    (K1 into ``out`` on the current stream) when the consumer cannot fold it."""
+    (K1 into ``out`` on the current stream) when the consumer cannot fold it; :meth:`run_copy`
+    computes the same bits into its own buffer for a reader on another stream."""
 
     __slots__ = ("out", "args", "norm_eps", "done")
 
@@ -406,6 +407,10 @@ class K1FoldPending:
             self.done = True
             mhc_lagged_layer_input(*self.args, self.norm_eps, out=self.out)
         return self.out
+
+    def run_copy(self) -> torch.Tensor:
+        """K1 into a fresh buffer on the current stream (a consumer on another stream)."""
+        return mhc_lagged_layer_input(*self.args, self.norm_eps)
 
 
 class SplitJoin:

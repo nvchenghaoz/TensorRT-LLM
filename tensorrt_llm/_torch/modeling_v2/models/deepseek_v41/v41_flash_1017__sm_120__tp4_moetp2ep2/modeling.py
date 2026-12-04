@@ -99,7 +99,12 @@ from ._v4 import (
     weight_dequant,
 )
 from .csa2_module import DeepseekV41Attention as CSA2Attention
-from .ops.comm.lamport import lamport_allreduce, lamport_rows, prepare_lamport_allreduce
+from .ops.comm.lamport import (
+    ATTN_EARLY_TRIGGER_MAX_ROWS,
+    lamport_allreduce,
+    lamport_rows,
+    prepare_lamport_allreduce,
+)
 from .ops.mhc.lagged_split import K1_FOLD_MAX_ROWS, SPLIT_MAX_ROWS
 from .decoder_graph import (
     ENCODER_MAX_PAD,
@@ -1684,8 +1689,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             **kwargs,
         )
         if attn_combine == "lamport":
-            # o_b_proj returned this rank's partial; the one-shot Lamport all-reduce sums it.
-            x_attn = lamport_allreduce(self.self_attn.o_b_proj.all_reduce.mapping)(x_attn)
+            # o_b_proj returned this rank's partial; the one-shot Lamport all-reduce sums it. Up to
+            # ATTN_EARLY_TRIGGER_MAX_ROWS rows it triggers its PDL dependents after its own wait:
+            # the FFN boundary's K1, or with the K1 fold the MoE's fused router, stages its weights
+            # while the all-reduce polls, and reads its output only after its own PDL wait.
+            x_attn = lamport_allreduce(self.self_attn.o_b_proj.all_reduce.mapping)(
+                x_attn,
+                all_reduce_params=AllReduceParams(
+                    trigger_completion_at_end=x_attn.shape[0] > ATTN_EARLY_TRIGGER_MAX_ROWS
+                ),
+            )
         elif attn_combine == "ipc":
             # Decode graph: o_b_proj returned this rank's partial; the IPC BF16-wire combine sums it
             # (bf16 of the FP32 rank-order sum), or o_b_proj's own all-reduce when it declines.
@@ -1777,10 +1790,13 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 fp8_1x128=self._shared_fp8_1x128,
             )
         # The next layer's split entry loads its residual before its PDL wait, or all-reduces the
-        # MoE output itself.
+        # MoE output itself. At most LAMPORT_MAX_ROWS rows the one-shot Lamport all-reduce triggers
+        # its PDL dependents right after its own wait, so the next boundary's K1 and the attention
+        # GEMMs behind it launch and stage constant weights while it polls its peers; every
+        # consumer reads its output after its own PDL wait or behind a full dependency.
         trigger_allreduce_at_end = not (
             self._mhc_split(residual.shape[0]) and self._v41_defer_post_mapping
-        )
+        ) and not (getattr(self.mlp, "_lamport", False) and lamport_rows(residual.shape[0]))
         moe_allreduce = getattr(self.mlp, "allreduce", None)
         moe_partial = (
             lamport is not None and self._v41_defer_post_mapping and moe_allreduce is not None
