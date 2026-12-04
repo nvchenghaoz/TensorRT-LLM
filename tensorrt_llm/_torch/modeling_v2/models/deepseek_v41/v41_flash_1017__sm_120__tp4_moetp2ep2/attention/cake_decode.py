@@ -16,11 +16,12 @@ E4M3 x 2^e and E2M1 x E4M3 are representable in BF16), with BF16 QK / PV,
 fp32 softmax and accumulation, and the same attention-sink epilogue
 ``out *= sigmoid(lse - sink)``. That is the staging + split-sink math in
 another order (split partials are fp32, merged in fp32, one BF16 output
-rounding). This module adds one small launch that turns the layer's selections
-into the int32 physical-slot indices Cake takes (``-1`` masks a slot;
-out-of-pool slots are masked like the staging kernels mask them) and drives the
-decode with caller-owned split scratch, so it is CUDA-graph safe once a shape
-has been warmed up.
+rounding). This module adds one small launch that turns the selections into
+the int32 physical-slot indices Cake takes (``-1`` masks a slot; out-of-pool
+slots are masked like the staging kernels mask them) and drives the decode with
+caller-owned split scratch, so it is CUDA-graph safe once a shape has been
+warmed up. The launch can serve several layers of a forward: every SWA layer's
+slots at once, and one main-slot prep per staging group (``CakeDecode``).
 
 The decode is this ModelCore's native op (``cake_sparse_mla_dsv41_mixed_decode``,
 adapted from FlashInfer's Cake export; its planner is ``cake_decode_plan.py``),
@@ -53,6 +54,8 @@ _RUNTIME_INTS = [
     "swa_rs",
     "swa_cs",
     "swa_capacity",
+    "swa_ls",
+    "swa_out_ls",
     "main_rs",
     "main_cs",
     "main_capacity",
@@ -65,6 +68,7 @@ _RUNTIME_INTS = [
 _RUNTIME_PTRS = [
     "swa_ptr",
     "swa_out",
+    "capacity_ptr",
     "main_ptr",
     "main_out",
     "table_ptr",
@@ -80,6 +84,9 @@ def _cake_index_prep_kernel(
     swa_cs,
     swa_capacity,
     swa_out,
+    swa_ls,
+    swa_out_ls,
+    capacity_ptr,
     main_ptr,
     main_rs,
     main_cs,
@@ -100,17 +107,31 @@ def _cake_index_prep_kernel(
     HAS_MAIN: tl.constexpr,
     MAPPED: tl.constexpr,
     HAS_SWA: tl.constexpr = True,
+    LAYER_CAPACITY: tl.constexpr = False,
 ):
     q = tl.program_id(0).to(tl.int64)
+    # Grid axis 1 walks the SWA layers of a layered call (``prepare_cake_indices``), else it is 0.
+    layer = tl.program_id(1).to(tl.int64)
     if HAS_SWA:
+        if LAYER_CAPACITY:
+            capacity = tl.load(capacity_ptr + layer)
+        else:
+            capacity = swa_capacity
         cols = tl.arange(0, SWA_P2)
         live = cols < SWA_W
-        slot = tl.load(swa_ptr + q * swa_rs + cols * swa_cs, mask=live, other=-1).to(tl.int64)
-        ok = (slot >= 0) & (slot < swa_capacity)
-        tl.store(swa_out + q * SWA_W + cols, tl.where(ok, slot, -1).to(tl.int32), mask=live)
+        slot = tl.load(
+            swa_ptr + layer * swa_ls + q * swa_rs + cols * swa_cs, mask=live, other=-1
+        ).to(tl.int64)
+        ok = (slot >= 0) & (slot < capacity)
+        tl.store(
+            swa_out + layer * swa_out_ls + q * SWA_W + cols,
+            tl.where(ok, slot, -1).to(tl.int32),
+            mask=live,
+        )
     if HAS_MAIN:
         cols = tl.arange(0, MAIN_P2)
-        live = cols < MAIN_W
+        # Only the first layer's programs write the main half (every load and store is masked).
+        live = (cols < MAIN_W) & (layer == 0)
         x = tl.load(main_ptr + q * main_rs + cols * main_cs, mask=live, other=-1).to(tl.int64)
         if MAPPED:
             # ``map_logical_slot`` (csa2/kernel.py) for every entry, visibility applied.
@@ -153,8 +174,36 @@ def prepare_cake_indices(
     logical positions mapped through ``mapping = (table, page_size,
     max_positions, requests, visible)`` exactly as the staging kernels do.
     ``has_swa=False`` writes only the main half (``swa_out`` is left untouched).
+
+    Layered: ``swa_slots`` ``[layers, count, swa_width]`` (any strides), ``swa_capacity``
+    an int64 ``[layers]`` tensor of each layer's SWA pool rows and ``swa_out`` int32
+    ``[layers, count, swa_width]`` contiguous: the same launch converts every layer's
+    SWA slots, each masked by its own pool rows, as one ``[count, swa_width]`` call per
+    layer would (the main half is written once).
     """
-    count, swa_width = swa_slots.shape
+    layered = swa_slots.dim() == 3
+    if layered:
+        layers, count, swa_width = swa_slots.shape
+        if (
+            not torch.is_tensor(swa_capacity)
+            or swa_capacity.dtype != torch.int64
+            or tuple(swa_capacity.shape) != (layers,)
+            or not swa_capacity.is_contiguous()
+            or tuple(swa_out.shape) != (layers, count, swa_width)
+            or swa_out.dtype != torch.int32
+            or not swa_out.is_contiguous()
+        ):
+            raise ValueError("layered Cake prep: int64 [L] capacities, int32 [L, T, W] out")
+        swa_ls, swa_out_ls = swa_slots.stride(0), count * swa_width
+        swa_rs = swa_slots.stride(1)
+        swa_cs = swa_slots.stride(2) if swa_width > 1 else 1
+        capacity_ptr, swa_capacity = swa_capacity, 0
+    else:
+        layers, (count, swa_width) = 1, swa_slots.shape
+        swa_ls = swa_out_ls = 0
+        swa_rs = swa_slots.stride(0)
+        swa_cs = swa_slots.stride(1) if swa_width > 1 else 1
+        capacity_ptr = swa_out
     has_main = main is not None and main.shape[1] > 0
     mapped = has_main and mapping is not None
     if not has_swa and not has_main:
@@ -168,12 +217,15 @@ def prepare_cake_indices(
         requests = visible = swa_out
         table_stride, table_rows, table_cols = 0, 0, 0
     main_width = int(main.shape[1]) if has_main else 1
-    _cake_index_prep_kernel[(count,)](
+    _cake_index_prep_kernel[(count, layers if has_swa else 1)](
         swa_slots,
-        swa_slots.stride(0),
-        swa_slots.stride(1) if swa_width > 1 else 1,
+        swa_rs,
+        swa_cs,
         int(swa_capacity),
         swa_out,
+        swa_ls,
+        swa_out_ls,
+        capacity_ptr,
         main if has_main else swa_slots,
         main.stride(0) if has_main else 0,
         (main.stride(1) if main.shape[1] > 1 else 1) if has_main else 1,
@@ -194,25 +246,52 @@ def prepare_cake_indices(
         HAS_MAIN=has_main,
         MAPPED=mapped,
         HAS_SWA=bool(has_swa),
+        LAYER_CAPACITY=layered and bool(has_swa),
         num_warps=4,
     )
 
 
-# int32 main slots shared by the layers of one staging group, per (count, main_width, device).
-# Stream order makes one buffer per shape safe: groups are contiguous layer ranges, and
-# the forward's registry (metadata.csa2_cake_shared) names the group that last wrote it.
-_SHARED_MAIN_SLOTS: dict[tuple, torch.Tensor] = {}
+class _SharedSlots:
+    """int32 index buffers that outlive one layer's call, per shape, for every layer.
+
+    ``("main", count, main_width, device)``: the main slots one staging group's first layer
+    prepares for the group; ``("swa", layers, count, swa_width, device)``: every SWA layer's
+    slots, converted by a forward's first Cake call. Stream order makes one buffer per shape
+    safe: a forward's registry (``CakeDecode`` ``swa_layers`` / ``main_share``) names what a
+    buffer holds and keeps it referenced. Eager shapes are bounded least recently used first
+    out; shapes used while a CUDA graph was captured are kept. A shape first seen during a
+    capture returns ``None``: the caller prepares per layer instead.
+    """
+
+    _MAX_EAGER_SHAPES = 16
+
+    def __init__(self) -> None:
+        self._buffers: dict[tuple, torch.Tensor] = {}
+        self._captured: set[tuple] = set()
+
+    def get(self, key: tuple) -> torch.Tensor | None:
+        capturing = torch.cuda.is_current_stream_capturing()
+        buffer = self._buffers.pop(key, None)
+        if buffer is None:
+            if capturing:
+                return None
+            eager = [k for k in self._buffers if k not in self._captured]
+            while len(eager) >= self._MAX_EAGER_SHAPES:
+                del self._buffers[eager.pop(0)]
+            *shape, device = key[1:]
+            buffer = torch.full(tuple(shape), -1, dtype=torch.int32, device=device)
+        if capturing:
+            self._captured.add(key)
+        self._buffers[key] = buffer
+        return buffer
 
 
-def _shared_main_slots(key: tuple) -> torch.Tensor:
-    buffer = _SHARED_MAIN_SLOTS.get(key)
-    if buffer is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Warm up the CSA2 Cake decode shape before CUDA Graph capture")
-        count, main_width, device = key
-        buffer = torch.full((count, main_width), -1, dtype=torch.int32, device=device)
-        _SHARED_MAIN_SLOTS[key] = buffer
-    return buffer
+_SHARED_SLOTS = _SharedSlots()
+
+
+def shared_swa_slots(layers: int, count: int, swa_width: int, device) -> torch.Tensor | None:
+    """The int32 ``[layers, count, swa_width]`` slab of a layered SWA prep (``_SharedSlots``)."""
+    return _SHARED_SLOTS.get(("swa", int(layers), int(count), int(swa_width), device))
 
 
 @functools.lru_cache(maxsize=None)
@@ -350,6 +429,7 @@ class CakeDecode:
         mapping=None,
         pdl_consumer=False,
         swa_ready=None,
+        swa_layers=None,
         main_share=None,
     ):
         """``out[i]`` = sink attention of ``q[i]`` over its selected SWA and main rows.
@@ -358,11 +438,19 @@ class CakeDecode:
         griddepcontrol.wait (csa2_lowm_wo_a), so the fp32 split merge may trigger its
         dependents first. Launch attributes only; same math.
 
-        ``swa_ready``: this layer's int32 SWA slots already in Cake form (``-1`` unless
-        0 <= slot < ``swa_pool`` rows), written by the forward's SWA refresh launch, so the
-        prep skips its SWA half. ``main_share = (registry, group)``: layers with one
-        ``group`` in a forward (same KV owner, index source, selections, page mapping and
-        visibility) share one int32 main-slot buffer; the first of them prepares it.
+        The index prep is shared across the layers of one forward (``Sm120FlashInfer``
+        decides what is shared; the values equal this layer's own prep):
+
+        * ``swa_ready``: this layer's int32 SWA slots already in Cake form (``-1`` unless
+          0 <= slot < ``swa_pool`` rows), so the prep skips its SWA half;
+        * ``swa_layers = (slots, capacities, slab, layer)``: the same prep launch also
+          converts every SWA layer's slots (``slots`` int64 ``[L, count, swa_width]``, each
+          layer masked by ``capacities[l]`` pool rows) into ``slab`` (``shared_swa_slots``),
+          and this layer reads ``slab[layer]``;
+        * ``main_share = (registry, group, refs)``: layers with one ``group`` in a forward
+          (same KV owner, index source, selections, page mapping and visibility) read one
+          int32 main-slot buffer; the first of them prepares it. ``refs`` stay referenced
+          by the registry, so the tensors ``group`` names cannot be reallocated meanwhile.
         """
         count, heads, _ = q.shape
         swa_width = int(swa_slots.shape[1])
@@ -370,6 +458,7 @@ class CakeDecode:
         main_width = int(main_slots.shape[1]) if has_main else 0
         buffers = self._scratch(count, heads, swa_width, main_width, q.device)
         swa_index = buffers["swa"]
+        swa_source, swa_capacity, swa_out = swa_slots, swa_pool.shape[0], swa_index
         prep_swa = True
         if (
             swa_ready is not None
@@ -379,21 +468,28 @@ class CakeDecode:
             and swa_ready.device == q.device
         ):
             swa_index, prep_swa = swa_ready, False
+        elif swa_layers is not None:
+            swa_source, swa_capacity, swa_out, layer = swa_layers
+            swa_index = swa_out[layer]
         main_index = buffers["main"] if has_main else None
         prep_main = has_main
         if has_main and main_share is not None:
-            registry, group = main_share
-            slot_key = (count, main_width, q.device)
-            main_index = _shared_main_slots(slot_key)
-            if registry.get(slot_key) == group:
-                prep_main = False  # an earlier layer of this group wrote it in this forward
+            registry, group, refs = main_share
+            slot_key = ("main", count, main_width, q.device)
+            entry = registry.get(slot_key)
+            if entry is not None and entry[0] == group:
+                # An earlier layer of this group prepared it in this forward.
+                main_index, prep_main = entry[1], False
             else:
-                registry[slot_key] = group
+                shared = _SHARED_SLOTS.get(slot_key)
+                if shared is not None:
+                    main_index = shared
+                    registry[slot_key] = (group, shared, refs)
         if prep_swa or prep_main:
             prepare_cake_indices(
-                swa_slots,
-                swa_pool.shape[0],
-                swa_index,
+                swa_source,
+                swa_capacity,
+                swa_out,
                 main_slots if prep_main else None,
                 main_pool.shape[0] if prep_main else 0,
                 main_index if prep_main else None,
@@ -422,4 +518,10 @@ class CakeDecode:
         return out
 
 
-__all__ = ["CakeDecode", "cake_available", "prepare_cake_indices", "supported"]
+__all__ = [
+    "CakeDecode",
+    "cake_available",
+    "prepare_cake_indices",
+    "shared_swa_slots",
+    "supported",
+]

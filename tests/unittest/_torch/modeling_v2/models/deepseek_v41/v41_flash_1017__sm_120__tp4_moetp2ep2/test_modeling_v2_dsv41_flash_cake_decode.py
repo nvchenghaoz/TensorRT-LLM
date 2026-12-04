@@ -296,3 +296,130 @@ def test_scratch_cache_bounds_eager_shapes_and_keeps_captured(monkeypatch):
     assert again is dec._scratch(9, 16, _SWA_WIDTH, 40, cpu)
     assert other_layer._scratch(9, 16, _SWA_WIDTH, 40, cpu) is again  # every layer shares one set
     assert other_layer._scratch(*graph_shape, cpu) is first
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Cake index prep is a Triton kernel")
+def test_grouped_index_prep_matches_per_layer_prep(monkeypatch):
+    """Decode forwards share the Cake index prep: the first Cake call converts every SWA layer's
+    slots and each staging group (KV owner, index source) prepares its main slots once. Every
+    layer's int32 SWA and main indices must equal its own per-layer prep bitwise, with one prep
+    launch per group, and a new forward (staging epoch, SWA refresh) must prepare again."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.v41_flash_1017__sm_120__tp4_moetp2ep2.attention import (  # noqa: E501
+        cake_decode as cd,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.v41_flash_1017__sm_120__tp4_moetp2ep2.attention import (  # noqa: E501
+        sm120_flashinfer as sf,
+    )
+
+    recorded = []
+    fake = SimpleNamespace(
+        plan=lambda *a: None,
+        num_sms=lambda index: 188,
+        num_chunks=lambda s, m: 2,
+        launch=lambda q, sp, swa_index, mp, main_index, *a, **k: recorded.append(
+            (swa_index.clone(), None if main_index is None else main_index.clone())
+        ),
+    )
+    monkeypatch.setattr(cd, "_plan_module", lambda: fake)
+    monkeypatch.setattr(cd.CakeDecode, "_SHARED_BUFFERS", {})
+    monkeypatch.setattr(cd.CakeDecode, "_SHARED_CAPTURED", set())
+    monkeypatch.setattr(cd, "_SHARED_SLOTS", cd._SharedSlots())
+    monkeypatch.setattr(sf._CakeShare, "_CAPACITIES", {})
+    preps = []
+    prepare = cd.prepare_cake_indices
+    monkeypatch.setattr(
+        cd, "prepare_cake_indices", lambda *a, **k: (preps.append(1), prepare(*a, **k))
+    )
+
+    device = torch.device("cuda")
+    g = torch.Generator(device="cuda").manual_seed(7)
+    window, topk, page_size, table_cols = _SWA_WIDTH, 96, 4, 64
+    owners = (0, 0, 0, 3, 3, 3)  # layer -> KV owner (= index source): two staging groups
+    ratios = (4, 4, 4, 128, 128, 128)  # every layer of one owner has the owner's ratio
+    swa_rows = (900, 700, 800, 1000, 650, 750)  # per-layer SWA pool rows: different masks
+
+    class Manager:
+        def get_swa_buffer(self, layer):
+            return torch.empty((swa_rows[layer], 528), dtype=torch.uint8, device=device)
+
+    class Source:
+        pass
+
+    manager = Manager()
+    main_pool = torch.empty((table_cols * page_size, 288), dtype=torch.uint8, device=device)
+    swa_pools = [manager.get_swa_buffer(layer) for layer in range(len(owners))]
+
+    def forward(source, count, tokens, start, epoch):
+        """One forward: a fresh refresh slab, selections and visibility, as prepare + refresh."""
+        layers = len(owners)
+        reads = torch.randint(-1, 1100, (layers, tokens, window), generator=g, device=device)
+        positions = torch.randint(0, table_cols * page_size, (tokens,), generator=g, device=device)
+        visible = torch.stack([(positions + 1) // ratio for ratio in ratios])
+        source._csa2_stage_epoch = epoch
+        source.kv_cache_manager = manager
+        source.csa2_swa_indices = dict(enumerate(reads.unbind(0)))
+        source.csa2_visible_lengths = dict(enumerate(visible.unbind(0)))
+        table = torch.randint(-1, table_cols, (3, table_cols), generator=g, device=device).int()
+        requests = torch.randint(0, 3, (tokens,), generator=g, device=device)
+        selections = {
+            owner: torch.randint(
+                -1, table_cols * page_size, (tokens, topk), generator=g, device=device
+            ).int()
+            for owner in set(owners)
+        }
+        q = torch.randn((count, 16, 512), generator=g, device=device).to(torch.bfloat16)
+        sink = torch.randn(16, generator=g, device=device)
+        end = start + count
+        for shared in (False, True):
+            recorded.clear()
+            preps.clear()
+            for layer, owner in enumerate(owners):
+                mapping = (
+                    table,
+                    page_size,
+                    table_cols * page_size,
+                    requests[start:end],
+                    source.csa2_visible_lengths[layer][start:end],
+                )
+                inputs = SimpleNamespace(
+                    state=SimpleNamespace(metadata=source),
+                    stage_group=(owner, owner, start),
+                    swa_indices=source.csa2_swa_indices[layer][start:end],
+                    swa_pool=swa_pools[layer],
+                    main_pool=main_pool,
+                    topk_indices=selections[owner][start:end],
+                    main_mapping=mapping,
+                )
+                share = (None, None, None)
+                if shared:
+                    attention = SimpleNamespace(attention=SimpleNamespace(layer_idx=layer))
+                    share = sf.Sm120FlashInfer._cake_shared_indices(attention, inputs, count)
+                cd.CakeDecode()(
+                    q,
+                    inputs.swa_pool,
+                    inputs.swa_indices,
+                    main_pool,
+                    inputs.topk_indices,
+                    sink,
+                    0.04,
+                    torch.empty_like(q),
+                    mapping=mapping,
+                    swa_ready=share[0],
+                    swa_layers=share[1],
+                    main_share=share[2],
+                )
+            torch.cuda.synchronize()
+            if not shared:
+                per_layer = list(recorded)
+                assert len(preps) == len(owners)
+        assert len(preps) == len(set(owners))  # one prep launch per staging group
+        for layer, ((swa, main), (swa_ref, main_ref)) in enumerate(zip(recorded, per_layer)):
+            assert torch.equal(swa, swa_ref), layer
+            assert torch.equal(main, main_ref), layer
+
+    source = Source()
+    forward(source, count=3, tokens=3, start=0, epoch=1)
+    forward(source, count=3, tokens=3, start=0, epoch=2)  # a new forward prepares again
+    forward(source, count=2, tokens=5, start=3, epoch=3)  # generation rows after context rows
