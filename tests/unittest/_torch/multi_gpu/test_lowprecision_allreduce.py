@@ -246,13 +246,21 @@ def run_single_rank(dtype, strategy, message_size):
                          ids=["lowprecision"])
 @pytest.mark.parametrize(
     "message_size",
-    [1024 * 1024 * x for x in [2, 4, 16, 32, 64, 132, 144]] + [64 * 70000],
+    # 512 Ki elements (1 MiB) is below LOWPRECISION's 2 MiB message threshold: it takes the AUTO path.
+    [1024 * 512] + [1024 * 1024 * x for x in [2, 4, 16, 32, 64, 132, 144]] +
+    [64 * 70000],
     ids=lambda x: f"size{x}")
 @pytest.mark.parametrize(
     "mpi_pool_executor",
-    [2],  # 4, 8
-    ids=["tp_size_2"],
-    indirect=True)  # "tp_size_4", "tp_size_8"
+    [
+        2,
+        # 4 ranks: the PUSH two-shot (ranks_per_node <= 4) at its full width.
+        pytest.param(4,
+                     marks=pytest.mark.skipif(torch.cuda.device_count() < 4,
+                                              reason="needs 4 GPUs")),
+    ],  # 8
+    ids=["tp_size_2", "tp_size_4"],
+    indirect=True)  # "tp_size_8"
 def test_lowprecision_allreduce_acc(dtype, strategy, message_size,
                                     mpi_pool_executor):
     """
@@ -266,3 +274,19 @@ def test_lowprecision_allreduce_acc(dtype, strategy, message_size,
     )
     for r in results:
         assert r is True
+
+
+def test_lowprecision_barrier_bytes_cover_push_flags():
+    """The barrier buffer holds the pull two-shot's flags and, after them, the push two-shot's flags."""
+    from tensorrt_llm._ipc_utils import IpcMemory
+    from tensorrt_llm._torch.distributed.allreduce_helper import \
+        CustomAllReduceHelper
+    helper = CustomAllReduceHelper
+    for tp_size in (2, 4, 8):
+        # Highest flag index of the push kernel: gather base + (RANKS * ctas_per_peer - 1) * RANKS + RANKS - 1.
+        gather_base = tp_size * (1 + helper.LP_TWOSHOT_MAX_CTAS +
+                                 helper.LP_PUSH_CTAS_PER_PEER)
+        last_flag = gather_base + tp_size * helper.LP_PUSH_CTAS_PER_PEER * tp_size - 1
+        nbytes = helper.lowprecision_barrier_bytes(tp_size)
+        assert nbytes >= (last_flag + 1) * 8
+        assert nbytes >= IpcMemory.IPC_BARRIERS_SIZE_PER_GPU * tp_size * 2
