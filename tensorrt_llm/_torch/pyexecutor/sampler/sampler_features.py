@@ -54,6 +54,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias
 
 from ..llm_request import LlmRequest
+from .ops.greedy_argmax import fused_greedy_argmax_scatter
 from .ops.vanilla import Fusions
 from .sampler_common import DEFAULT_BEAM_IDX
 
@@ -507,6 +508,13 @@ def fast_greedy_sample_kernel(
     Performs argmax and scatters tokens into the output buffer in place.
     Returns the tokens and the per-row flags of ``nonfinite_row_max``.
     """
+    # One multi-CTA launch: argmax (leftmost max, first NaN), cast, scatter and the non-finite row flags.
+    fused = fused_greedy_argmax_scatter(
+        logits_cuda, new_tokens_cuda, batch_dest_indices, max_beam_width
+    )
+    if fused is not None:
+        return fused
+
     # Same token and tie-break as argmax; the row maxima come from the same
     # reduction and flag the non-finite rows at no extra pass.
     row_max, next_tokens = torch.max(logits_cuda, dim=-1)
