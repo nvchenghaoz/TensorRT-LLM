@@ -23,7 +23,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-_TARGET = "tensorrt_llm._torch.modeling_v2.models.deepseek_v4.v41_flash_1017__sm_120__tp4_moetp2ep2"
+_TARGET = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.v41_flash_1017__sm_120__tp4_moetp2ep2"
 HIDDEN = 4096
 MAX_ROWS = 128
 
