@@ -4244,6 +4244,19 @@ class ModelingV2DeepseekV41Flash1017Sm120Tp4Moetp2ep2(DeepseekV41ForCausalLM):
                     engram.warmup_kernels()
             torch.cuda.synchronize()
         self._prepare_sm120_moe()
+        self._prepare_sm120_attention()
+
+    def _prepare_sm120_attention(self) -> None:
+        """Build and warm the attention layers' SM120 low-M decode projections
+        (``CSA2Attention.prepare_sm120_lowm``): eager, before any CUDA-graph capture, so their
+        kernels are configured and compiled outside it. A no-op off SM120."""
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return
+        attentions = [m for m in self.modules() if isinstance(m, CSA2Attention)]
+        for attention in attentions:
+            attention.prepare_sm120_lowm()
+        if attentions:
+            torch.cuda.synchronize()
 
     def _prepare_sm120_moe(self) -> None:
         """Build and warm the MoE layers' SM120 ports (``_v4.DeepseekV4MoE.prepare_sm120_ports``).

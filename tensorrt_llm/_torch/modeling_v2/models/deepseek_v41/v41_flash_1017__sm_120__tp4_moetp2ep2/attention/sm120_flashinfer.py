@@ -31,6 +31,10 @@ class Sm120FlashInfer(CSA2FlashInfer):
     def __init__(self, attention=None) -> None:
         super().__init__(attention)
         self._cake = None
+        # Set by the module for one forward: the launch after the Cake decode is the low-M O-A
+        # (csa2_lowm_wo_a), which reads the output only after its griddepcontrol.wait, so the
+        # split merge may trigger its PDL dependents first.
+        self.pdl_consumer = False
 
     def _forward_selected(self, q, metadata, forward_args):
         if not self._takes_cake(q, metadata, forward_args):
@@ -65,6 +69,7 @@ class Sm120FlashInfer(CSA2FlashInfer):
                     scale,
                     out,
                     mapping=inputs.main_mapping,
+                    pdl_consumer=self.pdl_consumer,
                 )
             return output if output is not None else out.flatten(1)
         # The shared helper's staged path on these prepared inputs (its prepare_selected tail).

@@ -5,6 +5,13 @@
 A copy of the shared ``tensorrt_llm/_torch/attention/backends/sparse/csa2/module.py`` with
 absolute imports. Candidate consumers (Reindex layers with a candidate source) get this
 ModelCore's ``CandidateConsumerIndexer`` instead of the shared SM100-only requirement.
+
+On SM120 the shared module's small-M hooks (``_lowm_projects_qkv``, ``_project_query_latent``,
+``_project_output_small_m``, ``_project_index_weights``) find no kernel: the shared low-M GEMMs
+are SM10x-only. Decode-graph steps of at most eight rows instead run this ModelCore's SM120 low-M
+kernels (``_sm120_*``): Q-A + KV and the fused q_norm + Q-B (``attention/low_m_gemm.py``), O-A +
+O-B (``attention/lowm_wo.py``) and the index head-weight GEMV (``ops/small_n_gemv.py``). Each
+falls back to the shared path for any other row count, shape or device.
 """
 
 from __future__ import annotations
@@ -59,6 +66,9 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+from .attention import low_m_gemm, lowm_wo
+from .ops import small_n_gemv
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
 # 384 rows; below, a native config is faster.
@@ -346,6 +356,17 @@ class DeepseekV41Attention(nn.Module):
         # weight, on the BF16 rows instead of their MXFP8 quantization, and an SWA or Reuse
         # layer's small-M Q-B then folds q_norm in.
         self._lowm_qkv_projection = True
+        # SM120 decode-graph steps of at most eight rows: this ModelCore's low-M kernels, warmed
+        # by ``prepare_sm120_lowm`` before capture. An indexed layer's chain Q-B also projects the
+        # index query, over Q-B || index-Q (``_wq_b_index_weight``); ``_lowm_index_query`` hands
+        # that (qr, raw index query) pair from the input projection to ``_project_index_q``.
+        self._sm120_prepared = False
+        self._sm120_inputs = False
+        self._sm120_small_n = False
+        self._sm120_wo: lowm_wo.LowMWOProjection | None = None
+        self._lowm_index_query: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.register_buffer("_wq_b_index_weight", None, persistent=False)
+        self.register_buffer("_wq_b_index_scale", None, persistent=False)
         # The block-128 O-A of the fused context kernel's E4M3 output quantizes O-B's MXFP8
         # input in its epilogue.
         self._fuse_o_a_mxfp8 = True
@@ -513,6 +534,9 @@ class DeepseekV41Attention(nn.Module):
             self.wq_a.weight_scale.data = scale[:scale_rows]
             self.wkv.weight_scale.data = scale[scale_rows:]
             self._fused_qkv_weight, self._fused_qkv_scale = weight, scale
+        self._fuse_query_index_weights()
+        self._sm120_prepared = self._sm120_inputs = self._sm120_small_n = False
+        self._sm120_wo = None
         self._o_a_mxfp8_scale = None
         if self._o_a_fp8_block128 and is_sm_100f():
             from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
@@ -520,6 +544,48 @@ class DeepseekV41Attention(nn.Module):
             )
 
             self._o_a_mxfp8_scale = mxfp8_weight_scale(self.o_a_proj_scale)
+
+    @staticmethod
+    def _sm120_mxfp8_linear(linear: Linear) -> bool:
+        """Whether ``linear`` is a bias-free native MXFP8 projection with 1-D swizzled scales, as
+        the SM120 low-M kernels read it."""
+        method = linear.quant_method
+        return (
+            isinstance(method, MXFP8LinearMethod)
+            and method.use_cutlass
+            and linear.bias is None
+            and getattr(linear, "lora", None) is None
+            and linear.weight.dtype == torch.float8_e4m3fn
+            and linear.weight.is_contiguous()
+            and linear.weight_scale.dim() == 1
+        )
+
+    def _fuse_query_index_weights(self) -> None:
+        """On SM120, make Q-B and index-Q views of one concatenated MXFP8 weight, which the chain
+        Q-B of an indexed layer projects in one launch (``_sm120_qb_chain``).
+
+        Q-B ends at a complete 128-row scale tile, so the concatenated 1-D swizzled scales are the
+        swizzle of the concatenated scales, as for ``_fused_qkv_weight``.
+        """
+        self._wq_b_index_weight = self._wq_b_index_scale = None
+        if not (
+            self.projection_quantization == "mxfp8"
+            and hasattr(self, "index_wq_b")
+            and self.wq_b.weight.is_cuda
+            and low_m_gemm.available(self.wq_b.weight.device.index)
+            and self._sm120_mxfp8_linear(self.wq_b)
+            and self._sm120_mxfp8_linear(self.index_wq_b)
+            and self.wq_b.weight.shape[0] % 128 == 0
+            and self.wq_b.weight.shape[1] == self.index_wq_b.weight.shape[1]
+        ):
+            return
+        weight = torch.cat((self.wq_b.weight, self.index_wq_b.weight))
+        scale = torch.cat((self.wq_b.weight_scale, self.index_wq_b.weight_scale))
+        rows, scale_rows = self.wq_b.weight.shape[0], self.wq_b.weight_scale.shape[0]
+        self.wq_b.weight.data, self.index_wq_b.weight.data = weight[:rows], weight[rows:]
+        self.wq_b.weight_scale.data = scale[:scale_rows]
+        self.index_wq_b.weight_scale.data = scale[scale_rows:]
+        self._wq_b_index_weight, self._wq_b_index_scale = weight, scale
 
     @property
     def takes_mxfp8_input(self) -> bool:
@@ -569,6 +635,19 @@ class DeepseekV41Attention(nn.Module):
         projection (``_lowm_projects_qkv``); ``smem_carveout``: of the small-M GEMMs."""
         if not decode_only and self._can_fuse_prefill_projection(hidden_states):
             return self._project_prefill_query_and_swa(hidden_states)
+        if (
+            decode_only
+            and hidden_states.dtype == torch.bfloat16
+            and self._sm120_projects_qkv(hidden_states.shape[0])
+        ):
+            return self._project_query_and_swa_sm120(
+                hidden_states,
+                query_stream=query_stream,
+                late_stream=late_stream,
+                fp8_query=fp8_query,
+                swa_ready=swa_ready,
+                smem_carveout=smem_carveout,
+            )
         if (
             decode_only
             and hidden_states.dtype == torch.bfloat16
@@ -702,9 +781,11 @@ class DeepseekV41Attention(nn.Module):
 
     def _lowm_projects_qkv(self, rows: int) -> bool:
         """Whether a decode-graph small step projects Q-A and KV of ``rows`` BF16 rows with one
-        small-M warp-MMA GEMM over the fused weight."""
+        small-M warp-MMA GEMM over the fused weight (on SM120: ``_sm120_projects_qkv``)."""
         from tensorrt_llm._torch.modules.low_m_gemm import lowm_fp8_mma_fits
 
+        if self._sm120_projects_qkv(rows):
+            return True
         return (
             self._lowm_qkv_projection
             and self._fused_qkv_weight is not None
@@ -713,6 +794,259 @@ class DeepseekV41Attention(nn.Module):
             and self._small_m(rows)
             and lowm_fp8_mma_fits(rows, *self._fused_qkv_weight.shape)
         )
+
+    # --- SM120 low-M decode projections ------------------------------------------------------
+
+    def _sm120_active(self) -> bool:
+        """Whether this is a decode-graph warmup or capture on SM120 with this ModelCore's low-M
+        ops built, and the module's launches are warmed (warming them now outside a capture)."""
+        if not (
+            self.projection_quantization == "mxfp8"
+            and _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
+            and self.o_a_proj.is_cuda
+            and low_m_gemm.available(self.o_a_proj.device.index)
+        ):
+            return False
+        if not self._sm120_prepared and not torch.cuda.is_current_stream_capturing():
+            self.prepare_sm120_lowm()
+        return self._sm120_prepared
+
+    @torch.inference_mode()
+    def prepare_sm120_lowm(self) -> None:
+        """Build the SM120 low-M state from the loaded weights and launch every configuration the
+        decode path can pick once, eagerly, so no kernel instance is first configured or compiled
+        inside a CUDA-graph capture. A no-op off SM120; a kernel that rejects this checkpoint's
+        shapes leaves its projection on the shared path."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self._sm120_prepared = self._sm120_inputs = self._sm120_small_n = False
+        self._sm120_wo = None
+        device = self.o_a_proj.device
+        if not (
+            self.projection_quantization == "mxfp8"
+            and device.type == "cuda"
+            and low_m_gemm.available(device.index)
+        ):
+            return
+        from tensorrt_llm.logger import logger
+
+        with torch.cuda.device(device):
+            if self._fused_qkv_weight is not None and self._fused_qkv_scale.dim() == 1:
+                targets = []
+                if self._wq_b_index_weight is not None:
+                    targets.append(
+                        (
+                            self._wq_b_index_weight,
+                            self._wq_b_index_scale,
+                            self.wq_b.weight.shape[0],
+                        )
+                    )
+                if self._sm120_mxfp8_linear(self.wq_b):
+                    targets.append((self.wq_b.weight, self.wq_b.weight_scale, 0))
+                try:
+                    low_m_gemm.warm(
+                        (self._fused_qkv_weight, self._fused_qkv_scale),
+                        tuple(targets),
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                    )
+                    self._sm120_inputs = True
+                except RuntimeError as error:
+                    logger.warning_once(
+                        f"CSA2 SM120 low-M input projections unavailable ({error}); "
+                        "keeping the MXFP8 GEMMs",
+                        key="csa2_sm120_lowm_inputs",
+                    )
+            wo = self._build_sm120_wo()
+            if wo is not None:
+                try:
+                    wo.warm()
+                    self._sm120_wo = wo
+                except RuntimeError as error:
+                    logger.warning_once(
+                        f"CSA2 SM120 low-M output projection unavailable ({error}); "
+                        "keeping the block-scaled BMM",
+                        key="csa2_sm120_lowm_wo",
+                    )
+            if self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX):
+                try:
+                    small_n_gemv.warm(self.index_weights_proj.weight)
+                    self._sm120_small_n = True
+                except Exception as error:  # Triton compilation errors have no common base class
+                    logger.warning_once(
+                        f"CSA2 SM120 small-N index-weight GEMV unavailable ({error}); "
+                        "keeping cuBLAS",
+                        key="csa2_sm120_small_n",
+                    )
+        self._sm120_prepared = True
+
+    def _sm120_projects_qkv(self, rows: int) -> bool:
+        """Whether a decode-graph step of ``rows`` rows projects Q-A + KV with the SM120 low-M GEMM
+        over the fused weight (``_project_query_and_swa_sm120``)."""
+        weight = self._fused_qkv_weight
+        return (
+            weight is not None
+            and self._lowm_qkv_projection
+            and self._small_m(rows)
+            and low_m_gemm.gemm_config(*weight.shape, rows) is not None
+            and self._sm120_active()
+            and self._sm120_inputs
+        )
+
+    def _sm120_qb_chain(self, rows: int) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        """``(weight, scale, n_split)`` of the fused q_norm + Q-B launch that follows the chain's
+        Q-A + KV at ``rows`` rows, or None. An indexed layer projects Q-B || index-Q (``n_split``:
+        Q-B's width) unless its fused index-Q kernel takes the index query."""
+        rank = self.wq_a.weight.shape[0]
+        norm = self.q_norm.weight
+        if not (
+            self._fuse_q_norm_quant
+            and not getattr(self.q_norm, "use_gemma", False)
+            and norm.dtype == torch.bfloat16
+            and norm.is_contiguous()
+            and norm.numel() == rank
+            and norm.data_ptr() % 16 == 0
+            and self._fused_qkv_weight.shape[0] % 8 == 0
+            and low_m_gemm.gemm_config(*self._fused_qkv_weight.shape, rows, chain=True) is not None
+        ):
+            return None
+        if self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX) and not (
+            self._fuse_index_q and rows <= 16
+        ):
+            if self._wq_b_index_weight is None:
+                return None
+            target = (self._wq_b_index_weight, self._wq_b_index_scale, self.wq_b.weight.shape[0])
+        elif self._sm120_mxfp8_linear(self.wq_b):
+            target = (self.wq_b.weight, self.wq_b.weight_scale, 0)
+        else:
+            return None
+        if low_m_gemm.qnorm_config(*target[0].shape, rows) is None:
+            return None
+        return target
+
+    def _project_query_and_swa_sm120(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        query_stream: torch.cuda.Stream | None,
+        late_stream: torch.cuda.Stream | None,
+        fp8_query: _FP8Query | None,
+        swa_ready: torch.cuda.Event | None,
+        smem_carveout: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+        """``(qr, q, swa)`` of a decode step whose Q-A + KV runs the SM120 low-M GEMM.
+
+        Where the chain applies, Q-A + KV triggers its PDL dependents at its start and the fused
+        q_norm + Q-B launch follows it directly on this stream (nothing in between), staging its
+        weights while Q-A + KV streams. Otherwise Q-B takes the shared decode path on the latent.
+        """
+        rows = hidden_states.shape[0]
+        x = hidden_states if low_m_gemm.rows_aligned(hidden_states) else hidden_states.contiguous()
+        weights = (self._fused_qkv_weight, self._fused_qkv_scale)
+        rank = self.wq_a.weight.shape[0]
+        chain = (
+            self._sm120_qb_chain(rows)
+            if query_stream is None
+            and late_stream is None
+            and fp8_query is None
+            and swa_ready is None
+            else None
+        )
+        if chain is not None:
+            weight, scale, n_split = chain
+            combined = low_m_gemm.mm(x, *weights, chain_next=(weight, scale))
+            outs = low_m_gemm.qnorm_mm(
+                combined[:, :rank],
+                self.q_norm.weight,
+                self.q_norm.variance_epsilon,
+                weight,
+                scale,
+                n_split,
+            )
+            if n_split:
+                self._lowm_index_query = (outs[0], outs[2])
+            return outs[0], outs[1], combined[:, rank:]
+        combined = low_m_gemm.mm(x, *weights)
+        if swa_ready is not None:
+            swa_ready.record()
+        return self._project_decode_query(
+            combined[:, :rank],
+            combined[:, rank:],
+            query_stream,
+            late_stream=late_stream,
+            fp8_query=fp8_query,
+            smem_carveout=smem_carveout,
+        )
+
+    def _build_sm120_wo(self) -> lowm_wo.LowMWOProjection | None:
+        """The SM120 low-M O-A + O-B of this module's grouped block-128 FP8 O-A, or None."""
+        if not (
+            self._o_a_fp8_block128
+            and self.o_a_proj.dtype == torch.float8_e4m3fn
+            and self.o_a_proj.is_contiguous()
+            and self.o_a_proj_scale is not None
+            and not self.inverse_rotary_emb.is_neox
+            and lowm_wo.available(self.o_a_proj.device.index)
+        ):
+            return None
+        groups, rank, depth = self.o_a_proj.shape
+        cos_sin = self.inverse_rotary_emb.rotary_cos_sin
+        if (
+            self.num_heads_tp * self.qk_head_dim != groups * depth
+            or cos_sin.dtype != torch.float32
+            or not cos_sin.is_contiguous()
+            or cos_sin.numel() // cos_sin.shape[0] != self.qk_rope_head_dim
+        ):
+            return None
+        scale_bytes = lowm_wo.ue8m0_block_scales(self.o_a_proj_scale, rank, depth)
+        if scale_bytes is None:
+            return None
+        linear = self.o_b_proj
+        direct_o_b = self._sm120_mxfp8_linear(linear) and linear.weight.shape[1] == groups * rank
+        return lowm_wo.LowMWOProjection(
+            self.o_a_proj,
+            scale_bytes,
+            linear.weight if direct_o_b else None,
+            linear.weight_scale if direct_o_b else None,
+            cos_sin,
+            self.qk_head_dim,
+            self.qk_nope_head_dim,
+        )
+
+    def _sm120_wo_applies(self, output: torch.Tensor, positions: torch.Tensor) -> bool:
+        """Whether ``_project_output`` projects ``output`` with the SM120 low-M O-A + O-B."""
+        rows = output.shape[0]
+        return (
+            1 <= rows <= lowm_wo.MAX_ROWS
+            and self._o_a_fp8_block128
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and output.numel() == rows * self.num_heads_tp * self.qk_head_dim
+            and positions.numel() == rows
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and self._sm120_active()
+            and self._sm120_wo is not None
+        )
+
+    def _project_output_sm120(self, output, positions) -> torch.Tensor | None:
+        """O-A (inverse RoPE fused) then O-B of a small SM120 decode step; None when not applicable.
+
+        O-B reduces across TP as its forward would; a Linear whose GEMM the kernel cannot mirror
+        (a fused GEMM + all-reduce) projects the latent itself.
+        """
+        if not self._sm120_wo_applies(output, positions):
+            return None
+        wo = self._sm120_wo
+        latent = wo.o_a(output, positions)
+        linear = self.o_b_proj
+        if (
+            wo.o_b_weight is None
+            or is_torch_compiling()
+            or (linear.reduce_output and linear.use_fused_gemm_allreduce)
+        ):
+            return self._o_b(latent)
+        return self._reduce_o_b(wo.o_b(latent))
 
     def _small_m(self, rows: int) -> bool:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import SMALL_M_ROWS
@@ -1235,7 +1569,17 @@ class DeepseekV41Attention(nn.Module):
             self._rows_done.record()
 
     def _project_index_weights(self, hidden_states):
-        projected = bf16_projection(self.index_weights_proj, hidden_states)
+        linear = self.index_weights_proj
+        if (
+            linear.bias is None
+            and small_n_gemv.small_n_gemv_fits(hidden_states, linear.weight)
+            and self._sm120_active()
+            and self._sm120_small_n
+        ):
+            # SM120 decode: the CUDA-core GEMV instead of cuBLAS's one-warp small-N kernel.
+            projected = small_n_gemv.small_n_gemv(hidden_states, linear.weight)
+        else:
+            projected = bf16_projection(linear, hidden_states)
         # One launch for ``(projected * scale).to(dtype)``, bit for bit.
         return torch.mul(
             projected,
@@ -1264,6 +1608,11 @@ class DeepseekV41Attention(nn.Module):
         """Index Q of BF16 ``qr``, or of its MXFP8 ``(values, scales)`` pair."""
         if self.layer.mode not in (CSA2Mode.FULL, CSA2Mode.REINDEX):
             return None, None
+        # The SM120 chain Q-B projected this ``qr``'s index query with Q-B (Q-B || index-Q).
+        stash, self._lowm_index_query = self._lowm_index_query, None
+        if stash is not None and stash[0] is qr:
+            query = stash[1].view(-1, self.index_heads, self.index_head_dim)
+            return self._rope(query, positions, self.index_heads), None
         if isinstance(qr, tuple):
             from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
                 mxfp8_linear_quantized,
@@ -1602,7 +1951,9 @@ class DeepseekV41Attention(nn.Module):
             )
             return self._o_b(latent.flatten(1))
         if self._o_a_fp8_block128:
-            projected = self._project_output_small_m(output, positions)
+            projected = self._project_output_sm120(output, positions)
+            if projected is None:
+                projected = self._project_output_small_m(output, positions)
             if projected is None:
                 projected = self._project_output_mxfp8(output, positions)
             if projected is not None:
@@ -2136,6 +2487,22 @@ class DeepseekV41Attention(nn.Module):
             output = _unwritten_rows(q.device, q.shape[0], q[0].numel()).view(q.shape)
         else:
             output = torch.empty_like(q, memory_format=torch.contiguous_format)
+        # The SM120 Cake decode's split merge may trigger its PDL dependents first when the next
+        # launch is the low-M O-A (``_project_output_sm120``), which reads the attention output only
+        # after its griddepcontrol.wait; no launch comes between them.
+        cake_helper = hasattr(self._flash_attention, "pdl_consumer")
+        pdl_consumer = (
+            cake_helper
+            and attn_metadata.num_ctx_tokens == 0
+            and output_fp8 is None
+            and output_mxfp8 is None
+            and not inverse_rope_applied
+            and not rotated_back
+            and self.projection_quantization != "bf16"
+            and self._sm120_wo_applies(output, positions)
+        )
+        if cake_helper:
+            self._flash_attention.pdl_consumer = pdl_consumer
         # One complete call per real phase; shared KV staging removes the
         # per-query expansion that previously imposed an artificial chunk cap.
         for start, end in (
@@ -2203,6 +2570,8 @@ class DeepseekV41Attention(nn.Module):
                 compute(tile.flatten(1), metadata, args)
             else:
                 self.backend.forward(tile.flatten(1), None, None, metadata, forward_args=args)
+        if pdl_consumer:
+            self._flash_attention.pdl_consumer = False
         if prefetch_ctas:
             self._prefetch_output_weights(prefetch_ctas)
         if state.output_fp8_written:
