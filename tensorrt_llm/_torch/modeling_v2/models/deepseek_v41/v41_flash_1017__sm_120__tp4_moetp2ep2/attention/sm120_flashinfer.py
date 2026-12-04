@@ -28,9 +28,10 @@ from . import cake_decode
 
 _HEAD_DIM = 512
 _SWA_TILE = 128
-# Decode steps of at most this many tokens convert every SWA layer's slots at the first Cake call
-# (one int32 [layers, tokens, window] slab per token count); larger steps prepare SWA per layer.
-_SWA_SHARE_MAX_TOKENS = 64
+# Decode steps of at most this many tokens share one Cake index prep per layer group (the first
+# Cake call converts every SWA layer's slots into one int32 [layers, tokens, window] slab); larger
+# steps prepare per layer. Measured c1..c8 faster, c16/c32 slower with sharing at 64.
+_SWA_SHARE_MAX_TOKENS = 8
 
 
 def _signature(tensor: torch.Tensor) -> tuple:
@@ -287,7 +288,13 @@ class Sm120FlashInfer(CSA2FlashInfer):
         source = None if state is None else getattr(state, "metadata", None)
         layer = getattr(self.attention, "layer_idx", None)
         group = inputs.stage_group
-        if source is None or layer is None or group is None or inputs.swa_indices is None:
+        if (
+            source is None
+            or layer is None
+            or group is None
+            or inputs.swa_indices is None
+            or count > _SWA_SHARE_MAX_TOKENS
+        ):
             return None, None, None
         share = _CakeShare.of(source)
         if share is None:
