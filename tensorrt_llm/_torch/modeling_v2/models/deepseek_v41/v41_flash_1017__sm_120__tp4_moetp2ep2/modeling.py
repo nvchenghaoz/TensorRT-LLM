@@ -668,6 +668,9 @@ class DeepseekV41Engram(Engram):
         # This rank's WKV column shard for projections launched ahead of the layer
         # (``set_wkv_shard``); None projects the replicated WKV.
         self._kv_shard: Optional[_WkvShardProjection] = None
+        # Whether this layer's own WKV projection (not only a precomputed one) takes the shard and
+        # the peer-memory gather: SM120, where no projection is launched ahead of the layer.
+        self._wkv_shard_in_layer = False
         self._kv_shard_limit_logged = False
 
         # Row shards use the model's all-reduce strategy; head shards use all-gather.
@@ -1063,7 +1066,15 @@ class DeepseekV41Engram(Engram):
                 embeddings = self._combine_embeddings(embeddings)
             if hidden_states.shape[0] == 0:
                 return hidden_states if add_residual else torch.zeros_like(hidden_states)
-            kv = self._replicated_kv(embeddings)
+            if self._wkv_shard_in_layer:
+                # This rank's WKV columns, then the peer-memory gather; every rank sees the same
+                # row count and takes the same route (the replicated WKV beyond the gather's size).
+                projection, sharded = self._kv_projection_for(embeddings.shape[0])
+                kv = projection(embeddings)
+                if sharded:
+                    kv = self._ll_allgather.gather(kv)
+            else:
+                kv = self._replicated_kv(embeddings)
         elif isinstance(precomputed_kv, _EngramKvShard):
             # precompute_kv shards only what the gather takes; every rank gathers the same shape.
             kv = self._ll_allgather.gather(precomputed_kv.shard)
@@ -4456,11 +4467,14 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             for targets in self.model._engram_projection_schedule.values()
             for target in targets
         }
-        sharded = [
-            engram.layer_id
-            for engram in engrams
-            if engram.layer_id in scheduled and engram.set_wkv_shard()
-        ]
+        # SM120 launches no projection ahead of its layer: each Engram layer shards its own WKV
+        # projection (the replicated [25600, 6144] MXFP8 WKV is weight-bandwidth bound at decode).
+        in_layer = get_sm_version() == 120
+        sharded = []
+        for engram in engrams:
+            if (engram.layer_id in scheduled or in_layer) and engram.set_wkv_shard():
+                engram._wkv_shard_in_layer = in_layer and engram.layer_id not in scheduled
+                sharded.append(engram.layer_id)
         if sharded:
             logger.info(
                 f"DeepSeek-V4.1 Engram: WKV column shards (1/{self.model_config.mapping.tp_size}) "
