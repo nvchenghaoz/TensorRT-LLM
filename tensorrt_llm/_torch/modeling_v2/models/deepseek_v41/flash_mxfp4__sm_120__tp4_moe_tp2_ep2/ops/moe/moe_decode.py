@@ -30,7 +30,8 @@ from .dsv4_gate_route import dsv4_gate_route
 # q0 of FlashInfer's SM12x MXFP8 x MXFP4 decode chain (what its Triton route writes on its decode branch, for this
 # rank's window, and the zero fill of the chain's buffer), then the chain's persistent fc1 + clamped SwiGLU + MXFP8 q1 +
 # fc2 + routing-weight scatter launch (``kernels/moe/routed_decode.py``, on the experts' storage as
-# ``moe_weights.load_routed_experts`` prepares it, read in place). Two kernels that run as one unit, so one op.
+# ``moe_weights.load_routed_experts`` prepares it, read in place; its column-block flags raised for
+# ``ops/comm/moe_allreduce``). Two kernels that run as one unit, so one op.
 
 
 MAX_ROWS = 128

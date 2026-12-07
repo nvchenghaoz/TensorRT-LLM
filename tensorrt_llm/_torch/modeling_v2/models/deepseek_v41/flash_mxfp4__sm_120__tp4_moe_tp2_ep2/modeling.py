@@ -23,22 +23,26 @@ slots, compressor, RoPE and `csa2_q_norm`, `hc_post_mapping` / `hc_pre_mapping`,
 the attention projections `mxfp8_linear`, `csa2_lowm_gemm` / `csa2_lowm_qnorm_gemm` / `csa2_lowm_wo_a`, `fp8_splitk_*`,
 `mxfp8_act_quant` / `mxfp8_rmsnorm_quant` / `mxfp8_arm_gemm` by token count (`attention.py`), `bf16_small_n_linear`, the
 sparse attention `csa2_main_slots` + `csa2_mixed_decode` (generation) / `csa2_fa2_context`, `csa2_indexer_sm120`,
-the MoE `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128` and the decode MoE ops of `ops/moe`
-(kernels in `kernels/moe`)) and the shared catalog's (`norm/flashinfer_rmsnorm`, `quantization/mxfp8_quantize`), with
-the engine's `CSA2CacheManager` as the allocator of the cache pools. The target's native kernels (`csrc/`: the decode
-router, the low-M projections and the mixed decode) load with the package (`native_ops`). This file owns the trunk: the
-HC loop, the engram branch (hash, table lookup), weight routing and the registration shell. Not an entry: the engram
-n-gram hash and table lookup, the token embedding, the engine's all-reduce and all-gather, and the inherited
-`DecoderModel` shells (lm_head, logits gather).
+the MoE `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`, the decode MoE ops of `ops/moe` (kernels
+in `kernels/moe`) and their all-reduce `ops/comm/moe_allreduce`) and the shared catalog's (`norm/flashinfer_rmsnorm`,
+`quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the cache pools. The target's
+native kernels (`csrc/`: the decode router, the low-M projections and the mixed decode) load with the package
+(`native_ops`). This file owns the trunk: the HC loop, the engram branch (hash, table lookup), weight routing and the
+registration shell. Not an entry: the engram n-gram hash and table lookup, the token embedding, the engine's all-reduce
+and all-gather, and the inherited `DecoderModel` shells (lm_head, logits gather).
+
 
 The MoE sub-layer picks its op sequence by the rows it computes, against boundaries fixed in this file (`_Layer._ffn`):
 1..128 rows FlashInfer's SM12x decode chain behind the fused router, whose launch also routes, with the shared
-expert's piece beside it (its decode MLP); above, the CUTLASS W4A8 MoE and the SM120 FP8 block-scale shared expert.
-Every sequence leaves this rank's partial sum for the layer's all-reduce.
+expert's piece beside it (its decode MLP) and, right behind the chain's fused kernel, the all-reduce that overlaps its
+fc2 (`ops/comm/moe_allreduce`, the SM120 MoE kernel team's) with the shared expert's piece as its addend: at 1..128 rows
+the sub-layer hands back the reduced sum. Above 128 rows: the CUTLASS W4A8 MoE and the SM120 FP8 block-scale shared
+expert, a partial sum for the layer's all-reduce.
 
 Decode sizes, by the step's token count against constants (no capture-state choice: an eager step of a size runs the
-ops its CUDA graph runs). Up to 128 rows the sub-layers' partial sums are reduced over this target's peer-memory BF16
-wire (`ops/comm/ipc_comm`: one-shot below 8 rows, two-shot from 8; csrc/ipcComm*, set up collectively at load), each
+ops its CUDA graph runs). Up to 128 rows the attention's partial sums are reduced over this target's peer-memory BF16
+wire (`ops/comm/ipc_comm`: one-shot below 8 rows, two-shot from 8; csrc/ipcComm*, set up collectively at load), the
+MoE's inside the sub-layer (above), each
 deferred Hyper-Connections boundary runs its post update, collapse and RMSNorm in one launch on the model stream
 (`hc_lagged_layer_input` at 1..8 rows with the generic coefficient half beside it, `hc_post_norm` / `hc_pre_norm` with
 `hc_mixes_split` beside it at 9..128; `ops/residual`) and the stream closes in one launch (`hc_post_collapse`), and a
@@ -162,11 +166,12 @@ from . import weights as _weights
 from .attention import StepCtx, _Attention, tp_index_fits
 from .kernels.linear import mm_arms
 from .ops.comm.ipc_comm import IPC_MAX_ROWS, ipc_allreduce, ipc_workspace
+from .ops.comm.moe_allreduce import MoeAllreduceWorkspace, moe_allreduce
 from .ops.gemm.mxfp8_linear import ARM_MAX_ROWS, mxfp8_linear, mxfp8_weight_scales
 from .ops.moe.cutlass_w4a8_mxfp4_moe import cutlass_w4a8_mxfp4_moe
 from .ops.moe.dsv4_gate_route import dsv4_gate_route
 from .ops.moe.moe_decode import MAX_ROWS as _MOE_DECODE_MAX
-from .ops.moe.moe_decode import dsv4_fused_router_sm12x_moe, shared_decode_fp8_1x128
+from .ops.moe.moe_decode import dsv4_fused_router_sm12x_moe, routed_scratch, shared_decode_fp8_1x128
 from .ops.moe.shared_expert_fp8_1x128 import K_BLOCK as _SHARED_K
 from .ops.moe.shared_expert_fp8_1x128 import packed_row_scales, shared_expert_fp8_1x128
 from .ops.residual.hc_lagged_layer_input import SPLIT_MAX_ROWS, hc_lagged_layer_input
@@ -459,7 +464,8 @@ class _Moe(nn.Module):
 
     * `forward_decode`, 1..128 rows: the fused router, whose launch also writes the route and q0 of FlashInfer's SM12x
       MXFP8 x MXFP4 decode chain, then the chain's persistent fc1 + fc2 launch (`dsv4_fused_router_sm12x_moe`). A bf16
-      partial.
+      partial, still being written when the call returns: the fused kernel raises a flag per finished column block for
+      the overlapped all-reduce launched right behind it (`moe_allreduce`).
     * `forward`, above 128 rows (prefill): the bf16 router GEMM (`dsv4_router_logits`), sqrtsoftplus routing
       (`dsv4_gate_route`), the rows' MXFP8 quantization (`mxfp8_quantize`) and the CUTLASS W4A8 MXFP4 x MXFP8 fused MoE
       (`cutlass_w4a8_mxfp4_moe`), in chunks of at most `_MOE_MAX_T` rows.
@@ -609,7 +615,7 @@ class _Layer(nn.Module):
         self._hc_events = {w: (torch.cuda.Event(), torch.cuda.Event()) for w in ("attn", "ffn")}
         # Set at load (`ModelingV2Core.post_load`): the group's peer-memory workspace, the PDL switch, the split-row
         # boundary's arrival counters (one buffer of the model stream) and each boundary's split mixer weight.
-        self.ipc = self.hc_counters = None
+        self.ipc = self.hc_counters = self.moe_ar = None
         self.pdl = False
         self.hc_fn_split = {}
 
@@ -650,15 +656,20 @@ class _Layer(nn.Module):
             torch.cuda.current_stream().wait_event(done)
 
     def _ffn(self, x: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
-        """This rank's partial sum of the routed and shared experts (both are split over the tensor-parallel group),
-        reduced by the next boundary. The op sequence follows the rows against the load-time boundary 128."""
+        """The routed and shared experts (both split over the tensor-parallel group): at 1..`_MOE_DECODE_MAX` rows
+        their sum, reduced here (`moe_allreduce` right behind the fused experts kernel, the shared expert's piece its
+        addend); above, this rank's partial sum, reduced by the next boundary. The op sequence follows the rows against
+        the load-time boundary 128."""
         x = x.contiguous()
         n = x.shape[0]
         if n <= _MOE_DECODE_MAX:
             shared, done = self._shared_overlapped(self.shared.forward_decode, x)
             routed = self.moe.forward_decode(x)
             self._join(done)
-            return torch.add(routed, shared)
+            # The fused kernel is still writing `routed`: the all-reduce, its programmatic dependent, waits per column
+            # block for the kernel's flags.
+            sync = routed_scratch(x.device)["sync"]
+            return moe_allreduce(self.moe_ar, routed, shared, sync)
         shared, done = self._shared_overlapped(self.shared, x)
         routed = self.moe(x)
         self._join(done)
@@ -788,9 +799,10 @@ class _Layer(nn.Module):
             "ffn", x_attn, residual, a_post, a_comb, a_pre
         )
         x = self._ffn(h, attn_metadata.all_rank_num_tokens)
-        # Leave the partial sum and the post update to the next boundary (or the stream close); the FFN boundary's
-        # coefficient half joins there.
-        return _HcState(residual, f_pre, f_post, f_comb, x, self._reduce, f_ready)
+        # Leave the post update (and above `_MOE_DECODE_MAX` rows the partial sum's all-reduce) to the next boundary (or
+        # the stream close); the FFN boundary's coefficient half joins there.
+        reduce = None if x.shape[0] <= _MOE_DECODE_MAX else self._reduce
+        return _HcState(residual, f_pre, f_post, f_comb, x, reduce, f_ready)
 
 
 def _step_positions(attn_metadata, position_ids, n: int) -> torch.Tensor:
@@ -870,7 +882,7 @@ class ModelingV2Core(DecoderModel):
         self._step_inputs = (
             torch.cuda.Event()
         )  # the step's inputs (ids, positions) are ready: the Engram stream forks here
-        self.ll_gather = self.ipc = None  # see `post_load`
+        self.ll_gather = self.ipc = self.moe_ar = None  # see `post_load`
         # A captured decode step's mark (`mark_prologue_start`, as the built-in DeepseekV41Model): the n-gram hash with
         # the Engram lookups, and the embedding with the stacked residual on `_prologue_stream`, wait only for it --
         # beside the engine's remaining input corrections. The model stream joins the prologue stream before layer 0:
@@ -920,6 +932,8 @@ class ModelingV2Core(DecoderModel):
                 "the deepseek_v41 sm120 target does not implement: a tensor-parallel group without peer memory (the "
                 "Engram gathers and the decode all-reduces run on CUDA IPC peer memory)"
             )
+        # The MoE all-reduce's buffers (CUDA IPC, collective over the group).
+        self.moe_ar = MoeAllreduceWorkspace(self.mapping, self.cfg.hidden_size)
         # The engine's PDL switch, read once: the decode boundaries and the peer-memory collectives launch with it.
         pdl = get_env_enable_pdl()
         counters = hc_counters(
@@ -927,6 +941,7 @@ class ModelingV2Core(DecoderModel):
         )  # the model stream's split-row boundaries
         for layer in self.layers:
             layer.ipc, layer.pdl, layer.hc_counters = self.ipc, pdl, counters
+            layer.moe_ar = self.moe_ar
             layer.attn.ipc = self.ipc
             layer.post_load()
             if layer.engram is not None:
