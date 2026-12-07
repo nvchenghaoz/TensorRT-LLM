@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code as
+# flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/attention/csa2_q_norm.py;
+# sm_120 is tuned separately (its own ARCHS and cells now, its own kernels in later changes), so the two are kept
+# apart
 """The query latent's RMSNorm as its own launch, bf16 out: what stock's CSA2 module runs for a FULL / REINDEX layer
 whose Q-B takes the small-M kernel (`_project_query_latent`: `rms_norm_mxfp8(latent, q_norm, eps, quantize=False)`), so
 the attention Q-B and the index Q-B both read the same normalized bf16 rows. (Other layers fold the norm into the Q-B
@@ -15,13 +19,20 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class Csa2QNorm(OpWrapper):
     """`rms_norm(x) * weight` of bf16 rows `x` `[n, K]` (K a multiple of 128, at most 8192), bf16 out."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_120})
     CELLS = (
         Cell(
-            why="tep8 decode: one request with five drafts, the 1280-wide query latent",
-            spec=dict(n=6, k=1280),
+            why="sm120 tp4 decode, one row: the 1280-wide query latent, a column slice of the fused Q-A | KV output",
+            spec=dict(n=1, k=1280),
         ),
-        Cell(why="a single decode row", spec=dict(n=1, k=1280)),
+        Cell(
+            why="sm120 tp4, the largest decode graph (128 rows), column slice of the fused output",
+            spec=dict(n=128, k=1280),
+        ),
+        Cell(
+            why="sm120 tp4 prefill chunk of 8192 rows, column slice of the fused output",
+            spec=dict(n=8192, k=1280),
+        ),
     )
     note = "fp32 sum of squares, one bf16 rounding of the normalized row (the reference states the band)."
 

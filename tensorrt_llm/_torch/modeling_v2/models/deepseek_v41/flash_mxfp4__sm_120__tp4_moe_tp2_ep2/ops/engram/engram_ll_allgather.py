@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same code as
+# flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/engram/engram_ll_allgather.py;
+# sm_120 is tuned separately (its own ARCHS and cells now, its own kernels in later changes), so the two are kept
+# apart
 """All-gather of a small `[rows, width]` shard along the last dimension in one launch (peer memory, no NCCL).
 
 The engine's `LowLatencyAllGather` (`tensorrt_llm/_torch/distributed/ll_allgather.py`), which stock DeepSeek-V4.1 uses
@@ -37,7 +41,7 @@ class EngramLlAllgather(OpWrapper):
     `gather` is the engine's `LowLatencyAllGather` of the tensor-parallel group, created once at load time (collective)
     and kept by the target; it owns the peer buffers and the launch epoch."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_120})
     CELLS = (
         Cell(
             why="tep8 decode: the Engram head shard (3 heads of 256) of six rows",
