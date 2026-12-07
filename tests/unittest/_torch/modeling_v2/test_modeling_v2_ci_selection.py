@@ -426,6 +426,9 @@ _NO_CI_STAGE = {
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
+    "unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/comm": (
+        "2 or 4 ranks on sm_120 with GPU peer access; the RTX PRO 6000 unit-test stage is single-GPU"
+    ),
 }
 
 
