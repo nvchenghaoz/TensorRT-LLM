@@ -724,6 +724,37 @@ class _Attention(nn.Module):
         if self.is_index_source:
             self.s32["i_q_b"] = raw_block_scales(self.i_wq_b_s)
 
+    def prefetch_tensors(self) -> list:
+        """What this attention reads at 9..128 rows, in first-use order, for the L2 prefetch (`l2_prefetch_table`):
+        the compressor (side stream) and the index weights, the fused Q-A | KV and Q-B (| index Q-B) with both scale
+        forms (the split-K GEMMs' 32x32 bytes, the runners' swizzled ones), the norms and the sink, then O-A and
+        O-B. Views of a fused weight are covered by it."""
+        t = []
+        if self.ratio and self.is_owner:
+            t += [
+                self.c_wkvg_bf16 if self.ratio == 2 else self.c_wkv,
+                self.c_norm,
+                self.i_wk,
+                self.i_knorm,
+            ]
+        if self.ratio and self.is_index_source:
+            t.append(self.i_wproj)
+        t += [self.w_qkv, self.s32["q_a"], self.s32["kv"], self.sw["qkv"], self.q_norm]
+        if self.w_qb_i is not None:
+            t += [self.w_qb_i, self.s32["q_b"], self.s32["i_q_b"], self.sw["q_b_i"]]
+        else:
+            t += [self.wq_b, self.s32["q_b"], self.sw["q_b"]]
+        t += [
+            self.kv_norm,
+            self.attn_sink,
+            self.wo_a,
+            self.s32["o_a"],
+            self.wo_b,
+            self.s32["o_b"],
+            self.sw["o_b"],
+        ]
+        return [x.data if isinstance(x, nn.Parameter) else x for x in t]
+
     def _index_weights(self, x):
         # the engine's index weights: the bf16 projection, then `(proj * scale)` into fp32 in a second launch (the
         # dense FP4 MQA logits read fp32 head weights, candidate consumers included). The projection by token count:

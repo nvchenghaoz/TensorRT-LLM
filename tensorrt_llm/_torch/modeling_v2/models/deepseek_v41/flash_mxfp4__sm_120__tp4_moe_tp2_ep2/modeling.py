@@ -186,6 +186,7 @@ from .ops.moe.shared_expert_fp8_1x128 import K_BLOCK as _SHARED_K
 from .ops.moe.shared_expert_fp8_1x128 import packed_row_scales, shared_expert_fp8_1x128
 from .ops.moe.shared_tp_mx import shared_tp_mx
 from .ops.moe.sm12x_w4a8_moe import sm12x_w4a8_moe
+from .ops.prefetch.l2_prefetch import l2_prefetch, l2_prefetch_experts, l2_prefetch_table
 from .ops.residual.hc_boundary_rows import hc_boundary_rows
 from .ops.residual.hc_lagged_layer_input import SPLIT_MAX_ROWS, hc_lagged_layer_input
 from .ops.residual.hc_mixes_split import hc_mixes_split, hc_mixes_weight
@@ -646,13 +647,14 @@ class _Moe(nn.Module):
         return sm12x_w4a8_moe(x, ids, weights, *experts, *words)
 
     def forward_mid(self, x: torch.Tensor):
-        """9..128 rows -> (sorted pick positions `[n * 6]`, the picks' fp32 expert rows) for `moe_pair_reduce`."""
+        """9..128 rows -> (the router's picks `[n, 6]` int64, sorted pick positions `[n * 6]`, the picks' fp32 expert
+        rows) for `moe_pair_reduce` (and the L2 prefetch's routing record)."""
         w13, s13, w2, s2, descs = self.mid
-        _, _, pos, rows = czie_moe_decode(
+        _, ids, pos, rows = czie_moe_decode(
             x, self.gate_weight, self.gate_bias, float(self.cfg.routed_scaling_factor), w13, s13, w2, s2, descs,
             float(self.cfg.swiglu_limit), self.offset, self.ws.czie_counter, self.ws.persist_ctl,
         )  # fmt: skip
-        return pos, rows
+        return ids, pos, rows
 
     def _run(self, chunk: torch.Tensor) -> torch.Tensor:
         logits = dsv4_router_logits(chunk, self.gate_weight)
@@ -669,6 +671,83 @@ class _Moe(nn.Module):
         """Above 128 rows: this rank's partial sum `[n, H]` bf16: the layer's all-reduce completes it."""
         parts = [self._run(chunk) for chunk in torch.split(x, _moe_chunk_sizes(x.shape[0]), dim=0)]
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+
+# Steps of `_PF_MIN_ROWS.._PF_MAX_ROWS` rows (the MoE's 9..128-row sequence, where the old SM120 stack measured it)
+# prefetch weights into L2 beside each all-reduce (`_L2Prefetch`); at `_PF_SPEC_ROWS` rows site A also prefetches the
+# `_PF_SPEC_EXPERTS` local experts the layer's routing used most in the previous such step.
+_PF_MIN_ROWS, _PF_MAX_ROWS = _MOE_SMALL_MAX + 1, _MOE_DECODE_MAX
+_PF_SPEC_ROWS, _PF_SPEC_EXPERTS = 32, 6
+
+
+class _L2Prefetch:
+    """The L2 weight prefetch of 9..128-row steps (the old SM120 stack's `ops/prefetch/sites.py`, selected by the
+    step's rows instead of graph capture). Each all-reduce moves only `[T, hidden]` and leaves DRAM idle; a side stream
+    uses that window to issue `prefetch.global.L2` (`l2_prefetch`, `l2_prefetch_experts`) for the weights the model
+    stream reads next. The kernels write nothing: every output is unchanged.
+
+    * Site A (after layer i's attention, before its all-reduce): layer i's router gate weight and bias and the shared
+      expert's 576-column slice; at `_PF_SPEC_ROWS` rows also the routed experts' first stage of the
+      `_PF_SPEC_EXPERTS` local experts layer i's routing used most in the previous such step.
+    * Site M (after layer i's experts, before their all-reduce, which opens layer i + 1): layer i + 1's boundary,
+      Engram and attention weights in first-use order (`_Layer.prefetch_tensors`), and at `_PF_SPEC_ROWS` rows the
+      record of layer i's routing for the next step's site A.
+    * The model stream joins the side stream once, after the layers.
+
+    Measured by the old stack per layer (one rank's linears, both sites, all-reduce window W = 10 / 25 / 40 us): 32
+    rows save 8.7 / 10.2 / 11.5 us, 128 rows 11.3 us at W = 75 us; the speculative experts at 32 rows 5.7 us. Tables
+    and the routing record are built at load (`ModelingV2Core.post_load`), every launch class compiled there.
+    """
+
+    def __init__(self, layers, top_k: int, device):
+        self.top_k = top_k
+        self.stream = torch.cuda.Stream(device=device)
+        self.attn = {
+            lay.layer_idx: l2_prefetch_table(lay.prefetch_tensors(), device) for lay in layers
+        }
+        self.gate = {
+            lay.layer_idx: l2_prefetch_table(
+                [lay.moe.gate_weight.data, lay.moe.gate_bias.data, *lay.shared.mid], device
+            )
+            for lay in layers
+        }
+        # (expert window start, the persistent experts' first stage: w13 bytes and scales, [local, ...] each)
+        self.experts = {lay.layer_idx: (lay.moe.offset, lay.moe.mid[:2]) for lay in layers}
+        self.rec = torch.full(
+            (len(layers), _PF_MAX_ROWS * top_k), -1, dtype=torch.int32, device=device
+        )  # each layer's last routing at `_PF_SPEC_ROWS` rows (-1: none yet)
+        # Compile both kernels now (a capture never JIT-compiles): one launch class each.
+        cur = torch.cuda.current_stream(device)
+        self.stream.wait_stream(cur)
+        with torch.cuda.stream(self.stream):
+            l2_prefetch(self.gate[layers[0].layer_idx])
+            e0, first = self.experts[layers[0].layer_idx]
+            l2_prefetch_experts(self.rec[0], _PF_SPEC_ROWS * top_k, e0, first, _PF_SPEC_EXPERTS)
+        cur.wait_stream(self.stream)
+
+    def _fork(self):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        return torch.cuda.stream(self.stream)
+
+    def site_a(self, layer: int, n: int) -> None:
+        with self._fork():
+            l2_prefetch(self.gate[layer])
+            if n == _PF_SPEC_ROWS:
+                e0, first = self.experts[layer]
+                l2_prefetch_experts(self.rec[layer], n * self.top_k, e0, first, _PF_SPEC_EXPERTS)
+
+    def site_m(self, layer: int, n: int, ids: torch.Tensor) -> None:
+        with self._fork():
+            following = self.attn.get(layer + 1)
+            if following is not None:
+                l2_prefetch(following)
+            if n == _PF_SPEC_ROWS:
+                self.rec[layer, : ids.numel()].copy_(ids.reshape(-1))
+        if n == _PF_SPEC_ROWS:
+            ids.record_stream(self.stream)
+
+    def join(self) -> None:
+        torch.cuda.current_stream().wait_stream(self.stream)
 
 
 @dataclass
@@ -798,9 +877,12 @@ class _Layer(nn.Module):
         if done is not None:
             torch.cuda.current_stream().wait_event(done)
 
-    def _ffn(self, x: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
+    def _ffn(
+        self, x: torch.Tensor, all_rank_num_tokens, prefetch: Optional["_L2Prefetch"] = None
+    ) -> torch.Tensor:
         """This rank's partial sum of the routed and shared experts (both are split over the tensor-parallel group),
-        reduced by the next boundary. The op sequence follows the rows against the load-time boundaries 8 and 128."""
+        reduced by the next boundary. The op sequence follows the rows against the load-time boundaries 8 and 128; at
+        9..128 rows (`prefetch` given) the L2 prefetch's site M follows the experts."""
         x = x.contiguous()
         n = x.shape[0]
         if n <= _MOE_SMALL_MAX:
@@ -810,9 +892,12 @@ class _Layer(nn.Module):
             return torch.add(routed, shared)
         if n <= _MOE_DECODE_MAX:
             shared, done = self._shared_overlapped(self.shared.forward_mid, x)
-            pos, rows = self.moe.forward_mid(x)
+            ids, pos, rows = self.moe.forward_mid(x)
             self._join(done)
-            return moe_pair_reduce(pos, rows, shared, self.topk)
+            out = moe_pair_reduce(pos, rows, shared, self.topk)
+            if prefetch is not None:  # beside the all-reduce that opens the next layer
+                prefetch.site_m(self.layer_idx, n, ids)
+            return out
         shared, done = self._shared_overlapped(self.shared, x)
         routed = self.moe(x)
         self._join(done)
@@ -959,8 +1044,36 @@ class _Layer(nn.Module):
             torch.cuda.current_stream().wait_event(ready)
         self.attn.publish_global(h, ctx)
 
-    def forward(self, st: _HcState, ctx, attn_metadata, engram: "_EngramStep") -> _HcState:
-        """`st` -> the state after this layer (deferred: the next boundary takes the FFN's post update)."""
+    def prefetch_tensors(self) -> list:
+        """What this layer reads at 9..128 rows up to its experts, in first-use order, for the L2 prefetch's site M
+        (`_L2Prefetch`): the Engram gate's weights, the attention boundary's mixer weight and norm, the attention's
+        (`_Attention.prefetch_tensors`), the FFN boundary's."""
+        t = []
+        if self.engram is not None:
+            t += [self.engram.gate_w, self.engram.q_weight.data, self.engram.k_weight.data]
+        for w in ("attn", "ffn"):
+            norm = self.attn_norm if w == "attn" else self.ffn_norm
+            mixes = [
+                self.hc_fn_split[w],
+                getattr(self, f"hc_{w}_scale").data,
+                getattr(self, f"hc_{w}_base").data,
+            ]
+            t += mixes + [norm.data]
+            if w == "attn":
+                t += self.attn.prefetch_tensors()
+        return t
+
+    def forward(
+        self,
+        st: _HcState,
+        ctx,
+        attn_metadata,
+        engram: "_EngramStep",
+        prefetch: Optional["_L2Prefetch"] = None,
+    ) -> _HcState:
+        """`st` -> the state after this layer (deferred: the next boundary takes the FFN's post update). `prefetch`
+        (steps of 9..128 rows): the L2 prefetch, whose site A runs beside the attention's all-reduce and site M beside
+        the experts'."""
         st.wait()  # the previous boundary's coefficient half (its residual too at 1..8 rows)
         residual, pre_mix = st.residual, st.pre_mix
         deferred = st.deferred
@@ -996,6 +1109,10 @@ class _Layer(nn.Module):
                 "attn", x_prev, residual, st.post, st.comb, pre_mix, trigger_first=True
             )
         x_attn = self.attn(h, ctx)  # this rank's heads' partial sum
+        if prefetch is not None and _PF_MIN_ROWS <= n <= _PF_MAX_ROWS:
+            prefetch.site_a(
+                self.layer_idx, n
+            )  # the router, the shared expert's slice: beside the all-reduce
         if _pipelines(n):
             residual, f_pre, f_post, f_comb, h, f_ready = self._boundary_pipelined(
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
@@ -1009,7 +1126,11 @@ class _Layer(nn.Module):
             residual, f_pre, f_post, f_comb, h, f_ready = self._boundary(
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
             )
-        x = self._ffn(h, attn_metadata.all_rank_num_tokens)
+        x = self._ffn(
+            h,
+            attn_metadata.all_rank_num_tokens,
+            prefetch if _PF_MIN_ROWS <= n <= _PF_MAX_ROWS else None,
+        )
         # Leave the partial sum and the post update to the next boundary (or the stream close); the FFN boundary's
         # coefficient half joins there.
         return _HcState(residual, f_pre, f_post, f_comb, x, self._reduce, f_ready)
@@ -1092,7 +1213,7 @@ class ModelingV2Core(DecoderModel):
         self._step_inputs = (
             torch.cuda.Event()
         )  # the step's inputs (ids, positions) are ready: the Engram stream forks here
-        self.ll_gather = self.ipc = None  # see `post_load`
+        self.ll_gather = self.ipc = self.l2pf = None  # see `post_load`
         # A captured decode step's mark (`mark_prologue_start`, as the built-in DeepseekV41Model): the n-gram hash with
         # the Engram lookups, and the embedding with the stacked residual on `_prologue_stream`, wait only for it --
         # beside the engine's remaining input corrections. The model stream joins the prologue stream before layer 0:
@@ -1159,6 +1280,8 @@ class ModelingV2Core(DecoderModel):
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
                 layer.engram.set_wkv_shard(self.ll_gather)
+        # The L2 prefetch of 9..128-row steps: per layer its weight tables, built from the loaded weights.
+        self.l2pf = _L2Prefetch(self.layers, self.cfg.num_experts_per_tok, torch.device("cuda"))
         logger.info(
             "modeling_v2 deepseek_v41 engram config: "
             + ", ".join(
@@ -1479,6 +1602,8 @@ class ModelingV2Core(DecoderModel):
         st = _HcState(x, pre_mix)
         rows = None  # the step rows the decoder half runs, when the replay compacts them
         saved_counts = attn_metadata.all_rank_num_tokens
+        # Steps of 9..128 rows prefetch weights into L2 on a side stream, joined once at the end of the layers.
+        prefetch = self.l2pf if _PF_MIN_ROWS <= n <= _PF_MAX_ROWS else None
         try:
             for i, layer in enumerate(self.layers):
                 if plan is not None and i == self.decoder_replay_split:
@@ -1490,11 +1615,13 @@ class ModelingV2Core(DecoderModel):
                         break
                 for project in projections.get(i, ()):
                     project()
-                st = layer(st, ctx, attn_metadata, engram)
+                st = layer(st, ctx, attn_metadata, engram, prefetch)
             else:
                 out = self._close(st)
         finally:
             attn_metadata.all_rank_num_tokens = saved_counts
+            if prefetch is not None:
+                prefetch.join()
         if rows is None or rows.numel() == 0:
             return out
         return out.new_zeros(n, out.shape[-1]).index_copy_(0, rows, out)
