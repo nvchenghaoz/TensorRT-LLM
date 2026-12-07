@@ -57,8 +57,16 @@ from ..swa_tables import swa_table_static
 from .kernels.linear import counters as _split_counters
 from .ops.attention.csa2_cake_decode import csa2_cake_decode, csa2_cake_main_slots, csa2_cake_plan
 from .ops.attention.csa2_fa2_attention import csa2_fa2_context, csa2_fa2_plan, csa2_fa2_workspace
+from .ops.attention.csa2_indexer_rowpar import csa2_indexer_rowpar, publication_width
 from .ops.attention.csa2_indexer_sm120 import csa2_indexer_decode_plan, csa2_indexer_sm120
+from .ops.attention.csa2_indexer_splitkey import (
+    SPLITKEY_MAX_ROWS,
+    csa2_indexer_splitkey,
+    csa2_indexer_splitkey_merge,
+    splitkey_fits,
+)
 from .ops.attention.csa2_lowm_wo_a import csa2_lowm_wo_a
+from .ops.comm.ipc_comm import ipc_allgather_rows
 from .ops.gemm.bf16_small import bf16_small_n_gemv, bf16_splitk_linear
 from .ops.gemm.csa2_lowm_gemm import QB_INDEX_MAX_ROWS, csa2_lowm_gemm, csa2_lowm_qnorm_gemm
 from .ops.gemm.fp8_splitk import (
@@ -162,6 +170,22 @@ class StepCtx:
     # `hist_end` on the host (one int per request row), set with it: the ratio-2 owners' compression batch of the step
     # (`_replay_compression_batch`) is built from it without a device read
     hist_rows: Optional[Tuple[int, ...]] = None
+    # a generation step the indexers select tensor-parallel (`tp_index_fits`, at most 128 rows): split-key up to
+    # `SPLITKEY_MAX_ROWS` rows, row-parallel above
+    tp_index: bool = False
+
+
+def tp_index_fits(cfg, max_seq_len: int, tp: int) -> bool:
+    """Whether every indexer layer can select tensor-parallel at this cache's position bound: each layer's positions
+    (and the candidate consumer's candidate columns) outnumber its top-k, and each rank's share of the split-key
+    columns holds at least top-k of them. Host integers of the configuration only, so every rank and every indexer
+    layer of a step take the same route (a row-sharded candidate publication needs its consumer on the same split)."""
+    topk = cfg.index_topk
+    ratios = {cfg.compress_ratios[i] for i in cfg.index_source_layer_ids} - {0}
+    widths = [max_seq_len // r for r in ratios]
+    if cfg.candidate_source_layer_id >= 0:
+        widths.append(publication_width((cfg.candidate_block_size, cfg.candidate_topk_blocks)))
+    return tp > 1 and all(w > topk and splitkey_fits(w, tp, topk) for w in widths)
 
 
 def _unpublished_history(
@@ -571,6 +595,7 @@ class _Attention(nn.Module):
         # compression chain (the engine's `weights_stream`); None: on the side stream after the compression
         self.weights_stream = None
         self._weights_done = torch.cuda.Event()
+        self.ipc = None  # the group's peer-memory workspace (the TP indexers' gathers), set at load
         self.hl = self.n_heads // self.tp
         self.gl = self.o_groups // self.tp
         self.scale = self.hd**-0.5
@@ -726,28 +751,44 @@ class _Attention(nn.Module):
 
     def _index_topk(self, ctx, x, q, w=None):
         """`q`: the index queries as the fused store quantized them, (data, scales). The step's selections into
-        `ctx.topk` and, at the candidate source, its publication into `ctx.cands` (read by the consumer, layer 24)."""
+        `ctx.topk` and, at the candidate source, its publication into `ctx.cands` (read by the consumer, layer 24).
+
+        A generation step of at most 128 rows (`ctx.tp_index`) selects tensor-parallel from the paged index keys:
+        up to `SPLITKEY_MAX_ROWS` rows every rank scores 1/tp of each row's keys, the ranks gather their packed top-k
+        and every rank merges them (the candidate source scores every row on every rank instead and publishes in full,
+        as its consumer splits the candidate columns); above, each rank scores and selects its share of the rows and
+        the ranks gather the selections (the source publishes its own rows, which only its consumer on the same rank
+        reads). Every other step scores packed groups with the dense FP4 MQA logits."""
         o = self.owner
         if w is None:
             w = self._index_weights(x)
-        visible = (
-            _swa_plan(ctx, self.ratios)[2][self.layer]
-            if ctx.paged
-            else _chunk_visible(ctx, self.ratio)
-        )
-        idx, cands = csa2_indexer_sm120(
-            q,
-            w,
-            visible,
-            _pool(ctx, o, INDEX),
-            _table(ctx, o, GLOBAL),
-            self.ratio,
-            self.index_topk,
-            self._index_plan(ctx),
-            ctx.kvm.kvm.max_seq_len // self.ratio,
-            (self.cand_block, self.cand_topk) if self.is_cand_source else None,
-            ctx.cands if self.uses_cands else None,
-        )
+        n, mp = x.shape[0], ctx.kvm.kvm.max_seq_len // self.ratio
+        pool, table = _pool(ctx, o, INDEX), _table(ctx, o, GLOBAL)
+        want = (self.cand_block, self.cand_topk) if self.is_cand_source else None
+        cands = ctx.cands if self.uses_cands else None
+        if ctx.tp_index:
+            visible = _swa_plan(ctx, self.ratios)[2][self.layer]
+            args = (q, w, visible, ctx.rid, pool, table, self.ratio, self.index_topk, mp)
+            if n <= SPLITKEY_MAX_ROWS and self.is_cand_source:
+                idx, cands = csa2_indexer_rowpar(*args, 1, 0, want_cand=want)
+            elif n <= SPLITKEY_MAX_ROWS:
+                pack = csa2_indexer_splitkey(*args, self.tp, self.tp_rank, cands=cands)
+                gathered = ipc_allgather_rows(self.ipc, pack)
+                idx = csa2_indexer_splitkey_merge(gathered, self.tp, self.index_topk)
+            else:
+                local, cands = csa2_indexer_rowpar(
+                    *args, self.tp, self.tp_rank, want_cand=want, cands=cands
+                )
+                idx = ipc_allgather_rows(self.ipc, local)[:n]
+        else:
+            visible = (
+                _swa_plan(ctx, self.ratios)[2][self.layer]
+                if ctx.paged
+                else _chunk_visible(ctx, self.ratio)
+            )
+            idx, cands = csa2_indexer_sm120(
+                q, w, visible, pool, table, self.ratio, self.index_topk, self._index_plan(ctx), mp, want, cands,
+            )  # fmt: skip
         if self.is_cand_source:
             ctx.cands = cands
         ctx.topk = idx

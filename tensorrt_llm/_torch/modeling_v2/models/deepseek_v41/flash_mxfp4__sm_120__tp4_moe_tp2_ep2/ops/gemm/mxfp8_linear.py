@@ -26,7 +26,13 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtll
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 
+from ...kernels.linear import mm_arms as _arms
+
 _BLOCK = 32
+# Up to this many rows a plain projection runs the fixed FlashInfer arm of its (M, N, K) (`kernels/linear/mm_arms`:
+# CUTLASS or cuDNN at a listed tactic, resolved at load by `mm_arms.prime` or on the shape's first eager call); above
+# it, and for a signature no eager call resolved, mm_mxfp8's own choice.
+ARM_MAX_ROWS = 128
 
 
 def mxfp8_weight_scales(scale: torch.Tensor) -> torch.Tensor:
@@ -115,8 +121,9 @@ class Mxfp8Linear(OpWrapper):
     `reference` quantizes the activation with the same rule (`mxfp8_quantize.reference`, bit for bit the kernel's), so
     the op and the reference differ only in the order of the FP32 accumulation and the one rounding to bf16: the test
     gates them within bf16 steps. Every cell has N a multiple of 128 and K a multiple of 128 (no scale padding in the
-    weight); other N, K are not driven. Small steps are not fast here (the GEMM's smallest tile is 128 rows): this is
-    the baseline kernel, not a decode-tuned one.
+    weight); other N, K are not driven. Up to `ARM_MAX_ROWS` rows the GEMM is the (M, N, K)'s fixed arm (the Engram WKV
+    shard: CUTLASS tactic 1, the swap-AB 128-column tile, 3x faster at 1..8 rows than mm_mxfp8's untuned default),
+    every arm bitwise the default's output.
     """
 
     def __call__(
@@ -126,9 +133,16 @@ class Mxfp8Linear(OpWrapper):
             data, scales = torch.ops.trtllm.mxfp8_quantize(
                 x if x.is_contiguous() else x.contiguous(), True
             )
-            return torch.ops.trtllm.flashinfer_mm_mxfp8(
-                data, scales, weight, weight_scale, torch.bfloat16
+            out = (
+                _arms.mm(data, scales, weight, weight_scale)
+                if 0 < x.shape[0] <= ARM_MAX_ROWS
+                else None
             )
+            if out is None:
+                out = torch.ops.trtllm.flashinfer_mm_mxfp8(
+                    data, scales, weight, weight_scale, torch.bfloat16
+                )
+            return out
         g, _, k = weight.shape
         xg = x.view(x.shape[0], g, k)
         out = []
