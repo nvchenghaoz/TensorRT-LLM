@@ -38,4 +38,7 @@ def decode_step(ratio: int, n: int, max_seq: int, seed: int):
 def gate(got, ref):
     assert got.shape == ref.shape and got.dtype == torch.int32
     assert torch.equal(got < 0, ref < 0), "the unreachable picks agree"
-    assert overlap(got, ref) >= OVERLAP
+    # A rank's share can hold no reachable pick (a row-parallel split of fewer rows than ranks): the -1 pattern above
+    # already decides it.
+    if (ref >= 0).any():
+        assert overlap(got, ref) >= OVERLAP
