@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CSA2 sparse attention of the SM120 ModelCore: the rows each query attends, dequantized to BF16, then FlashInfer's
-FA2 batch prefill over one-row pages, with the attention sink folded in from the returned LSE.
+"""CSA2 sparse attention of the SM120 ModelCore's context chunks: the rows each query attends, dequantized to BF16,
+then FlashInfer's FA2 batch prefill over one-row pages, with the attention sink folded in from the returned LSE.
+(Generation steps read the packed pools in place with the Cake decode, `csa2_cake_decode`.)
 
 This is the path the V1 code runs on SM120 (`CSA2FlashInfer` in `attention/backends/sparse/csa2/backend.py`, the
 compute backend `select_csa2_backend` picks for SM120): selected rows staged to BF16, FA2 prefill (`backend="fa2"`,
@@ -12,15 +13,9 @@ zero value). Every query reads its own rows: the SWA window (`swa_rows`, flat ro
 through the owner's GLOBAL page table into its packed main pool (as stock's `_map_global_slots`: -1 at or past the
 row's visible length or on an unmapped page).
 
-Two entries, one per kind of step:
-
-- `csa2_fa2_decode` (generation steps, CUDA-graph safe): the bank is every row of every query
-  (`[n * width, 512]`, `width = 128 + k`), gathered and dequantized in one launch per pool (the engine's SIMT CuTe
-  DSL `gather_dequant_rows`), page `i * width + c` is query `i`'s column `c`. No host sync: the plan is fixed per
-  step shape and only its page indices and mask are rewritten.
-- `csa2_fa2_context` (context chunks, eager): consecutive queries read largely the same rows (overlapping windows,
-  one request's compressed prefix), so the bank is the step's distinct rows (`torch.unique`, a host sync) and the
-  page indices point into it; a ~8k-row chunk then stages tens of MB instead of `n * 640` KB.
+`csa2_fa2_context` (context chunks, eager): consecutive queries read largely the same rows (overlapping windows, one
+request's compressed prefix), so the bank is the step's distinct rows (`torch.unique`, a host sync) and the page
+indices point into it; a ~8k-row chunk then stages tens of MB instead of `n * 640` KB.
 
 `csa2_fa2_plan` (a setup helper, not an entry) builds the FlashInfer plan of one step geometry `(rows, heads,
 width, scale)` eagerly; the caller keeps it (a captured graph replays its buffers) and passes it to every call of
@@ -244,12 +239,13 @@ def _is_valid(
         )
 
 
-class Csa2Fa2Decode(OpWrapper):
-    """CSA2 sparse attention of a generation step (CUDA-graph safe): every query's window rows and mapped
-    selections, gathered into a BF16 bank, FA2 over one-row pages, sink applied.
+class Csa2Fa2Context(OpWrapper):
+    """CSA2 sparse attention of a context chunk (eager): every query's window rows and mapped selections, staged
+    into a BF16 bank of the step's distinct rows (`torch.unique` of the window rows and of the mapped selections, a
+    host sync, so a long chunk stages each row once), FA2 over one-row pages, sink applied.
 
     `q` bf16 `[n, h, 512]` (RoPE applied), `sink` fp32 `[h]`, `swa_pool` the layer's packed SWA rows (uint8,
-    `[..., 528]`) with `swa_rows` int64 `[n, 128]` (`csa2_swa_slots` reads, -1 none); on a compressed layer
+    `[..., 528]`) with `swa_rows` int64 `[n, 128]` (the rows each query reads, -1 none); on a compressed layer
     `main_pool` the owner's packed GLOBAL rows (`[..., 288]`), `main_table` its int32 page table, `topk` int32
     `[n, k]` compressed positions (-1 none), `visible` `[n]` each query's visible compressed length, `rid` its
     page-table row and `ratio` the owner's compression ratio (else those are None / 0). `plan` is
@@ -258,30 +254,26 @@ class Csa2Fa2Decode(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
     CELLS = (
         Cell(
-            why="tp4 decode (16 heads), a window-only layer (0, 1): four requests",
-            spec=dict(hist=(300, 5, 1000, 127), ratio=0),
+            why="tp4 context (16 heads), window-only layer: a 700-row prompt from scratch",
+            spec=dict(reqs=((0, 700),), ratio=0),
         ),
         Cell(
-            why="tp4 decode, ratio 2 (layers 2-19): eight requests of 2000-30000 history, 512 selections",
-            spec=dict(hist=tuple(2000 + 4000 * i for i in range(8)), ratio=2),
+            why="tp4 context, ratio 2: two requests, 300 history + 520 rows and a fresh 200",
+            spec=dict(reqs=((300, 520), (0, 200)), ratio=2),
         ),
         Cell(
-            why="tp4 decode c1, ratio 1 (layers 20-39): one request at 34k context, 512 selections",
-            spec=dict(hist=(34000,), ratio=1),
+            why="tp4 context, ratio 1: a 2048-row chunk after 32k positions (the ~34k-token prompt's last chunk)",
+            spec=dict(reqs=((32000, 2048),), ratio=1),
         ),
         Cell(
-            why="tp4 decode at the largest graph size: 128 requests, ratio 1, short and long histories",
-            spec=dict(hist=tuple(100 + 260 * i for i in range(128)), ratio=1),
-        ),
-        Cell(
-            why="tp4 decode, ratio 1: fewer visible positions than selections and an unmapped page (-1 rows)",
-            spec=dict(hist=(300, 40), ratio=1, hole=True),
+            why="tp4 context, ratio 1: bounded-replay floors (-1 window rows), an unmapped page, a row reading nothing",
+            spec=dict(reqs=((900, 100), (0, 30)), ratio=1, hole=True, empty=True),
         ),
     )
     note = """
     FA2 rounds the probabilities to bf16 and accumulates in its own order; the dequantized rows are exact in bf16
     (an E4M3 or E2M1 value times a power-of-two or E4M3 scale has at most 4 significant bits), so the agreement with
-    the fp32 reference is bf16-level (the test states the band). The bank is n * (128 + k) rows: 84 MB at 128 rows.
+    the fp32 reference is bf16-level (the test states the band). The bank holds the step's distinct rows only.
     """
 
     def __call__(
@@ -301,20 +293,19 @@ class Csa2Fa2Decode(OpWrapper):
     ) -> torch.Tensor:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import gather_dequant_rows
 
-        n = q.shape[0]
-        if n == 0:
+        if q.shape[0] == 0:
             return torch.empty_like(q)
         rows = swa_rows.long()
-        bank = gather_dequant_rows(swa_pool.view(-1, SWA_ROW), rows, HEAD_DIM, "swa")
+        uniq, pages = torch.unique(rows, return_inverse=True)
+        bank = gather_dequant_rows(swa_pool.view(-1, SWA_ROW), uniq, HEAD_DIM, "swa")
         if topk is not None:
             main = _main_rows(topk, main_table, rid, visible, ratio)
-            bank = torch.cat(
-                [bank, gather_dequant_rows(main_pool.view(-1, MAIN_ROW), main, HEAD_DIM, "main")], 1
-            )
+            uniq_m, pages_m = torch.unique(main, return_inverse=True)
+            bank_m = gather_dequant_rows(main_pool.view(-1, MAIN_ROW), uniq_m, HEAD_DIM, "main")
+            pages = torch.cat([pages, pages_m + bank.shape[0]], 1)
+            bank = torch.cat([bank, bank_m], 0)
             rows = torch.cat([rows, main], 1)
-        width = rows.shape[1]
-        pages = torch.arange(n * width, dtype=torch.int32, device=q.device)
-        return _attend(q, sink, bank.view(-1, HEAD_DIM), pages, rows >= 0, plan)
+        return _attend(q, sink, bank, pages.int(), rows >= 0, plan)
 
     def reference(
         self,
@@ -366,118 +357,9 @@ class Csa2Fa2Decode(OpWrapper):
             scale,
             plan,
         )
-
-
-class Csa2Fa2Context(OpWrapper):
-    """CSA2 sparse attention of a context chunk (eager): `csa2_fa2_decode`'s computation over a bank of the step's
-    distinct rows (`torch.unique` of the window rows and of the mapped selections, a host sync), so a long chunk
-    stages each row once. Same arguments and result as `csa2_fa2_decode`."""
-
-    ARCHS = frozenset({Arch.SM_120})
-    CELLS = (
-        Cell(
-            why="tp4 context (16 heads), window-only layer: a 700-row prompt from scratch",
-            spec=dict(reqs=((0, 700),), ratio=0),
-        ),
-        Cell(
-            why="tp4 context, ratio 2: two requests, 300 history + 520 rows and a fresh 200",
-            spec=dict(reqs=((300, 520), (0, 200)), ratio=2),
-        ),
-        Cell(
-            why="tp4 context, ratio 1: a 2048-row chunk after 32k positions (the ~34k-token prompt's last chunk)",
-            spec=dict(reqs=((32000, 2048),), ratio=1),
-        ),
-        Cell(
-            why="tp4 context, ratio 1: bounded-replay floors (-1 window rows), an unmapped page, a row reading nothing",
-            spec=dict(reqs=((900, 100), (0, 30)), ratio=1, hole=True, empty=True),
-        ),
-    )
-    note = "As `csa2_fa2_decode` (bf16-level agreement); the bank holds the distinct rows only."
-
-    def __call__(
-        self,
-        q: torch.Tensor,
-        sink: torch.Tensor,
-        swa_pool: torch.Tensor,
-        swa_rows: torch.Tensor,
-        main_pool: Optional[torch.Tensor],
-        main_table: Optional[torch.Tensor],
-        topk: Optional[torch.Tensor],
-        visible: Optional[torch.Tensor],
-        rid: torch.Tensor,
-        ratio: int,
-        scale: float,
-        plan: Optional[Csa2Fa2Plan],
-    ) -> torch.Tensor:
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import gather_dequant_rows
-
-        if q.shape[0] == 0:
-            return torch.empty_like(q)
-        rows = swa_rows.long()
-        uniq, pages = torch.unique(rows, return_inverse=True)
-        bank = gather_dequant_rows(swa_pool.view(-1, SWA_ROW), uniq, HEAD_DIM, "swa")
-        if topk is not None:
-            main = _main_rows(topk, main_table, rid, visible, ratio)
-            uniq_m, pages_m = torch.unique(main, return_inverse=True)
-            bank_m = gather_dequant_rows(main_pool.view(-1, MAIN_ROW), uniq_m, HEAD_DIM, "main")
-            pages = torch.cat([pages, pages_m + bank.shape[0]], 1)
-            bank = torch.cat([bank, bank_m], 0)
-            rows = torch.cat([rows, main], 1)
-        return _attend(q, sink, bank, pages.int(), rows >= 0, plan)
-
-    def reference(
-        self,
-        q,
-        sink,
-        swa_pool,
-        swa_rows,
-        main_pool,
-        main_table,
-        topk,
-        visible,
-        rid,
-        ratio,
-        scale,
-        plan,
-    ) -> torch.Tensor:
-        """`csa2_fa2_decode.reference` (the same attention); `plan` is ignored."""
-        return _reference(
-            q, sink, swa_pool, swa_rows, main_pool, main_table, topk, visible, rid, ratio, scale
-        )
-
-    def is_valid(
-        self,
-        q,
-        sink,
-        swa_pool,
-        swa_rows,
-        main_pool,
-        main_table,
-        topk,
-        visible,
-        rid,
-        ratio,
-        scale,
-        plan,
-    ) -> None:
-        _is_valid(
-            q,
-            sink,
-            swa_pool,
-            swa_rows,
-            main_pool,
-            main_table,
-            topk,
-            visible,
-            rid,
-            ratio,
-            scale,
-            plan,
-        )
         assert not torch.cuda.is_current_stream_capturing(), (
-            "the context form syncs on its distinct rows: generation steps take csa2_fa2_decode"
+            "the context form syncs on its distinct rows: generation steps take csa2_cake_decode"
         )
 
 
-csa2_fa2_decode = Csa2Fa2Decode()
 csa2_fa2_context = Csa2Fa2Context()
