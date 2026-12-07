@@ -20,13 +20,14 @@ Composition. Attention (`attention.py`), the experts, the Hyper-Connection mixes
 entries: the family's own (`models/deepseek_v41/ops/{attention,residual,moe,engram,embedding,comm}`: the CSA2 row store,
 slots, compressor, RoPE and `csa2_q_norm`, `hc_post_mapping` / `hc_pre_mapping`, `dsv4_router_logits`,
 `engram_gate_fused`, `engram_lookback_hash`, `engram_ll_allgather` / `engram_ll_allgather_pair`), this target's (`ops/`:
-the attention projections `mxfp8_linear`, `csa2_lowm_gemm` / `csa2_lowm_qnorm_gemm` / `csa2_lowm_wo_a`,
-`csa2_prefill_wo_a`, `fp8_splitk_*`, `mxfp8_act_quant` / `mxfp8_rmsnorm_quant` / `mxfp8_arm_gemm`, `bf16_small_n_gemv` /
-`bf16_splitk_linear` by token count (`attention.py`), the sparse attention `csa2_cake_decode` (generation) /
-`csa2_fa2_context`, `csa2_indexer_sm120`, the MoE `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`
-and the decode MoE ops of `ops/moe` (kernels in `kernels/moe`)) and the shared catalog's (`norm/flashinfer_rmsnorm`,
-`quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the cache pools. The target's
-native kernels (`csrc/`: the decode router, the low-M projections and the Cake decode) load with the package
+the attention projections `mxfp8_linear` (the replicated Engram WKV `mxfp8_ws_linear`), `csa2_lowm_gemm` /
+`csa2_lowm_qnorm_gemm` / `csa2_lowm_wo_a`, `csa2_prefill_wo_a`, `fp8_splitk_*`, `mxfp8_act_quant` /
+`mxfp8_rmsnorm_quant` / `mxfp8_arm_gemm`, `bf16_small_n_gemv` / `bf16_splitk_linear` by token count (`attention.py`),
+the sparse attention `csa2_cake_decode` (generation) / `csa2_fa2_context`, `csa2_indexer_sm120`, the MoE
+`dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128` and the decode MoE ops of `ops/moe` (kernels in
+`kernels/moe`)) and the shared catalog's (`norm/flashinfer_rmsnorm`, `quantization/mxfp8_quantize`), with the engine's
+`CSA2CacheManager` as the allocator of the cache pools. The target's native kernels (`csrc/`: the decode router, the
+low-M projections, the Cake decode, the peer-memory collectives and the prefill WKV GEMM) load with the package
 (`native_ops`). This file owns the trunk: the HC loop, the engram branch (hash, table lookup), weight routing and the
 registration shell. Not an entry: the engram n-gram hash and table lookup, the token embedding, the engine's all-reduce
 and all-gather, and the inherited `DecoderModel` shells (lm_head, logits gather).
@@ -164,7 +165,9 @@ from .kernels.linear import mm_arms
 from .kernels.moe import czie_persist, shared_tp
 from .kernels.moe import czie_router as _czie_router
 from .ops.comm.ipc_comm import IPC_MAX_ROWS, ipc_allreduce, ipc_workspace
+from .ops.gemm.fp8_splitk import raw_block_scales
 from .ops.gemm.mxfp8_linear import ARM_MAX_ROWS, mxfp8_linear, mxfp8_weight_scales
+from .ops.gemm.mxfp8_ws_linear import mxfp8_ws_linear
 from .ops.moe.cutlass_w4a8_mxfp4_moe import cutlass_w4a8_mxfp4_moe
 from .ops.moe.czie_moe_decode import MAX_ROWS as _MOE_DECODE_MAX
 from .ops.moe.czie_moe_decode import czie_moe_decode
@@ -233,7 +236,7 @@ class _Engram(nn.Module):
         # The table stays FP8 as stored, in pinned host memory (see `load`).
         self.table = None
         self.wkv = None
-        self.wkv_q = self.wkv_cols = self.gate_w = None  # see `load`
+        self.wkv_q = self.wkv_cols = self.gate_w = self.wkv_s32 = None  # see `load`
         # Rows up to which the in-place path projects this rank's WKV columns and gathers the shards (`set_wkv_shard`)
         self.wkv_shard_rows = 0
         self.q_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
@@ -282,6 +285,9 @@ class _Engram(nn.Module):
             s, tuple(w.shape)
         )  # the 32x32 UE8M0 tiles expanded to per-row 1x32 scales
         self.wkv_sw = mxfp8_weight_scales(wkv_s)
+        self.wkv_s32 = raw_block_scales(
+            wkv_s
+        )  # the raw 32x32 bytes the prefill-sized WKV GEMM reads
         # This rank's contiguous `out / tp` WKV rows in the checkpoint's own MXFP8 (E4M3 bytes, per-row 1x32 scales):
         # the decode path projects only these columns and gathers the shards.
         out_f, in_f = w.shape
@@ -395,12 +401,12 @@ class _Engram(nn.Module):
         """x [n, hc, d]; ids [n, cols] -> x + gate * value. Every rank holds the same tokens (attention TP): the
         shards' partial lookups are summed over the group. Up to `wkv_shard_rows` rows (decode sizes the precomputed
         path's lookup gather does not take) each rank projects its WKV columns and the shards are gathered; wider steps
-        project the replicated WKV."""
+        project the replicated WKV (`mxfp8_ws_linear`: the warp-specialized GEMM just above a 2048-row chunk)."""
         emb = engine_allreduce(self.allreduce, self._lookup(ids))
         if x.shape[0] <= self.wkv_shard_rows:
             kv = engram_ll_allgather(gather, mxfp8_linear(emb.flatten(-2), *self.wkv_q))
         else:
-            kv = mxfp8_linear(emb.flatten(-2), self.wkv, self.wkv_sw)
+            kv = mxfp8_ws_linear(emb.flatten(-2), self.wkv, self.wkv_sw, self.wkv_s32)
         # stock's gate at every step size (`engram_gate` with the cached norm product, the residual added in fp32), as
         # the precomputed path: the family's two-norm Triton gate reduces in another order (bf16 ulps on a few rows)
         return engram_gate_fused(
