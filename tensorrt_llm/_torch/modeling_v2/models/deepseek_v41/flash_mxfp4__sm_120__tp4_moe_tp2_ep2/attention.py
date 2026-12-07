@@ -16,7 +16,8 @@ The dense projections run one of four op sequences, chosen by the step's token c
 (module constants): 1..8 rows the low-M chain (`csa2_lowm_gemm` Q-A || KV, then `csa2_lowm_qnorm_gemm` q_norm + Q-B
 [|| index-Q], `csa2_lowm_wo_a` + `csa2_lowm_gemm` O-A / O-B), 9..32 the Triton split-K GEMMs (`fp8_splitk_*`),
 33..128 one MXFP8 quantization and FlashInfer's MXFP8 runners at fixed tactics (`mxfp8_*`, with the split-K grouped
-O-A), above (and an empty step) the quantize + FlashInfer MXFP8 GEMM pair (`mxfp8_linear`). The index head weights:
+O-A), above (and an empty step) the quantize + FlashInfer MXFP8 GEMM pair (`mxfp8_linear`; the grouped O-A's inverse
+RoPE, quantization and group split in one launch ahead of its GEMMs, `csa2_prefill_wo_a`). The index head weights:
 `bf16_small_n_gemv` at 1..8 rows, `bf16_splitk_linear` at 9..16, `F.linear` above. Attention: a generation step reads
 the packed pools in place with the Cake decode (`csa2_cake_decode`); a context chunk stages its rows for FlashInfer's
 FA2 (`csa2_fa2_context`).
@@ -66,6 +67,7 @@ from .ops.attention.csa2_indexer_splitkey import (
     splitkey_fits,
 )
 from .ops.attention.csa2_lowm_wo_a import csa2_lowm_wo_a
+from .ops.attention.csa2_prefill_wo_a import csa2_prefill_wo_a
 from .ops.comm.ipc_comm import ipc_allgather_rows
 from .ops.gemm.bf16_small import bf16_small_n_gemv, bf16_splitk_linear
 from .ops.gemm.csa2_lowm_gemm import QB_INDEX_MAX_ROWS, csa2_lowm_gemm, csa2_lowm_qnorm_gemm
@@ -947,9 +949,11 @@ class _Attention(nn.Module):
             latent = fp8_splitk_wo_a(att.view(n, self.gl, -1), self.wo_a, self.s32["o_a"], self.gl)
             lq, ls = mxfp8_act_quant(latent)
             return mxfp8_arm_gemm(lq, ls, self.wo_b, self.sw["o_b"])
-        # the grouped O-A (one MXFP8 GEMM per group of this rank) and O-B, each over its MXFP8-quantized input
-        csa2_rope_inplace(att, pos, rope_q, True)
-        latent = mxfp8_linear(att.view(n, -1), self.o_a_w, self.sw["o_a"])
+        # the inverse RoPE, MXFP8 quantization and group split in one launch, the grouped O-A (one MXFP8 GEMM per
+        # group of this rank), then O-B over its MXFP8-quantized input
+        latent = csa2_prefill_wo_a(
+            att.view(n, -1), pos, rope_q, self.o_a_w, self.sw["o_a"], self.hd, self.rd
+        )
         return mxfp8_linear(latent, self.wo_b, self.sw["o_b"])
 
     def _forward_fused(self, x: torch.Tensor, ctx: StepCtx) -> torch.Tensor:
