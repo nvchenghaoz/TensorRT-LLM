@@ -503,6 +503,11 @@
 /tests/unittest/_torch/modeling_v2/models/qwen3_5 @nvchenghaoz
 /tests/integration/defs/accuracy/modeling_v2/qwen3_5 @nvchenghaoz
 
+# DeepSeek-V4.1-Flash on sm_120 (tp4, moe tp2 x ep2)
+/tensorrt_llm/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2 @nvchenghaoz
+/tests/unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2 @nvchenghaoz
+/tests/integration/defs/accuracy/modeling_v2/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2 @nvchenghaoz
+
 # Qwen4
 /tensorrt_llm/_torch/modeling_v2/models/qwen4_exp @Wanli-Jiang
 /tests/unittest/_torch/modeling_v2/models/qwen4_exp @Wanli-Jiang

@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared harness for the deepseek_v41 modeling_v2 accuracy targets (DeepSeek-V4.1-Flash-NVFP4, GB300).
+"""Shared harness for the deepseek_v41 modeling_v2 accuracy targets (DeepSeek-V4.1-Flash-NVFP4 on GB300, and the
+native DeepSeek-V4.1-Flash release on RTX PRO 6000).
 
 Every test here passes ``modeling_v2="require"`` to ``LLM``. Under ``"auto"`` a configuration that missed
 a target's criteria would quietly fall back to the built-in implementation, pass, and report the built-in's
@@ -58,7 +59,11 @@ from .._env import scoped_env_overrides
 # The targets assert their own SM at construction: certification is per GPU architecture.
 skip_not_sm103 = pytest.mark.skipif(
     get_sm_version() != 103,
-    reason="the deepseek_v41 modeling_v2 targets are certified on sm_103 (GB300) only",
+    reason="the deepseek_v41 GB300 modeling_v2 targets are certified on sm_103 only",
+)
+skip_not_sm120 = pytest.mark.skipif(
+    get_sm_version() != 120,
+    reason="the deepseek_v41 RTX PRO 6000 modeling_v2 target is certified on sm_120 only",
 )
 
 _SCORES_FILTER = {"scores_filter": "exact_match,flexible-extract"}
@@ -68,6 +73,9 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
     # The reference rows (quant_algo MIXED_PRECISION, FP8 KV cache) live under this name.
     MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash"
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash-NVFP4"
+
+    # As in the deployed generation configs: decode selects with the hint-free self-sampling GVR top-k.
+    SPARSE_ATTENTION_CONFIG = {"algorithm": "csa2", "enable_heuristic_topk": True}
 
     def _gsm8k(self, mocker, acceptance_key=None, **engine_kwargs):
         mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN", 4096)
@@ -88,8 +96,7 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
                 trust_remote_code=True,
                 disable_mm_encoder=True,
                 enable_chunked_prefill=True,
-                # As in the deployed generation configs: decode selects with the hint-free self-sampling GVR top-k.
-                sparse_attention_config={"algorithm": "csa2", "enable_heuristic_topk": True},
+                sparse_attention_config=self.SPARSE_ATTENTION_CONFIG,
                 env_overrides=rank_env,
                 **engine_kwargs,
             ) as llm,
