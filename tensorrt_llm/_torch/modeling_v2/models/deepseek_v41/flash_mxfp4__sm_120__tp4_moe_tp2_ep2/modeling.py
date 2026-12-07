@@ -23,15 +23,15 @@ slots, compressor, RoPE and `csa2_q_norm`, `hc_post_mapping` / `hc_pre_mapping`,
 the attention projections `mxfp8_linear` (the replicated Engram WKV `mxfp8_ws_linear`), `csa2_lowm_gemm` /
 `csa2_lowm_qnorm_gemm` / `csa2_lowm_wo_a`, `csa2_prefill_wo_a`, `fp8_splitk_*`, `mxfp8_act_quant` /
 `mxfp8_rmsnorm_quant` / `mxfp8_arm_gemm` by token count (`attention.py`), `bf16_small_n_linear`, the sparse attention
-`csa2_main_slots` + `csa2_mixed_decode` (generation) / `csa2_fa2_context`, `csa2_indexer_sm120`, the MoE
-`dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`, the decode MoE ops of `ops/moe` (kernels in
-`kernels/moe`) and their all-reduce `ops/comm/moe_allreduce`) and the shared catalog's (`norm/flashinfer_rmsnorm`,
-`quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the cache pools. The target's
-native kernels (`csrc/`: the decode router, the low-M projections, the mixed decode, the peer-memory collectives and the
-prefill WKV GEMM) load with the package (`native_ops`). This file owns the trunk: the HC loop, the engram branch (hash,
-table lookup), weight routing and the registration shell. Not an entry: the engram n-gram hash and table lookup, the
-token embedding, the engine's all-reduce and all-gather, and the inherited `DecoderModel` shells (lm_head, logits
-gather).
+`csa2_main_slots` + `csa2_mixed_decode` (generation) / `csa2_fi_sparse_prefill` / `csa2_fa2_context`,
+`csa2_indexer_sm120`, the MoE `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`, the decode MoE ops
+of `ops/moe` (kernels in `kernels/moe`) and their all-reduce `ops/comm/moe_allreduce`) and the shared catalog's
+(`norm/flashinfer_rmsnorm`, `quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the
+cache pools. The target's native kernels (`csrc/`: the decode router, the low-M projections, the mixed decode, the
+peer-memory collectives and the prefill WKV GEMM) load with the package (`native_ops`). This file owns the trunk: the HC
+loop, the engram branch (hash, table lookup), weight routing and the registration shell. Not an entry: the engram n-gram
+hash and table lookup, the token embedding, the engine's all-reduce and all-gather, and the inherited `DecoderModel`
+shells (lm_head, logits gather).
 
 The MoE sub-layer picks its op sequence by the rows it computes, against boundaries fixed in this file (`_Layer._ffn`):
 1..128 rows FlashInfer's SM12x decode chain behind the fused router, whose launch also routes, with the shared
