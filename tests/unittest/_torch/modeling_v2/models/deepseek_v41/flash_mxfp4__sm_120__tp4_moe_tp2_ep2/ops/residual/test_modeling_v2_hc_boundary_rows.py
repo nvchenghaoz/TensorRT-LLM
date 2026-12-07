@@ -4,10 +4,11 @@
 tactic, written into the full outputs) against the float64 composition of `hc_post_mapping.reference` and
 `hc_pre_mapping.reference` on its rows.
 
-Bands (the family's `hc_pre_mapping` test, the same kernels): the mixes (`pre`, `post`, `comb`) at the fp32 FMA tactic
-(the fallback without an autotuning pass) within atol 2e-6 + rtol 1e-5 of float64; the post-updated stream within 2
-bf16 units per element and 0.2 relative RMS; the layer input, which collapses the kernel's own stream, within 3 units
-and 0.5 RMS. Rows outside the chunk are left as they were.
+Bands (the family's `hc_pre_mapping` test, the same kernels): the post-updated stream within 2 bf16 units per element
+and 0.2 relative RMS of the float64 composition; the pre-mapping (the mixes `pre`, `post`, `comb` within atol 2e-6 +
+rtol 1e-5 at the fp32 FMA tactic, the fallback without an autotuning pass, and the layer input within 3 units and 0.5
+RMS) against `hc_pre_mapping.reference` of the kernel's own post-updated rows, as the family test feeds it: a bf16
+step of the stream moves the mixes by more than their band. Rows outside the chunk are left as they were.
 """
 
 import pytest
@@ -19,6 +20,9 @@ from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.residual.hc_boundary_rows import (  # noqa: E501
     hc_boundary_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_mapping import (  # noqa: E402
+    hc_pre_mapping,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -75,8 +79,23 @@ def test_boundary_rows_cells(cell, certifying):  # noqa: F811
     got = hc_boundary_rows(*args, out)
     ref = hc_boundary_rows.reference(*args, out)
     res_cur, pre, post, comb, h = got
-    r_res, r_pre, r_post, r_comb, r_h = ref
+    r_res = ref[0]
     assert_within_ulp(res_cur, r_res, element_ulp=2.0, rms_ulp=0.2)
+    # the pre-mapping half on the kernel's own stream rows
+    r_pre, r_post, r_comb, r_h = hc_pre_mapping.reference(
+        res_cur.contiguous(),
+        pre_mix[a:b],
+        fn,
+        scale,
+        base,
+        norm_w,
+        HC,
+        ITERS,
+        EPS,
+        EPS,
+        EPS,
+        POST_MULT,
+    )
     for g, r in ((pre, r_pre), (post, r_post), (comb, r_comb)):
         torch.testing.assert_close(g, r.float(), atol=2e-6, rtol=1e-5)
     assert_within_ulp(h, r_h, element_ulp=3.0, rms_ulp=0.5)
