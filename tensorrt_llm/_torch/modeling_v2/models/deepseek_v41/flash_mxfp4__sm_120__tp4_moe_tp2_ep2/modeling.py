@@ -46,7 +46,9 @@ deferred Hyper-Connections boundary runs its post update, collapse and RMSNorm i
 `hc_mixes_split` beside it at 9..128; `ops/residual`) and the stream closes in one launch (`hc_post_collapse`), and a
 generation step's indexers select tensor-parallel from the paged index keys (`csa2_indexer_splitkey` at 1..8 rows,
 `csa2_indexer_rowpar` at 9..128, gathered over the same wire). Wider steps take the engine's all-reduce, the generic
-boundary and the dense indexer. Up to the Engram gather's slot the Engram layers project only this rank's WKV columns.
+boundary and the dense indexer; at 4096..8192 rows (prefill) each sub-layer's all-reduce runs in row chunks, every
+chunk's boundary (`hc_boundary_rows`) on a side stream beside the next chunk's all-reduce. Up to the Engram gather's
+slot the Engram layers project only this rank's WKV columns.
 
 Two execution paths, chosen per step by `ModelingV2Core._select_target`: `DecodeTarget` (generation-only steps of
 at most `_PAGED_MAX_ROWS` rows with equal request lengths: the indexer reads lengths on the device, so the step is
@@ -75,6 +77,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -182,6 +185,7 @@ from .ops.moe.shared_expert_fp8_1x128 import K_BLOCK as _SHARED_K
 from .ops.moe.shared_expert_fp8_1x128 import packed_row_scales, shared_expert_fp8_1x128
 from .ops.moe.shared_tp_mx import shared_tp_mx
 from .ops.moe.sm12x_w4a8_moe import sm12x_w4a8_moe
+from .ops.residual.hc_boundary_rows import hc_boundary_rows
 from .ops.residual.hc_lagged_layer_input import SPLIT_MAX_ROWS, hc_lagged_layer_input
 from .ops.residual.hc_mixes_split import hc_mixes_split, hc_mixes_weight
 from .ops.residual.hc_post_collapse import hc_post_collapse
@@ -212,6 +216,34 @@ _PAGED_MAX_ROWS = 4096
 # wider steps take the engine's all-reduce and the generic boundary.
 _SPLIT_MAX_ROWS = SPLIT_MAX_ROWS  # 8
 _DECODE_MAX_ROWS = IPC_MAX_ROWS  # 128
+# Prefill steps of `_PIPE_MIN_ROWS.._PIPE_MAX_ROWS` rows pipeline each sub-layer's all-reduce with the next boundary in
+# row chunks of about `_PIPE_CHUNK_ROWS` (`_Layer._boundary_pipelined`; the old SM120 stack's `ops/mhc/ar_pipeline`):
+# 1024-row chunks leave SMs for the all-reduce beside the boundary kernels (2048-row chunks fill every SM and the two
+# serialize); below 4096 rows the extra launches a host-paced step pays outweigh the overlap; 8192 is the largest step
+# measured (the served `max_num_tokens`). Chunks start on multiples of 128 (the mHC tuning bucket step) and hold at
+# least 256 rows (a chunk below 2 MiB would leave the all-reduce's size-gated strategies).
+_PIPE_MIN_ROWS, _PIPE_MAX_ROWS = 4096, 8192
+_PIPE_CHUNK_ROWS, _PIPE_MIN_CHUNK_ROWS, _PIPE_ALIGN = 1024, 256, 128
+
+
+def _pipe_chunks(rows: int) -> list:
+    """The row chunks `[(a, b), ...]` of a pipelined boundary of `rows` rows (host integers only): about
+    `rows / _PIPE_CHUNK_ROWS` near-equal chunks (at least two), starts aligned to `_PIPE_ALIGN`, a short tail merged
+    into the chunk before it."""
+    k = min(max(2, round(rows / _PIPE_CHUNK_ROWS)), rows // _PIPE_MIN_CHUNK_ROWS)
+    step = -(-(-(-rows // k)) // _PIPE_ALIGN) * _PIPE_ALIGN
+    bounds = [(a, min(rows, a + step)) for a in range(0, rows, step)]
+    if len(bounds) >= 2 and bounds[-1][1] - bounds[-1][0] < _PIPE_MIN_CHUNK_ROWS:
+        tail = bounds.pop()
+        bounds[-1] = (bounds[-1][0], tail[1])
+    return bounds
+
+
+def _pipelines(rows: int) -> bool:
+    """Whether a boundary of `rows` rows fed by an all-reduce takes the row-chunk pipeline."""
+    # MV2-EXCEPTION(target): during the engine's autotuning pass (part of load) the boundary runs unchunked, so the
+    # tuner profiles the pre-mapping at the boundary's own row count, the tactic the pipelined chunks then look up.
+    return _PIPE_MIN_ROWS <= rows <= _PIPE_MAX_ROWS and not AutoTuner.get().is_tuning_mode
 
 
 class _Engram(nn.Module):
@@ -724,6 +756,9 @@ class _Layer(nn.Module):
         self.ipc = self.hc_counters = None
         self.pdl = False
         self.hc_fn_split = {}
+        # The model's row-chunk pipeline of prefill boundaries (`_boundary_pipelined`): its side stream and events,
+        # set at load.
+        self.pipe = None
 
     def post_load(self, moe_ws: _MoeDecodeWorkspaces) -> None:
         self.shared.post_load(moe_ws)
@@ -860,6 +895,60 @@ class _Layer(nn.Module):
         pre, post, comb, h = hc_pre_mapping(residual, pre_mix, fn, scale, base, norm, *args)
         return residual, pre, post, comb, h, None
 
+    def _boundary_pipelined(self, which, x_part, residual, post_prev, comb_prev, pre_mix):
+        """A prefill boundary fed by a sub-layer's partial sum `x_part` (`_pipelines` rows), the all-reduce and the
+        boundary pipelined in row chunks (`_pipe_chunks`): chunk `c`'s all-reduce (the engine's, on this stream, in
+        chunk order) runs while chunk `c - 1`'s boundary (`hc_boundary_rows`: the post mapping and the pre-mapping of
+        its rows, written into the full outputs) runs on the pipeline's side stream. The outputs are the unchunked
+        `_boundary`'s (row-local kernels at the whole boundary's tactic). -> as `_boundary` (`ready` None: this stream
+        waits for the side stream's last chunk here).
+
+        Every tensor the side stream reads or writes is allocated on this stream and referenced until that wait, so
+        the allocator cannot hand its blocks out while a chunk still uses them; the chunks' temporaries live in the
+        side stream's pool (the old stack's stream roles above 6144 rows, which kept the 8192-row warm-up in memory).
+        """
+        norm = self.attn_norm if which == "attn" else self.ffn_norm
+        fn = getattr(self, f"hc_{which}_fn")
+        scale, base = getattr(self, f"hc_{which}_scale"), getattr(self, f"hc_{which}_base")
+        args = (self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT)
+        n, hc, d = residual.shape
+        f32 = dict(dtype=torch.float32, device=residual.device)
+        out = (
+            torch.empty_like(residual),
+            torch.empty(n, hc, **f32),
+            torch.empty(n, hc, **f32),
+            torch.empty(n, hc, hc, **f32),
+            torch.empty(n, d, dtype=residual.dtype, device=residual.device),
+        )
+        side, events = self.pipe
+        x_part = x_part.contiguous()
+        chunks = []
+        for i, (a, b) in enumerate(_pipe_chunks(n)):
+            y = engine_allreduce(self.allreduce, x_part[a:b])
+            chunks.append(y)
+            events[i].record()
+            side.wait_event(events[i])
+            with torch.cuda.stream(side):
+                hc_boundary_rows(
+                    y,
+                    residual,
+                    post_prev,
+                    comb_prev,
+                    pre_mix,
+                    fn,
+                    scale,
+                    base,
+                    norm,
+                    *args,
+                    (a, b),
+                    out,
+                )
+        events[-1].record(side)
+        torch.cuda.current_stream().wait_event(events[-1])
+        del chunks
+        res_cur, pre, post, comb, h = out
+        return res_cur, pre, post, comb, h, None
+
     def publish_global(self, residual: torch.Tensor, pre_mix: torch.Tensor, ctx) -> None:
         """Bounded-replay boundary (the last unpooled KV owner, stock's `prepare_ced_global_kv`): publish the compressed
         KV and index-key rows of every row of the step from the resolved stream, normalized by the layer's own attention
@@ -892,19 +981,33 @@ class _Layer(nn.Module):
                     attn_metadata.all_rank_num_tokens,
                     engram.gather,
                 )
-        x_prev = st.reduced_x_prev() if deferred else None
-        # the attention's input GEMM may launch ahead of K1's wait (PDL trigger first)
-        residual, a_pre, a_post, a_comb, h, a_ready = self._boundary(
-            "attn", x_prev, residual, st.post, st.comb, pre_mix, trigger_first=True
-        )
-        x_attn = self._reduce(self.attn(h, ctx))  # the heads' partial sums, summed over the group
-        if (
-            a_ready is not None
-        ):  # the attention boundary's coefficient half, computed beside the attention
-            torch.cuda.current_stream().wait_event(a_ready)
-        residual, f_pre, f_post, f_comb, h, f_ready = self._boundary(
-            "ffn", x_attn, residual, a_post, a_comb, a_pre
-        )
+        n = residual.shape[0]
+        if deferred and st.allreduce is not None and _pipelines(n):
+            # the previous FFN's partial sum all-reduced in row chunks, each chunk's boundary beside the next chunk's
+            # all-reduce
+            residual, a_pre, a_post, a_comb, h, a_ready = self._boundary_pipelined(
+                "attn", st.x_prev, residual, st.post, st.comb, pre_mix
+            )
+        else:
+            x_prev = st.reduced_x_prev() if deferred else None
+            # the attention's input GEMM may launch ahead of K1's wait (PDL trigger first)
+            residual, a_pre, a_post, a_comb, h, a_ready = self._boundary(
+                "attn", x_prev, residual, st.post, st.comb, pre_mix, trigger_first=True
+            )
+        x_attn = self.attn(h, ctx)  # this rank's heads' partial sum
+        if _pipelines(n):
+            residual, f_pre, f_post, f_comb, h, f_ready = self._boundary_pipelined(
+                "ffn", x_attn, residual, a_post, a_comb, a_pre
+            )
+        else:
+            x_attn = self._reduce(x_attn)  # summed over the group
+            if (
+                a_ready is not None
+            ):  # the attention boundary's coefficient half, computed beside the attention
+                torch.cuda.current_stream().wait_event(a_ready)
+            residual, f_pre, f_post, f_comb, h, f_ready = self._boundary(
+                "ffn", x_attn, residual, a_post, a_comb, a_pre
+            )
         x = self._ffn(h, attn_metadata.all_rank_num_tokens)
         # Leave the partial sum and the post update to the next boundary (or the stream close); the FFN boundary's
         # coefficient half joins there.
@@ -1044,8 +1147,12 @@ class ModelingV2Core(DecoderModel):
         counters = hc_counters(
             _DECODE_MAX_ROWS, torch.device("cuda")
         )  # the model stream's split-row boundaries
+        # The prefill boundaries' row-chunk pipeline: one side stream and an event per chunk (and one for the join).
+        chunks = max(len(_pipe_chunks(r)) for r in range(_PIPE_MIN_ROWS, _PIPE_MAX_ROWS + 1))
+        pipe = (torch.cuda.Stream(), [torch.cuda.Event() for _ in range(chunks + 1)])
         for layer in self.layers:
             layer.ipc, layer.pdl, layer.hc_counters = self.ipc, pdl, counters
+            layer.pipe = pipe
             layer.attn.ipc = self.ipc
             layer.post_load(self.moe_ws)
             if layer.engram is not None:
