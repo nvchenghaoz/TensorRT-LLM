@@ -19,8 +19,9 @@ The dense projections run one of four op sequences, chosen by the step's token c
 O-A), above (and an empty step) the quantize + FlashInfer MXFP8 GEMM pair (`mxfp8_linear`; the grouped O-A's inverse
 RoPE, quantization and group split in one launch ahead of its GEMMs, `csa2_prefill_wo_a`). The index head weights:
 `bf16_small_n_gemv` at 1..8 rows, `bf16_splitk_linear` at 9..16, `F.linear` above. Attention: a generation step reads
-the packed pools in place with the Cake decode (`csa2_cake_decode`); a context chunk stages its rows for FlashInfer's
-FA2 (`csa2_fa2_context`).
+the packed pools in place with the Cake decode (`csa2_cake_decode`); a context tile of at least 65 rows reads them in
+place with FlashInfer's SM120 sparse-MLA prefill (`csa2_fi_sparse_prefill`), a smaller one stages its rows for
+FlashInfer's FA2 (`csa2_fa2_context`).
 """
 
 import collections
@@ -58,6 +59,8 @@ from ..swa_tables import swa_table_static
 from .kernels.linear import counters as _split_counters
 from .ops.attention.csa2_cake_decode import csa2_cake_decode, csa2_cake_main_slots, csa2_cake_plan
 from .ops.attention.csa2_fa2_attention import csa2_fa2_context, csa2_fa2_plan, csa2_fa2_workspace
+from .ops.attention.csa2_fi_sparse_prefill import MIN_ROWS as _FI_PREFILL_MIN_ROWS
+from .ops.attention.csa2_fi_sparse_prefill import csa2_fi_prefill_plan, csa2_fi_sparse_prefill
 from .ops.attention.csa2_indexer_rowpar import csa2_indexer_rowpar, publication_width
 from .ops.attention.csa2_indexer_sm120 import csa2_indexer_decode_plan, csa2_indexer_sm120
 from .ops.attention.csa2_indexer_splitkey import (
@@ -502,6 +505,20 @@ def _fa2_plan(ctx: StepCtx, rows: int, heads: int, width: int, scale: float):
     if plan is None:
         plan = ctx.cache[key] = _kept_plan(
             ctx, key, lambda ws: csa2_fa2_plan(rows, heads, width, scale, ws)
+        )
+    return plan
+
+
+def _fi_prefill_plan(ctx: StepCtx, rows: int, heads: int, main_width: int):
+    """The FlashInfer sparse prefill's wrapper of `rows` queries over 128 window and `main_width` compressed slots,
+    once per step and width (kept as the FA2 plans are)."""
+    key = ("fi", ctx.pos.device.index, rows, heads, main_width)
+    plan = ctx.cache.get(key)
+    if plan is None:
+        plan = ctx.cache[key] = _kept_plan(
+            ctx,
+            key,
+            lambda _: csa2_fi_prefill_plan(rows, heads, _WINDOW_ROWS, main_width, ctx.pos.device),
         )
     return plan
 
@@ -1061,6 +1078,22 @@ class _Attention(nn.Module):
             att = csa2_cake_decode(
                 q, self.attn_sink, swa_pool, _cake_swa_slots(ctx, self.ratios)[L], main_flat, main_slots,
                 self.scale, plan, 0 < n <= _LOWM_MAX_ROWS,
+            )  # fmt: skip
+        elif n >= _FI_PREFILL_MIN_ROWS:
+            # FlashInfer's SM120 sparse-MLA prefill reads the packed pools in place by int32 slot: the window's, and
+            # the selections mapped through the owner's page table (as the Cake decode takes them)
+            _note(self, ctx, "fi-sparse-prefill", "fused-rows")
+            main_slots = (
+                csa2_cake_main_slots(
+                    topk, main_table, ctx.rid, _chunk_visible(ctx, self.ratio), _WINDOW_ROWS // self.ratio,
+                    main_flat.shape[0],
+                )
+                if self.ratio
+                else None
+            )  # fmt: skip
+            plan = _fi_prefill_plan(ctx, n, self.hl, main_slots.shape[1] if self.ratio else 0)
+            att = csa2_fi_sparse_prefill(
+                q, self.attn_sink, swa_pool, ctx_reads.to(torch.int32), main_flat, main_slots, self.scale, plan,
             )  # fmt: skip
         else:
             # SM120 (the V1 path's `CSA2FlashInfer`): every query's window rows and its selections mapped through the

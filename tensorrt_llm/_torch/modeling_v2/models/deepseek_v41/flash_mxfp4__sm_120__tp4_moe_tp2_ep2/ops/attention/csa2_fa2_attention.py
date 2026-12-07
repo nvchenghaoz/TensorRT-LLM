@@ -13,9 +13,10 @@ zero value). Every query reads its own rows: the SWA window (`swa_rows`, flat ro
 through the owner's GLOBAL page table into its packed main pool (as stock's `_map_global_slots`: -1 at or past the
 row's visible length or on an unmapped page).
 
-`csa2_fa2_context` (context chunks, eager): consecutive queries read largely the same rows (overlapping windows, one
-request's compressed prefix), so the bank is the step's distinct rows (`torch.unique`, a host sync) and the page
-indices point into it; a ~8k-row chunk then stages tens of MB instead of `n * 640` KB.
+`csa2_fa2_context` (context tiles of 1..64 rows, eager; larger tiles read the pools in place with FlashInfer's sparse
+prefill, `csa2_fi_sparse_prefill`): consecutive queries read largely the same rows (overlapping windows, one request's
+compressed prefix), so the bank is the step's distinct rows (`torch.unique`, a host sync) and the page indices point
+into it.
 
 `csa2_fa2_plan` (a setup helper, not an entry) builds the FlashInfer plan of one step geometry `(rows, heads,
 width, scale)` eagerly; the caller keeps it (a captured graph replays its buffers) and passes it to every call of
@@ -254,20 +255,20 @@ class Csa2Fa2Context(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
     CELLS = (
         Cell(
-            why="tp4 context (16 heads), window-only layer: a 700-row prompt from scratch",
-            spec=dict(reqs=((0, 700),), ratio=0),
+            why="tp4 context (16 heads), window-only layer: a 40-row prompt from scratch",
+            spec=dict(reqs=((0, 40),), ratio=0),
         ),
         Cell(
-            why="tp4 context, ratio 2: two requests, 300 history + 520 rows and a fresh 200",
-            spec=dict(reqs=((300, 520), (0, 200)), ratio=2),
+            why="tp4 context, ratio 2: two requests, 300 history + 30 rows and a fresh 20",
+            spec=dict(reqs=((300, 30), (0, 20)), ratio=2),
         ),
         Cell(
-            why="tp4 context, ratio 1: a 2048-row chunk after 32k positions (the ~34k-token prompt's last chunk)",
-            spec=dict(reqs=((32000, 2048),), ratio=1),
+            why="tp4 context, ratio 1: a 64-row tail chunk after 32k positions (the largest tile FA2 serves)",
+            spec=dict(reqs=((32000, 64),), ratio=1),
         ),
         Cell(
             why="tp4 context, ratio 1: bounded-replay floors (-1 window rows), an unmapped page, a row reading nothing",
-            spec=dict(reqs=((900, 100), (0, 30)), ratio=1, hole=True, empty=True),
+            spec=dict(reqs=((900, 30), (0, 20)), ratio=1, hole=True, empty=True),
         ),
     )
     note = """
