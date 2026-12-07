@@ -37,3 +37,35 @@ def _(
         x.new_empty((m, 6), dtype=torch.float32),
         x.new_empty((8, m, weight.shape[0]), dtype=torch.float32),  # the 8 K-slice partial planes
     )
+
+
+@torch.library.register_fake(f"{_NS}::csa2_mxfp8_low_m_gemm")
+def _(
+    x,
+    w,
+    wsf,
+    warps,
+    cluster_k,
+    row_tiles,
+    trigger_at_start,
+    pf_w=None,
+    pf_sf=None,
+    pf_pos=0,
+    pf_frac=256,
+):
+    return x.new_empty((x.shape[0], w.shape[0]))
+
+
+@torch.library.register_fake(f"{_NS}::csa2_qnorm_low_m_gemm")
+def _(x, w, wsf, norm_w, eps, warps, cluster_k, row_tiles, n_split):
+    m, n = x.shape[0], w.shape[0]
+    qr = x.new_empty((m, x.shape[1]))
+    if n_split:
+        return [qr, x.new_empty((m, n_split)), x.new_empty((m, n - n_split))]
+    return [qr, x.new_empty((m, n))]
+
+
+@torch.library.register_fake(f"{_NS}::csa2_lowm_wo_a")
+def _(o, positions, cos_sin, w, wsc, groups, head_dim, nope_dim, warps, cluster_k, row_tiles):
+    rank = w.numel() // o.shape[1]
+    return o.new_empty((o.shape[0], groups * rank))
