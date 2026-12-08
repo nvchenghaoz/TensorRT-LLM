@@ -79,6 +79,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -169,6 +170,7 @@ from .kernels.linear import mm_arms
 from .kernels.moe import czie_persist, shared_tp
 from .kernels.moe import czie_router as _czie_router
 from .ops.comm.ipc_comm import IPC_MAX_ROWS, ipc_allreduce, ipc_workspace
+from .ops.comm.lamport_allreduce import LAMPORT_MAX_ROWS, lamport_allreduce
 from .ops.gemm.fp8_splitk import raw_block_scales
 from .ops.gemm.mxfp8_linear import ARM_MAX_ROWS, mxfp8_linear, mxfp8_weight_scales
 from .ops.gemm.mxfp8_ws_linear import mxfp8_ws_linear
@@ -218,6 +220,12 @@ _PAGED_MAX_ROWS = 4096
 # wider steps take the engine's all-reduce and the generic boundary.
 _SPLIT_MAX_ROWS = SPLIT_MAX_ROWS  # 8
 _DECODE_MAX_ROWS = IPC_MAX_ROWS  # 128
+# Steps of at most `_LAMPORT_MAX_ROWS` rows reduce each sub-layer's partial with the engine's one-shot Lamport
+# all-reduce (`ops/comm/lamport_allreduce`, the old SM120 stack's `ops/comm/lamport`); the peer-memory wire serves
+# the rest of the decode range. Its PDL dependents launch early (`early`) after the MoE output's at every such
+# step and after the attention output's up to `_ATTN_EARLY_MAX_ROWS` rows (the old stack's tuned range).
+_LAMPORT_MAX_ROWS = LAMPORT_MAX_ROWS  # 8
+_ATTN_EARLY_MAX_ROWS = 4
 # Prefill steps of `_PIPE_MIN_ROWS.._PIPE_MAX_ROWS` rows pipeline each sub-layer's all-reduce with the next boundary in
 # row chunks of about `_PIPE_CHUNK_ROWS` (`_Layer._boundary_pipelined`; the old SM120 stack's `ops/mhc/ar_pipeline`):
 # 1024-row chunks leave SMs for the all-reduce beside the boundary kernels (2048-row chunks fill every SM and the two
@@ -828,6 +836,9 @@ class _Layer(nn.Module):
         self.allreduce = engine_allreduce_create(
             self.mapping, model_config.allreduce_strategy, torch.bfloat16
         )
+        self.allreduce_oneshot = engine_allreduce_create(
+            self.mapping, AllReduceStrategy.ONESHOT, torch.bfloat16
+        )
         # The decode boundaries' coefficient half runs on this stream beside the sub-layer (`_coefficients`).
         self._coeff_stream = (aux_stream_dict or {}).get(AuxStreamType.MhcCoefficients)
         self._hc_events = {w: (torch.cuda.Event(), torch.cuda.Event()) for w in ("attn", "ffn")}
@@ -848,10 +859,14 @@ class _Layer(nn.Module):
             w: hc_mixes_weight(getattr(self, f"hc_{w}_fn")) for w in ("attn", "ffn")
         }
 
-    def _reduce(self, x: torch.Tensor):
-        """The tensor-parallel sum of a sub-layer's bf16 partial: up to `_DECODE_MAX_ROWS` rows over the peer-memory
-        BF16 wire (one-shot below 8 rows, two-shot from 8), wider steps by the engine's all-reduce."""
-        if x.shape[0] <= _DECODE_MAX_ROWS:
+    def _reduce(self, x: torch.Tensor, early_max_rows: int = _LAMPORT_MAX_ROWS):
+        """The tensor-parallel sum of a sub-layer's bf16 partial: at most `_LAMPORT_MAX_ROWS` rows by the engine's
+        one-shot Lamport all-reduce (its PDL dependents released early up to `early_max_rows` rows), up to
+        `_DECODE_MAX_ROWS` rows over the peer-memory BF16 wire, wider steps by the engine's all-reduce."""
+        n = x.shape[0]
+        if 0 < n <= _LAMPORT_MAX_ROWS:
+            return lamport_allreduce(self.allreduce_oneshot, x, n <= early_max_rows)
+        if n <= _DECODE_MAX_ROWS:
             return ipc_allreduce(self.ipc, x, self.pdl)
         return engine_allreduce(self.allreduce, x)
 
@@ -1118,7 +1133,7 @@ class _Layer(nn.Module):
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
             )
         else:
-            x_attn = self._reduce(x_attn)  # summed over the group
+            x_attn = self._reduce(x_attn, _ATTN_EARLY_MAX_ROWS)  # summed over the group
             if (
                 a_ready is not None
             ):  # the attention boundary's coefficient half, computed beside the attention
