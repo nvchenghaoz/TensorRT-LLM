@@ -40,11 +40,11 @@ fc2 (`ops/comm/moe_allreduce`, the SM120 MoE kernel team's) with the shared expe
 the sub-layer hands back the reduced sum. Above 128 rows: the CUTLASS W4A8 MoE and the SM120 FP8 block-scale shared
 expert, a partial sum for the layer's all-reduce.
 
-Decode sizes, by the step's token count against constants (no capture-state choice: an eager step of a size runs the
-ops its CUDA graph runs). Up to 128 rows the attention's partial sums are reduced over this target's peer-memory BF16
-wire (`ops/comm/ipc_comm`: one-shot below 8 rows, two-shot from 8; csrc/ipcComm*, set up collectively at load), the
-MoE's inside the sub-layer (above), each
-deferred Hyper-Connections boundary runs its post update, collapse and RMSNorm in one launch on the model stream
+Decode sizes, by the step's token count against constants (no capture-state choice: an eager step of a size runs the ops
+its CUDA graph runs). Up to 128 rows the attention's partial sums are reduced by the engine's one-shot Lamport
+all-reduce (1..8 rows) or over this target's peer-memory BF16 wire (`ops/comm/ipc_comm`: one-shot below 8 rows, two-shot
+from 8; csrc/ipcComm*, set up collectively at load), the MoE's inside the sub-layer (above), each deferred
+Hyper-Connections boundary runs its post update, collapse and RMSNorm in one launch on the model stream
 (`hc_lagged_layer_input` at 1..8 rows with the generic coefficient half beside it, `hc_post_norm` / `hc_pre_norm` with
 `hc_mixes_split` beside it at 9..128; `ops/residual`) and the stream closes in one launch (`hc_post_collapse`), and a
 generation step's indexers select tensor-parallel from the paged index keys (`csa2_indexer_splitkey` at 1..8 rows,
@@ -81,6 +81,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -170,6 +171,7 @@ from . import weights as _weights
 from .attention import StepCtx, _Attention, tp_index_fits
 from .kernels.linear import mm_arms
 from .ops.comm.ipc_comm import IPC_MAX_ROWS, ipc_allreduce, ipc_workspace
+from .ops.comm.lamport_allreduce import LAMPORT_MAX_ROWS, lamport_allreduce
 from .ops.comm.moe_allreduce import MoeAllreduceWorkspace, moe_allreduce
 from .ops.gemm.fp8_splitk import raw_block_scales
 from .ops.gemm.mxfp8_linear import ARM_MAX_ROWS, mxfp8_linear, mxfp8_weight_scales
@@ -212,6 +214,12 @@ _PAGED_MAX_ROWS = 4096
 # wider steps take the engine's all-reduce and the generic boundary.
 _SPLIT_MAX_ROWS = SPLIT_MAX_ROWS  # 8
 _DECODE_MAX_ROWS = IPC_MAX_ROWS  # 128
+# Steps of at most `_LAMPORT_MAX_ROWS` rows reduce the attention's partial with the engine's one-shot Lamport
+# all-reduce (`ops/comm/lamport_allreduce`, the old SM120 stack's `ops/comm/lamport`); the peer-memory wire serves
+# the rest of the decode range. Its PDL dependents launch early (`early`) up to `_ATTN_EARLY_MAX_ROWS` rows (the old
+# stack's tuned range). The MoE's partial is reduced inside the sub-layer at 1..`_MOE_DECODE_MAX` rows.
+_LAMPORT_MAX_ROWS = LAMPORT_MAX_ROWS  # 8
+_ATTN_EARLY_MAX_ROWS = 4
 # Prefill steps of `_PIPE_MIN_ROWS.._PIPE_MAX_ROWS` rows pipeline each sub-layer's all-reduce with the next boundary in
 # row chunks of about `_PIPE_CHUNK_ROWS` (`_Layer._boundary_pipelined`; the old SM120 stack's `ops/mhc/ar_pipeline`):
 # 1024-row chunks leave SMs for the all-reduce beside the boundary kernels (2048-row chunks fill every SM and the two
@@ -741,6 +749,9 @@ class _Layer(nn.Module):
         self.allreduce = engine_allreduce_create(
             self.mapping, model_config.allreduce_strategy, torch.bfloat16
         )
+        self.allreduce_oneshot = engine_allreduce_create(
+            self.mapping, AllReduceStrategy.ONESHOT, torch.bfloat16
+        )
         # The decode boundaries' coefficient half runs on this stream beside the sub-layer (`_coefficients`).
         self._coeff_stream = (aux_stream_dict or {}).get(AuxStreamType.MhcCoefficients)
         self._hc_events = {w: (torch.cuda.Event(), torch.cuda.Event()) for w in ("attn", "ffn")}
@@ -760,10 +771,14 @@ class _Layer(nn.Module):
             w: hc_mixes_weight(getattr(self, f"hc_{w}_fn")) for w in ("attn", "ffn")
         }
 
-    def _reduce(self, x: torch.Tensor):
-        """The tensor-parallel sum of a sub-layer's bf16 partial: up to `_DECODE_MAX_ROWS` rows over the peer-memory
-        BF16 wire (one-shot below 8 rows, two-shot from 8), wider steps by the engine's all-reduce."""
-        if x.shape[0] <= _DECODE_MAX_ROWS:
+    def _reduce(self, x: torch.Tensor, early_max_rows: int = _LAMPORT_MAX_ROWS):
+        """The tensor-parallel sum of a sub-layer's bf16 partial: at most `_LAMPORT_MAX_ROWS` rows by the engine's
+        one-shot Lamport all-reduce (its PDL dependents released early up to `early_max_rows` rows), up to
+        `_DECODE_MAX_ROWS` rows over the peer-memory BF16 wire, wider steps by the engine's all-reduce."""
+        n = x.shape[0]
+        if 0 < n <= _LAMPORT_MAX_ROWS:
+            return lamport_allreduce(self.allreduce_oneshot, x, n <= early_max_rows)
+        if n <= _DECODE_MAX_ROWS:
             return ipc_allreduce(self.ipc, x, self.pdl)
         return engine_allreduce(self.allreduce, x)
 
@@ -1030,7 +1045,7 @@ class _Layer(nn.Module):
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
             )
         else:
-            x_attn = self._reduce(x_attn)  # summed over the group
+            x_attn = self._reduce(x_attn, _ATTN_EARLY_MAX_ROWS)  # summed over the group
             if (
                 a_ready is not None
             ):  # the attention boundary's coefficient half, computed beside the attention
