@@ -43,6 +43,10 @@ MIDM_TABLE: dict[tuple, tuple] = {
     (512, 5120): ("cudnn", (0, ())),  # wkv
     (8192, 1280): ("cudnn", -1),  # wq_b (rank rows)
     (5120, 2048): ("cutlass", 2),  # wo_b (rank cols)
+    # The Engram WKV shard (this rank's 6400 of 25600 columns at tp4), cold L2, us at M = 1 / 8 / 64 / 128: CUTLASS -1
+    # (mm_mxfp8's untuned default) 177 / 155 / 76 / 77, tactic 1 55 / 56 / 58 / 71, tactic 3 60 / 60 / 63 / 63; below
+    # 128 rows tactic 1 (MIDM_OTHER_DEFAULT). Every tactic's output is bitwise the default's.
+    (6400, 6144): ("cutlass", 3),
 }
 # other M (eager mixed steps): CUTLASS with the M = 64 column's fastest tactic (job 1978; its default -1 is up to 3x
 # slower there, job 2014)
@@ -235,3 +239,15 @@ def mm(
     wsp = torch.empty(ws_bytes, device=xq.device, dtype=torch.uint8) if ws_bytes else shared_ws
     runner.forward([xq, w8.t(), xs, ws, torch.bfloat16, out, wsp], tactic=tactic)
     return out
+
+
+def prime(w8: torch.Tensor, ws: torch.Tensor, max_rows: int) -> None:
+    """At load (eager, outside any capture): resolve the arm of every row count 1..max_rows against this weight, so a
+    decode graph captured later at any of them runs its arm (a signature first seen in a capture runs the untuned
+    `trtllm::flashinfer_mm_mxfp8` there)."""
+    k = w8.shape[1]
+    for m in range(1, max_rows + 1):
+        xq, xs = torch.ops.trtllm.mxfp8_quantize(
+            torch.zeros(m, k, device=w8.device, dtype=torch.bfloat16), True
+        )
+        mm(xq, xs, w8, ws)

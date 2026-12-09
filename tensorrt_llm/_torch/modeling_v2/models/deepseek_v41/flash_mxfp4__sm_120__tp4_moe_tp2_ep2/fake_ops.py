@@ -99,3 +99,13 @@ def _(
     body_trigger_entry,
 ):
     return None
+
+
+@torch.library.register_fake(f"{_NS}::ipc_sum_bf16")
+def _(id, x, out, mode, pdl=False, trigger_early=False):
+    return None
+
+
+@torch.library.register_fake(f"{_NS}::ipc_all_gather_bytes")
+def _(id, x, out, pdl=False, trigger_early=False):
+    return None

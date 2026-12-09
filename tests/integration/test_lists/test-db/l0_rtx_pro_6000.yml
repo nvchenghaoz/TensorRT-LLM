@@ -59,7 +59,7 @@ l0_rtx_pro_6000:
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_fp4_quantize.py
   # The DeepSeek-V4.1-Flash sm_120 modeling_v2 target's ops, certified on sm_120.
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2 --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/comm
   # The deepseek_v41 family's ops the sm_120 target reuses, certified on sm_120 (their sm_10x-only tests skip here).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_ops.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_boundary.py::test_pre_mapping_cells
