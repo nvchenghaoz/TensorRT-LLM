@@ -46,3 +46,56 @@ def _(
     zero_buf,
 ):
     return _router_outputs(x, weight)
+
+
+@torch.library.register_fake(f"{_NS}::csa2_mxfp8_low_m_gemm")
+def _(
+    x,
+    w,
+    wsf,
+    warps,
+    cluster_k,
+    row_tiles,
+    trigger_at_start,
+    pf_w=None,
+    pf_sf=None,
+    pf_pos=0,
+    pf_frac=256,
+):
+    return x.new_empty((x.shape[0], w.shape[0]))
+
+
+@torch.library.register_fake(f"{_NS}::csa2_qnorm_low_m_gemm")
+def _(x, w, wsf, norm_w, eps, warps, cluster_k, row_tiles, n_split):
+    m, n = x.shape[0], w.shape[0]
+    qr = x.new_empty((m, x.shape[1]))
+    if n_split:
+        return [qr, x.new_empty((m, n_split)), x.new_empty((m, n - n_split))]
+    return [qr, x.new_empty((m, n))]
+
+
+@torch.library.register_fake(f"{_NS}::csa2_lowm_wo_a")
+def _(o, positions, cos_sin, w, wsc, groups, head_dim, nope_dim, warps, cluster_k, row_tiles):
+    rank = w.numel() // o.shape[1]
+    return o.new_empty((o.shape[0], groups * rank))
+
+
+@torch.library.register_fake(f"{_NS}::cake_sparse_mla_dsv41_mixed_decode")
+def _(
+    q,
+    kv_cache,
+    indices,
+    extra_kv_cache,
+    extra_indices,
+    attn_sink,
+    output,
+    out_lse,
+    mid_out,
+    mid_lse,
+    decode_body,
+    chunks_per_block,
+    sm_scale,
+    merge_trigger_first,
+    body_trigger_entry,
+):
+    return None
