@@ -192,10 +192,15 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         tokenizer: Tokenizer to use, or None to load it from the checkpoint.
         trust_remote_code: Whether tokenizer loading may execute checkpoint code.
         prompt_token_cache_config: Node-shared token ids of earlier turns' prompts.
+        enable_tokenization_cache: Splice cached token ids of earlier prompts
+            that share a prefix with a text prompt (see
+            ``tensorrt_llm.inputs.prefix_token_cache``), for prompts the
+            node-shared turn cache does not serve.
     """
 
     supports_token_id_mm_expansion = True
     supports_prompt_token_cache = True
+    supports_tokenization_cache = True
     runs_without_gpu = True
 
     def __init__(
@@ -205,6 +210,7 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         tokenizer: PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         prompt_token_cache_config: Optional["PromptTokenCacheConfig"] = None,
+        enable_tokenization_cache: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(model_path, config, tokenizer, trust_remote_code, **kwargs)
@@ -260,6 +266,20 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                 f"Tokenizer image placeholder ID {placeholder_id} does not match "
                 f"config.image_token_id {self._image_token_id}"
             )
+        # The prefix token cache tokenizes without special tokens on the HF fast
+        # tokenizer itself (``is_fast`` and offset mappings), not the
+        # TransformersTokenizer wrapper, so it serves add_special_tokens=True
+        # (the /v1/completions default) only for a tokenizer that adds none;
+        # this checkpoint's BOS is part of the prompt text.
+        self._cache_adds_no_special_tokens = False
+        if enable_tokenization_cache:
+            try:
+                self._cache_adds_no_special_tokens = hf_tokenizer.num_special_tokens_to_add() == 0
+            except Exception:  # noqa: BLE001 - unknown affixes: no cache
+                self._cache_adds_no_special_tokens = False
+        self._init_tokenization_cache(
+            enable_tokenization_cache and self._cache_adds_no_special_tokens, hf_tokenizer
+        )
 
     @property
     def config(self) -> PretrainedConfig:
@@ -458,9 +478,15 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         ):
             token_ids = self._turn_prefix_cache.encode(inputs["prompt"])
         else:
-            token_ids = self.tokenizer.encode(
-                inputs["prompt"], add_special_tokens=add_special_tokens
+            token_ids = self._encode_with_tokenization_cache(
+                inputs["prompt"],
+                sampling_params,
+                adds_no_special_tokens=self._cache_adds_no_special_tokens,
             )
+            if token_ids is None:
+                token_ids = self.tokenizer.encode(
+                    inputs["prompt"], add_special_tokens=add_special_tokens
+                )
         return self._process_prompt(token_ids, inputs)
 
     def _process_prompt(
