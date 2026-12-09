@@ -17,15 +17,15 @@ the routed experts two ways by expert (192 per rank) and two ways by intermediat
 by intermediate width, and each rank adds its routed and shared partial sums before the sub-layer's one all-reduce.
 
 Composition. Attention (`attention.py`), the experts, the Hyper-Connection mixes and the engram gate are built from
-entries: the family's own (`models/deepseek_v41/ops/{attention,residual,moe,engram,embedding,comm}`: the CSA2 row
-store, slots, compressor and RoPE, `hc_post_mapping` / `hc_pre_mapping`, `dsv4_router_logits`,
-`engram_gate_fused`, `engram_lookback_hash`), this target's (`ops/`: `mxfp8_linear`, `csa2_fa2_decode` /
-`csa2_fa2_context`, `csa2_indexer_sm120`, `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`, the
-family's `engram_ll_allgather`) and the shared catalog's (`norm/flashinfer_rmsnorm`, `quantization/mxfp8_quantize`),
-with the engine's `CSA2CacheManager` as the allocator of the cache pools. This file owns the trunk: the HC loop, the
-engram branch (hash, table lookup), weight routing and the registration shell. Not an entry: the engram n-gram hash
-and table lookup, the token embedding, the engine's all-reduce and all-gather, and the inherited `DecoderModel` shells
-(lm_head, logits gather).
+entries: the family's own (`models/deepseek_v41/ops/{attention,residual,moe,engram,embedding,comm}`: the CSA2 row store,
+slots, compressor, RoPE and `csa2_q_norm`, `hc_post_mapping` / `hc_pre_mapping`, `dsv4_router_logits`,
+`engram_gate_fused`, `engram_lookback_hash`, `engram_ll_allgather` / `engram_ll_allgather_pair`), this target's (`ops/`:
+`mxfp8_linear`, `csa2_fa2_decode` / `csa2_fa2_context`, `csa2_indexer_sm120`, `dsv4_gate_route`,
+`cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`) and the shared catalog's (`norm/flashinfer_rmsnorm`,
+`quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the cache pools. This file owns
+the trunk: the HC loop, the engram branch (hash, table lookup), weight routing and the registration shell. Not an entry:
+the engram n-gram hash and table lookup, the token embedding, the engine's all-reduce and all-gather, and the inherited
+`DecoderModel` shells (lm_head, logits gather).
 
 Two execution paths, chosen per step by `ModelingV2Core._select_target`: `DecodeTarget` (generation-only steps of
 at most `_PAGED_MAX_ROWS` rows with equal request lengths: the indexer reads lengths on the device, so the step is
@@ -92,6 +92,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_gate_
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_history_slots import (
     EngramHistorySlots,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather import (
+    engram_ll_allgather,
+    ll_allgather_takes,
+    ll_allgather_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_allgather_pair import (
+    ENGRAM_SIDE_MAX_PROGRAMS,
+    engram_ll_allgather_pair,
+    ll_allgather_pair_takes,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_lookback_hash import (
     MAX_ROWS as ENGRAM_HASH_MAX_ROWS,
 )
@@ -129,16 +139,6 @@ from ..loaders import load_head
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
 from .attention import StepCtx, _Attention
-from .ops.engram.engram_ll_allgather import (
-    engram_ll_allgather,
-    ll_allgather_takes,
-    ll_allgather_workspace,
-)
-from .ops.engram.engram_ll_allgather_pair import (
-    ENGRAM_SIDE_MAX_PROGRAMS,
-    engram_ll_allgather_pair,
-    ll_allgather_pair_takes,
-)
 from .ops.gemm.mxfp8_linear import mxfp8_linear, mxfp8_weight_scales
 from .ops.moe.cutlass_w4a8_mxfp4_moe import cutlass_w4a8_mxfp4_moe
 from .ops.moe.dsv4_gate_route import dsv4_gate_route

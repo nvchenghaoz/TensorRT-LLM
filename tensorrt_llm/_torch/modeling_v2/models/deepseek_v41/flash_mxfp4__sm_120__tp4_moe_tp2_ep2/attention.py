@@ -31,6 +31,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_comp
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_packed import (
     csa2_indexer_plan,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
+    csa2_q_norm,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
     csa2_rope_inplace,
     csa2_stock_rope_table,
@@ -50,7 +53,6 @@ from .ops.attention.csa2_fa2_attention import (
     csa2_fa2_workspace,
 )
 from .ops.attention.csa2_indexer_sm120 import csa2_indexer_decode_plan, csa2_indexer_sm120
-from .ops.attention.csa2_q_norm import csa2_q_norm
 from .ops.gemm.mxfp8_linear import mxfp8_linear, mxfp8_weight_scales
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.

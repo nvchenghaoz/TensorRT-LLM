@@ -17,21 +17,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.mxe4m3_mxe2m1_block_scale_moe_r
     quantize_mxfp8,
 )
 
+from ..gemm.mxfp8_linear import unswizzle_sf
+
 SF_VEC = 32  # MX block: one UE8M0 scale per 32 elements along K
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 # DeepSeek-V4.1-Flash at tp4 with moe tp2 x ep2: hidden 5120, 384 experts (192 per EP rank), top-6, the intermediate
 # 2304 split in two (1152 per rank), SwiGLU limit 10.
 _GEOMETRY = dict(hidden=5120, inter=1152, experts=384, local=192, top_k=6, limit=10.0, tp_size=2)
-
-
-def unswizzle_sf(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
-    """The 128x4-swizzled scale bytes of a `[rows, cols]` scale matrix (`torch.ops.trtllm.block_scale_interleave`'s
-    layout: `[rows/128, cols/4, 32, 4, 4]` over (row tile, column tile, row % 32, (row % 128) / 32, column % 4), rows
-    padded to 128 and columns to 4) -> the row-major `[rows, cols]` uint8 matrix. Plain torch."""
-    rp, cp = -(-rows // 128) * 128, -(-cols // 4) * 4
-    atoms = sf.reshape(-1)[: rp * cp].view(rp // 128, cp // 4, 32, 4, 4).permute(0, 3, 2, 1, 4)
-    return atoms.reshape(rp, cp)[:rows, :cols]
 
 
 def dequant_mxfp4_prepared(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:

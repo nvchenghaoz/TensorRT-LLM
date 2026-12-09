@@ -36,20 +36,14 @@ def mxfp8_weight_scales(scale: torch.Tensor) -> torch.Tensor:
     return out.view(scale.shape[0], -1) if scale.dim() == 3 else out
 
 
-def _unswizzle(swizzled: torch.Tensor, n: int, kb: int) -> torch.Tensor:
-    """The inverse of `mxfp8_weight_scales` for one weight: `[pad128(n) * pad4(kb)]` -> `[n, kb]` uint8 (plain torch,
-    the 128x4 index rule of `catalog.quantization.mxfp8_quantize`)."""
-    cols = -(-kb // 4) * 4
-    r = torch.arange(n, device=swizzled.device).view(-1, 1)
-    c = torch.arange(kb, device=swizzled.device).view(1, -1)
-    index = (
-        (c % 4)
-        + (c // 4) * (4 * 128)
-        + (r % 32) * 16
-        + ((r % 128) // 32) * 4
-        + (r // 128) * (128 * cols)
-    )
-    return swizzled.reshape(-1)[index]
+def unswizzle_sf(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """The inverse of `mxfp8_weight_scales` for one matrix: the 128x4-swizzled scale bytes of a `[rows, cols]` scale
+    matrix (`torch.ops.trtllm.block_scale_interleave`'s layout: `[rows/128, cols/4, 32, 4, 4]` over (row tile, column
+    tile, row % 32, (row % 128) / 32, column % 4), rows padded to 128 and columns to 4) -> the row-major `[rows, cols]`
+    matrix. Plain torch; the references of this target's MXFP8 / MXFP4 ops read their swizzled scales through it."""
+    rp, cp = -(-rows // 128) * 128, -(-cols // 4) * 4
+    atoms = sf.reshape(-1)[: rp * cp].reshape(rp // 128, cp // 4, 32, 4, 4).permute(0, 3, 2, 1, 4)
+    return atoms.reshape(rp, cp)[:rows, :cols]
 
 
 class Mxfp8Linear(OpWrapper):
@@ -164,7 +158,7 @@ class Mxfp8Linear(OpWrapper):
             a = data.float() * torch.exp2(sb.float() - 127).view(m, k // _BLOCK).repeat_interleave(
                 _BLOCK, 1
             )
-            ws = _unswizzle(scales[i], n, k // _BLOCK)
+            ws = unswizzle_sf(scales[i], n, k // _BLOCK)
             w = weights[i].float() * torch.exp2(ws.float() - 127).repeat_interleave(_BLOCK, 1)
             with true_fp32_matmul():
                 out.append(a @ w.t())
