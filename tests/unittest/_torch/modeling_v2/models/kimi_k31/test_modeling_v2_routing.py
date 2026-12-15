@@ -47,6 +47,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MoeConfig,
     MoeLoadBalancerConfig,
+    MoeWarmupPlacementConfig,
     RocketSparseAttentionConfig,
     TorchCompileConfig,
     TorchLlmArgs,
@@ -129,8 +130,56 @@ def _dflash2(
     return config
 
 
+def _dspark(max_draft_len=5, changes=None, layer=None, **top) -> DSparkDecodingConfig:
+    """One-engine DSpark over a drafter directory holding the speculators-format config.json of a
+    GQA drafter with a causal 2048-token sliding window (``layer`` backbone entries and ``top``
+    top-level entries on top; a None value drops the entry). The config reads the checkpoint as
+    argument validation does (the mask token and the Markov rank); ``changes`` are config fields set
+    after that."""
+    path = tempfile.mkdtemp(prefix="k31_dspark_")
+    backbone = dict(
+        model_type="qwen3",
+        hidden_size=7168,
+        intermediate_size=14336,
+        num_hidden_layers=5,
+        num_attention_heads=96,
+        num_key_value_heads=16,
+        head_dim=64,
+        vocab_size=163840,
+        rms_norm_eps=1e-5,
+        attention_bias=False,
+        rope_parameters=dict(rope_theta=10000.0, rope_type="default"),
+        sliding_window=2048,
+        use_sliding_window=True,
+        layer_types=["sliding_attention"] * 5,
+    )
+    backbone.update(layer or {})
+    draft = dict(
+        architectures=["DSparkDraftModel"],
+        speculators_model_type="dspark",
+        transformer_layer_config=backbone,
+        aux_hidden_state_layer_ids=[2, 4, 6],
+        block_size=7,
+        markov_rank=512,
+        markov_head_type="vanilla",
+        enable_confidence_head=True,
+        confidence_head_with_markov=True,
+        mask_token_id=163839,
+        sliding_window_non_causal=False,
+        dtype="bfloat16",
+    )
+    draft.update(top)
+    with open(os.path.join(path, "config.json"), "w") as f:
+        json.dump({key: value for key, value in draft.items() if value is not None}, f)
+    config = DSparkDecodingConfig(max_draft_len=max_draft_len, speculative_model=path)
+    config.resolve_draft_config_fields()
+    for field, value in (changes or {}).items():
+        setattr(config, field, value)
+    return config
+
+
 _DFLASH2 = _dflash2()
-_DSPARK = DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+_DSPARK = _dspark()
 
 # --- Moonshot's MXFP4 checkpoint: the general target and the sm_103 perf targets ---
 
@@ -148,13 +197,14 @@ def _dep(size: int) -> dict:
     return dict(world_size=size, tp_size=size, enable_attention_dp=True)
 
 
-def _helix(cp: int) -> dict:
+def _helix(cp: int, tp: int = 1) -> dict:
+    """Helix TP ``tp`` x CP ``cp``, the experts EP-only over the tp x cp ranks."""
     return dict(
-        world_size=cp,
-        tp_size=1,
+        world_size=tp * cp,
+        tp_size=tp,
         cp_size=cp,
         cp_config={"cp_type": "HELIX"},
-        moe_ep_size=cp,
+        moe_ep_size=tp * cp,
         moe_tp_size=1,
     )
 
@@ -473,7 +523,6 @@ _NEAR_MISSES = {
         dict(kv=dict(mamba_ssm_cache_dtype="bfloat16")),
         "KDA recurrent state in FP32",
     ),
-    "dspark": (dict(config_kwargs=dict(spec_config=_DSPARK)), "DSPARK"),
     "dflash1-drafter": (
         dict(
             config_kwargs=dict(
@@ -613,6 +662,14 @@ _LOAD_TIME_REFUSALS = {
         ),
         "its 36 attention heads over the 8 Helix ranks",
     ),
+    # The DFlash2 drafter shards its one latent over every rank: the target's CP groups at TP 1 only.
+    "dflash2-helix-tp2xcp4": (
+        dict(
+            config_kwargs=dict(mapping=_helix(4, tp=2), spec_config=_DFLASH2),
+            kv=dict(enable_block_reuse=False),
+        ),
+        "run Helix with DFlash2 at tp_size 1, or draft with DSpark",
+    ),
     "context-server-without-transceiver": (
         dict(env=dict(TRTLLM_DISAGG_ROLE="context"), config_kwargs=dict(spec_config=_DFLASH2)),
         "without cache_transceiver_config",
@@ -676,14 +733,14 @@ def test_k31_refuses_what_the_mxfp4_targets_refuse_at_load(monkeypatch, case, mo
         modeling_v2_resolve(config, _llm_args(mode, **args))
 
 
-def _mapping(tp, adp=False, moe=None, pp=1, cp=1):
+def _mapping(tp, adp=False, moe=None, pp=1, cp=1, helix=False):
     """A Mapping stand-in: the routing reads only these fields."""
     moe_tp, moe_ep = moe if moe is not None else (None, None)
     return types.SimpleNamespace(
         tp_size=tp,
         pp_size=pp,
         cp_size=cp,
-        has_cp_helix=lambda: False,
+        has_cp_helix=lambda: helix and cp > 1,
         enable_attention_dp=adp,
         moe_tp_ep_user_specified=moe is not None,
         moe_tp_size=moe_tp,
@@ -696,10 +753,31 @@ def _mapping(tp, adp=False, moe=None, pp=1, cp=1):
     [
         (_mapping(8, moe=(2, 2)), "must equal tp_size", False),
         (_mapping(16, adp=True, moe=(1, 16)), None, False),
-        (_mapping(8, cp=2), "Helix requires TP1", False),
+        (_mapping(8, cp=2), "context parallelism is Helix", False),
+        (_mapping(4, adp=True, cp=2, helix=True), "context parallelism is Helix", False),
+        (_mapping(1, cp=8, helix=True), None, False),
+        (_mapping(2, cp=4, helix=True), None, False),
+        (_mapping(4, cp=2, helix=True), None, False),
+        (_mapping(2, cp=4, helix=True, moe=(2, 4)), None, False),
+        (_mapping(2, cp=4, helix=True, moe=(2, 2)), "must equal tp_size 8", False),
+        (_mapping(3, cp=2, helix=True), "Helix TP 3 x CP 2", False),
+        (_mapping(8, cp=8, helix=True), "Helix TP 8 x CP 8", False),
         (_mapping(3, moe=(1, 3)), "must divide the 896", True),
     ],
-    ids=["moe-split-product", "dep16-ep16", "cp2", "moe-ep-3"],
+    ids=[
+        "moe-split-product",
+        "dep16-ep16",
+        "cp2-not-helix",
+        "helix-attention-dp",
+        "helix-tp1xcp8",
+        "helix-tp2xcp4",
+        "helix-tp4xcp2",
+        "helix-tp2xcp4-moetp2ep4",
+        "helix-moe-split-product",
+        "helix-tp3xcp2",
+        "helix-tp8xcp8",
+        "moe-ep-3",
+    ],
 )
 def test_k31_mapping_rules(monkeypatch, mapping, missed, widened):
     """MoE split and divisibility rules no Mapping built from LLM arguments reaches. Every admitted
@@ -731,6 +809,277 @@ def test_routing_rejects_unsupported_execution_settings(setting, options):
         modeling_v2_resolve(config, _llm_args(**options))
 
 
+# DSpark runs on the general target in every layout, the sm_103 perf layouts included (the perf targets draft with
+# DFlash2): (``_deployment`` changes).
+_DSPARK_ADMITTED = {
+    "tep8": dict(config_kwargs=dict(spec_config=_DSPARK)),
+    "tep16-moetp4ep4": dict(
+        config_kwargs=dict(mapping=_LAYOUTS["tep16-moetp4ep4"], spec_config=_DSPARK)
+    ),
+    "dep16": dict(config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK)),
+    "sm107-tep8": dict(capability=(10, 7), config_kwargs=dict(spec_config=_DSPARK)),
+    "disagg-generation": dict(
+        config_kwargs=dict(spec_config=_DSPARK), cache_transceiver_config=_DISAGG
+    ),
+    "disagg-context": dict(
+        env=dict(TRTLLM_DISAGG_ROLE="context"),
+        config_kwargs=dict(spec_config=_DSPARK),
+        cache_transceiver_config=_DISAGG,
+    ),
+    "disagg-helix8-generation": dict(
+        config_kwargs=dict(mapping=_helix(8), spec_config=_DSPARK),
+        kv=dict(enable_block_reuse=False),
+        cache_transceiver_config=_DISAGG,
+    ),
+    # Helix TP x CP: the drafter's query and KV heads split over the TP ranks, its pages over each CP group.
+    **{
+        f"disagg-helix-tp{tp}xcp{cp}-generation": dict(
+            config_kwargs=dict(mapping=_helix(cp, tp=tp), spec_config=_DSPARK),
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        )
+        for tp, cp in ((2, 2), (2, 4), (4, 2), (2, 8), (4, 4), (8, 2), (16, 2))
+    },
+    # A hub drafter before download: its config is checked once it is a local directory.
+    "drafter-not-local": dict(
+        config_kwargs=dict(
+            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=_DUMMY_MODEL)
+        )
+    ),
+    # An aggregated server drafted every block it verifies.
+    "aggregated-rejection-sampling": dict(
+        config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True)))
+    ),
+    # A drafter whose config names no mask token takes the arguments'.
+    "mask-token-from-the-arguments": dict(
+        config_kwargs=dict(
+            spec_config=_dspark(mask_token_id=None, changes=dict(mask_token_id=163839))
+        )
+    ),
+    # A context server's drafter builds no MLP, so its width need not split over the ranks.
+    "disagg-context-mlp-width": dict(
+        env=dict(TRTLLM_DISAGG_ROLE="context"),
+        config_kwargs=dict(spec_config=_dspark(layer=dict(intermediate_size=14340))),
+        cache_transceiver_config=_DISAGG,
+    ),
+}
+
+# The batch size of the DSpark cases: the context ring of the default 2048 is refused
+# (``test_k31_dspark_bounds_the_context_ring``).
+_DSPARK_BATCH = dict(max_batch_size=8)
+
+
+@pytest.mark.parametrize("changes", list(_DSPARK_ADMITTED.values()), ids=list(_DSPARK_ADMITTED))
+def test_k31_dspark_runs_on_the_general_target(monkeypatch, changes):
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+    assert _qualified(target) == _TARGET
+
+
+def test_k31_dspark_bounds_the_context_ring(monkeypatch):
+    """Outside Helix the worker keeps a ring of the drafter's window for every sequence slot, beside the KV
+    cache: 2080 rows of 5 layers' 4096-byte ``[K | V]`` rows here, 40.6 MiB a slot, within 16 GiB a rank."""
+    config, args = _deployment(monkeypatch, dict(config_kwargs=dict(spec_config=_DSPARK)))
+    with pytest.raises(
+        ValueError, match=re.escape("max_batch_size 2048 (the default; it is unset)")
+    ):
+        modeling_v2_resolve(config, _llm_args("require", **args))
+    with pytest.raises(ValueError, match=re.escape("set max_batch_size to at most 402")):
+        modeling_v2_resolve(config, _llm_args("require", max_batch_size=403, **args))
+    target = modeling_v2_resolve(config, _llm_args("require", max_batch_size=402, **args))
+    assert _qualified(target) == _TARGET
+    # Under Helix the context lives in the unified draft cache: no ring to bound.
+    config, args = _deployment(monkeypatch, _DSPARK_ADMITTED["disagg-helix8-generation"])
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require", **args))) == _TARGET
+
+
+def test_k31_dspark_builds_no_separate_draft_kv_cache():
+    """The model loader turns the separate draft KV cache off for a standalone DSpark drafter when the routed
+    target class declares that it keeps the drafter's context itself, as the Kimi K3.1 hooks do. It reads the
+    class, so no target and a target whose hooks are a property of its instances keep the flag, without an error."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+    from tensorrt_llm._torch.pyexecutor.model_loader import disable_unused_separate_draft_kv_cache
+
+    class DeclaresHooks:
+        runtime_hooks = K31_RUNTIME_HOOKS
+
+    class InstanceHooks:
+        @property
+        def runtime_hooks(self):
+            return K31_RUNTIME_HOOKS
+
+    def separate_cache_allowed(target) -> bool:
+        spec_config = _dspark()
+        config = _model_config(_k31_config(), spec_config=spec_config, **_TEP8)
+        disable_unused_separate_draft_kv_cache(replace(config, modeling_v2_target=target))
+        return spec_config._allow_separate_draft_kv_cache
+
+    assert not separate_cache_allowed(DeclaresHooks)
+    assert separate_cache_allowed(None)
+    assert separate_cache_allowed(InstanceHooks)
+
+
+# (``_deployment`` changes, what the NoTarget names).
+_DSPARK_REFUSED = {
+    "non-causal-window": (
+        dict(config_kwargs=dict(spec_config=_dspark(sliding_window_non_causal=True))),
+        "window attention is causal",
+    ),
+    "causality-not-stated": (
+        dict(config_kwargs=dict(spec_config=_dspark(sliding_window_non_causal=None))),
+        "window attention is causal",
+    ),
+    "full-attention-layers": (
+        dict(
+            config_kwargs=dict(spec_config=_dspark(layer=dict(layer_types=["full_attention"] * 5)))
+        ),
+        "one sliding window over all its layers",
+    ),
+    "attention-backend-trtllm": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(attention_backend="TRTLLM")))),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "confidence-scheduling": (
+        dict(
+            config_kwargs=dict(spec_config=_dspark(changes=dict(enable_confidence_scheduling=True)))
+        ),
+        "no DSpark confidence scheduling",
+    ),
+    "ancestral-draft-sampling": (
+        dict(
+            config_kwargs=dict(spec_config=_dspark(changes=dict(use_ancestral_draft_sampling=True)))
+        ),
+        "no use_ancestral_draft_sampling",
+    ),
+    "context-recompute-tail": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(context_recompute_tail=-1)))),
+        "context_recompute_tail -1",
+    ),
+    "draft-length-8": (
+        dict(config_kwargs=dict(spec_config=_dspark(8))),
+        "max_draft_len 8",
+    ),
+    "speculation-gate": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(acceptance_rate_threshold=0.3)))),
+        "speculation gate",
+    ),
+    # 16 KV heads do not split over 32 attention TP ranks.
+    "tep32-kv-heads": (
+        dict(
+            config_kwargs=dict(
+                mapping=dict(world_size=32, tp_size=32, moe_ep_size=8, moe_tp_size=4),
+                spec_config=_DSPARK,
+            )
+        ),
+        "16 KV heads over the 32 attention TP ranks",
+    ),
+    "query-heads-over-helix8": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_helix(8),
+                spec_config=_dspark(layer=dict(num_attention_heads=36, num_key_value_heads=6)),
+            ),
+        ),
+        "its 36 query heads over the 8 Helix ranks",
+    ),
+    # 96 query heads split over the 8 Helix ranks; 6 KV heads do not split over the 4 TP ranks.
+    "kv-heads-over-helix-tp4xcp2": (
+        dict(
+            config_kwargs=dict(
+                mapping=_helix(2, tp=4),
+                spec_config=_dspark(layer=dict(num_key_value_heads=6)),
+            ),
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "its 6 KV heads over the 4 TP ranks of the Helix layout",
+    ),
+    "context-server-without-transceiver": (
+        dict(env=dict(TRTLLM_DISAGG_ROLE="context"), config_kwargs=dict(spec_config=_DSPARK)),
+        "without cache_transceiver_config",
+    ),
+    "watermark": (
+        dict(config_kwargs=dict(spec_config=_DSPARK), watermark_config={"key": 1}),
+        "DSpark verification does not support watermark_config",
+    ),
+    # A generation request arrives with a block this server did not draft.
+    "disagg-rejection-sampling": (
+        dict(
+            config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True))),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
+    ),
+    # The Kimi K3.1 embedding has no row past its vocabulary for an unnamed mask token.
+    "no-mask-token": (
+        dict(config_kwargs=dict(spec_config=_dspark(mask_token_id=None))),
+        "names no mask token",
+    ),
+    # The drafter runs the Markov head its checkpoint ships (rank 512, vanilla).
+    "markov-rank-override": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(markov_rank=0)))),
+        "speculative_config.markov_rank 0",
+    ),
+    "markov-head-type-override": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(markov_head_type="gated")))),
+        "speculative_config.markov_head_type 'gated'",
+    ),
+    # 14340 is not a multiple of the 8 attention TP ranks the MLP is split over; 14336 is.
+    "mlp-width-over-tep8": (
+        dict(config_kwargs=dict(spec_config=_dspark(layer=dict(intermediate_size=14340)))),
+        "MLP width 14340 (intermediate_size) over the 8 ranks",
+    ),
+    "helix-max-concurrency": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_helix(8), spec_config=_dspark(changes=dict(max_concurrency=1))
+            ),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "no max_concurrency",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_DSPARK_REFUSED.values()), ids=list(_DSPARK_REFUSED))
+def test_k31_dspark_refusals_name_the_setting(monkeypatch, case):
+    changes, missed = case
+    config, args = _deployment(monkeypatch, changes)
+    with pytest.raises(ValueError, match=re.escape(missed)):
+        modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+
+
+def test_k31_dspark_drafter_config_refusals():
+    """What the general target reads off the drafter's own config: an MLA-shaped drafter, a backbone
+    other than Qwen3, attention biases, a RoPE other than the plain one and a Markov head other than
+    the vanilla one are refused."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dspark_config
+
+    raw = dspark_config.dspark_checkpoint_config(_DSPARK.speculative_model)
+    assert dspark_config.dspark_drafter_mismatch(raw) is None
+    assert dspark_config.dspark_sliding_window(raw) == 2048
+    backbone = raw["transformer_layer_config"]
+
+    def refusal(top=None, layer=None):
+        changed = dict(raw, **(top or {}))
+        changed["transformer_layer_config"] = dict(backbone, **(layer or {}))
+        return dspark_config.dspark_drafter_mismatch(changed)
+
+    assert "MLA-shaped" in refusal(layer=dict(kv_lora_rank=512, qk_rope_head_dim=64))
+    assert "Qwen3 backbone" in refusal(layer=dict(model_type="llama"))
+    assert "no bias" in refusal(layer=dict(attention_bias=True))
+    linear_rope = dict(rope_type="linear", rope_theta=10000.0, factor=2.0)
+    assert "rope_type 'linear'" in refusal(layer=dict(rope_parameters=linear_rope))
+    assert "vanilla Markov head" in refusal(top=dict(markov_head_type="rnn"))
+    assert "do not group" in refusal(layer=dict(num_key_value_heads=7))
+    # The window fields are read from the backbone, else from the top level.
+    flat = dict(backbone, **{k: v for k, v in raw.items() if k != "transformer_layer_config"})
+    flat.pop("speculators_model_type")
+    assert dspark_config.dspark_sliding_window(flat) == 2048
+
+
 @pytest.mark.parametrize("reject", [False, True])
 def test_dflash2_watermark_rejected(reject):
     spec = _dflash2(fields={"use_rejection_sampling": reject})
@@ -752,6 +1101,14 @@ def test_k31_helix_routes_with_managed_cache(kv):
         kv=kv,
     )
     config = _model_config(_k31_config(), spec_config=_DFLASH2, **_helix(8))
+    assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+
+
+@pytest.mark.parametrize("tp, cp", [(2, 4), (4, 2)], ids=["tp2xcp4", "tp4xcp2"])
+def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
+    """Helix with TP above 1 runs the general target: the heads split over the tp x cp ranks."""
+    config = _model_config(_k31_config(), **_helix(cp, tp=tp))
+    args = _llm_args(mode="require", kv={"enable_block_reuse": False})
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
 
 
@@ -1062,6 +1419,53 @@ _SPECIALIZED_REFUSALS = {
         dict(disaggregated=False),
         "helix8 serves a disaggregated generation server",
     ),
+    "tep8-load-balancer": (
+        "tep8-generation",
+        {},
+        dict(moe=dict(load_balancer=_STATIC_PLACEMENT)),
+        "tep8 has a static expert partition: no MoE load balancer",
+    ),
+    "dep16-online-load-balancer": (
+        "dep16-generation",
+        {},
+        dict(
+            moe=dict(load_balancer=MoeLoadBalancerConfig(num_slots=896, layer_updates_per_iter=1))
+        ),
+        "layer_updates_per_iter=1",
+    ),
+    "dep16-redundant-slots": (
+        "dep16-generation",
+        {},
+        dict(moe=dict(load_balancer=MoeLoadBalancerConfig(num_slots=1024))),
+        "num_slots=1024",
+    ),
+    "dep16-placement-without-a-layer": (
+        "dep16-context",
+        {},
+        dict(
+            moe=dict(
+                load_balancer=MoeLoadBalancerConfig(
+                    num_slots=896,
+                    initial_global_assignments={layer: list(range(896)) for layer in range(2, 8)},
+                )
+            )
+        ),
+        "no entry for routed-MoE layer 1",
+    ),
+    "dep16-warmup-placement": (
+        "dep16-generation",
+        {},
+        dict(
+            moe=dict(
+                load_balancer=MoeLoadBalancerConfig(
+                    num_slots=896,
+                    initial_global_assignments=_IDENTITY_PLACEMENT.initial_global_assignments,
+                    warmup_placement=MoeWarmupPlacementConfig(start_step=0, interval_steps=1),
+                )
+            )
+        ),
+        "warmup_placement",
+    ),
 }
 
 
@@ -1072,6 +1476,17 @@ def test_specialized_refusals(rubin, monkeypatch, tmp_path, case):
     server, changes, args_changes, named = case
     config, backend = _export_deployment(monkeypatch, tmp_path, server, changes)
     _refused(config, named, **{"backend": backend, **args_changes})
+
+
+@pytest.mark.parametrize(
+    "placement", [_STATIC_PLACEMENT, _IDENTITY_PLACEMENT], ids=["static", "identity"]
+)
+@pytest.mark.parametrize("server", ["dep16-context", "dep16-generation"])
+def test_dep16_takes_a_static_expert_placement(rubin, monkeypatch, tmp_path, server, placement):
+    """A dep16 server of either role takes a static expert placement of every routed-MoE layer."""
+    config, backend = _export_deployment(monkeypatch, tmp_path, server)
+    name = _resolves(config, backend=backend, moe=dict(load_balancer=placement))
+    assert name == _SPECIALIZED["dep16"][1]
 
 
 # Settings a user sets that the NVFP4 targets refuse at load, refused by routing instead, and a
