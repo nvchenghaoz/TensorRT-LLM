@@ -534,6 +534,8 @@ def test_visualgen_ops_select_only_importing_families(module):
             "unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py"
         )
     assert catalog_consumers <= selected
+    # A pytest node ID selects a case from the same registered consumer file.
+    selected_files = {path.partition("::")[0] for path in selected}
     # A catalog change also selects the dependency check of every family that has one.
     models = REPO_ROOT / "tests/unittest/_torch/visual_gen/modeling_v2/models"
     dependency_checks = (
@@ -544,10 +546,10 @@ def test_visualgen_ops_select_only_importing_families(module):
         if scope.startswith("catalog/")
         else set()
     )
-    assert dependency_checks <= selected
+    assert dependency_checks <= selected_files
     assert all(
         path == unit or path.startswith((unit + "/", "visual_gen/modeling_v2/minimax_h3/"))
-        for path in selected - catalog_consumers - dependency_checks - {contracts}
+        for path in selected_files - catalog_consumers - dependency_checks - {contracts}
     )
 
 

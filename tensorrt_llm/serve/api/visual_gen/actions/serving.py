@@ -48,7 +48,7 @@ from pydantic import BaseModel, ValidationError
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._visual_gen_errors import render_visual_gen_validation_error
-from tensorrt_llm.serve.openai_protocol import (
+from tensorrt_llm.serve.openai_protocol.visual_gen import (
     ActionMetadataResponse,
     ActionParameterInfo,
     ActionSession,

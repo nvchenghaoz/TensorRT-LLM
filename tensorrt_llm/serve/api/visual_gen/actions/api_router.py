@@ -27,13 +27,13 @@ from pydantic import BaseModel
 
 from tensorrt_llm.serve._base.routing import make_router
 from tensorrt_llm.serve.api.visual_gen.actions.serving import ActionServing
-from tensorrt_llm.serve.openai_protocol import (
+from tensorrt_llm.serve.openai_protocol.common import ErrorResponse
+from tensorrt_llm.serve.openai_protocol.visual_gen import (
     ActionMetadataResponse,
     ActionSession,
     ActionSessionCreateRequest,
     ActionStepRequest,
     ActionStepResponse,
-    ErrorResponse,
 )
 from tensorrt_llm.serve.visual_gen_action_utils import MSGPACK_MEDIA_TYPE
 
