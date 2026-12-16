@@ -37,7 +37,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -144,7 +144,10 @@ class _Session:
 
 @dataclass
 class _Release:
-    """A deleted or timed-out session whose pipeline state is being freed, or failed to be.
+    """A session out of service whose pipeline state is being freed, or failed to be.
+
+    Deleted or timed out, or opened on the workers for nobody: its client left before
+    the open answered, or the open failed but a worker could not close it again.
 
     It keeps its place under ``max_sessions`` until the pipeline has freed it. ``task``
     is the close in flight, ``None`` once it failed (``error``); a DELETE of the id
@@ -350,6 +353,34 @@ class ActionServing:
         if not future.cancelled() and future.exception() is not None:
             logger.error(f"Action session background work failed: {future.exception()!r}")
 
+    async def settle(self, timeout: float | None) -> int:
+        """Wait for the work that outlived its request; return how much is still running.
+
+        The server calls it before it shuts its generator down: opens, steps and closes
+        whose clients left, and the closes after a DELETE or a timeout, run on the workers
+        until they answer. Work still running after ``timeout`` seconds (``None``: no
+        limit, as for the requests themselves) is cancelled and logged; the sessions on
+        the workers go with the generator.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        # Finished work can start more, such as the close after an open nobody received.
+        while self._background:
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                break
+            await asyncio.wait(set(self._background), timeout=remaining)
+        left = set(self._background)
+        if left:
+            logger.warning(
+                f"{len(left)} action session task(s) still running after {timeout} s at "
+                "shutdown; cancelling them"
+            )
+            for future in left:
+                future.cancel()
+            await asyncio.wait(left, timeout=1.0)
+        return len(left)
+
     def _expire_idle_sessions(self) -> None:
         """End the sessions idle past their timeout; their state is freed in the background.
 
@@ -531,6 +562,16 @@ class ActionServing:
             return self._full(spec)
 
         session_id = f"as_{uuid.uuid4().hex}"
+        # The session as the server frees it if the open leaves it on the workers unanswered.
+        pending = _Session(
+            id=session_id,
+            created_at=_wall_clock(),
+            settings=settings,
+            fields=fields,
+            extra_params=extra_params,
+            spec=spec,
+            last_active=_monotonic(),
+        )
         self._opening += 1
         opening = asyncio.ensure_future(self._open_on_workers(session_id, params))
         try:
@@ -538,29 +579,23 @@ class ActionServing:
         except asyncio.CancelledError:
             # The client left: the id never reaches it, so the session is closed again
             # once it opens, and its place stays taken until then.
-            self._keep(asyncio.ensure_future(self._close_unanswered_open(opening, session_id)))
+            self._keep(asyncio.ensure_future(self._close_unanswered_open(opening, pending)))
             raise
         except ValueError as exc:
-            self._opening -= 1
+            self._open_failed(exc, pending)
             logger.error(f"Action session request error: {exc}")
             return self._error(str(exc), "BadRequestError", HTTPStatus.BAD_REQUEST)
         except MemoryError as exc:
-            self._opening -= 1
+            self._open_failed(exc, pending)
             logger.error(f"Action session capacity error: {exc}")
             return self._error(str(exc), "ServiceUnavailableError", HTTPStatus.SERVICE_UNAVAILABLE)
-        except Exception:
-            self._opening -= 1
+        except Exception as exc:
+            self._open_failed(exc, pending)
             return self._internal_error("Opening the action session")
 
         self._opening -= 1
-        session = _Session(
-            id=session_id,
-            created_at=_wall_clock(),
-            settings=settings,
-            fields=fields,
-            extra_params=extra_params,
-            spec=session_spec,
-            last_active=_monotonic(),
+        session = replace(
+            pending, created_at=_wall_clock(), spec=session_spec, last_active=_monotonic()
         )
         try:
             response = JSONResponse(
@@ -580,22 +615,37 @@ class ActionServing:
         handle = self._generator.open_action_session_async(session_id, params)
         return await handle.aresult()
 
-    async def _close_unanswered_open(self, opening: asyncio.Future, session_id: str) -> None:
-        """Close a session whose open the client did not wait for, once it opens."""
-        try:
-            try:
-                await opening
-            except Exception:
-                return  # it never opened
-            logger.info(
-                f"Action session {_ref(session_id)} opened after its client left; closing it"
+    def _open_failed(self, error: BaseException, session: _Session) -> None:
+        """Give back the place of an open that failed, unless a worker still holds its session.
+
+        Such a session is freed as a deleted one is: its place stays taken until a close
+        succeeds, and the next action request retries a close that fails.
+        """
+        self._opening -= 1
+        if getattr(error, "session_left_open", False):
+            logger.warning(
+                f"Action session {_ref(session.id)} failed to open, but a worker still holds "
+                "it; freeing it"
             )
-            try:
-                await self._generator.close_action_session_async(session_id).aresult()
-            except Exception as exc:
-                logger.error(f"Freeing action session {_ref(session_id)} failed: {exc}")
-        finally:
+            self._release(session)
+
+    async def _close_unanswered_open(self, opening: asyncio.Future, session: _Session) -> None:
+        """Free a session whose client left before its open answered, once the open ends.
+
+        A session that opened is closed as a deleted one is: its place stays taken until
+        the workers free it, and the next action request retries a close that fails.
+        """
+        try:
+            session_spec = await opening
+        except asyncio.CancelledError:
             self._opening -= 1
+            raise
+        except Exception as exc:
+            self._open_failed(exc, session)
+            return
+        logger.info(f"Action session {_ref(session.id)} opened after its client left; closing it")
+        self._opening -= 1
+        self._release(replace(session, spec=session_spec))
 
     async def retrieve_session(self, session_id: str) -> Response:
         """The session, or 404."""

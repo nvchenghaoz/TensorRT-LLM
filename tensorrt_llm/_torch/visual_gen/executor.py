@@ -456,6 +456,9 @@ class DiffusionResponse:
             ``time.perf_counter()``), in seconds. Default ``0.0`` so the
             dataclass round-trips through pickling across worker/client; the
             error path leaves it at ``0.0``.
+        session_left_open: In the answer to an action session open that failed:
+            a rank opened the session and could not close it again, so it stays
+            open until its id is closed.
     """
 
     request_id: int
@@ -463,6 +466,7 @@ class DiffusionResponse:
     error_msg: Optional[str] = None
     error_type: Optional[str] = None
     generation: float = 0.0
+    session_left_open: bool = False
 
 
 class DiffusionExecutor:
@@ -728,7 +732,10 @@ class DiffusionExecutor:
         pipeline's failure class, as a failed generation does. With several ranks, the
         call succeeds only where it succeeds on every rank: a rank that opened a session
         that another rank failed to open closes it again, so no rank keeps an episode
-        the client was told does not exist.
+        the client was told does not exist. If that close fails too, or the close that
+        undoes an open whose session changes the declared inputs, the worker keeps
+        serving and the failed open's answer sets ``session_left_open``: closing the
+        session's id again frees it.
         """
         from tensorrt_llm._torch.visual_gen.action_policy import changed_session_inputs
 
@@ -736,6 +743,8 @@ class DiffusionExecutor:
         output = None
         failure: Optional[Exception] = None
         error_type: Optional[str] = None
+        # This rank opened the session for an open that fails, and could not close it again.
+        left_open = False
         try:
             if call.op == "open":
                 output = self.pipeline.open_action_session(call.session_id, call.params)
@@ -743,8 +752,8 @@ class DiffusionExecutor:
                 if mismatch:
                     # Steps are validated against the startup declaration, so a session
                     # must observe what it declares; undo the open before answering.
-                    self.pipeline.close_action_session(call.session_id)
                     error_type = "client"
+                    left_open = not self._undo_open(call.session_id)
                     raise ValueError(
                         f"the session's settings change its inputs ({', '.join(mismatch)}); "
                         "this server serves sessions that observe what its policy declares"
@@ -771,17 +780,45 @@ class DiffusionExecutor:
             if failed and failure is None:
                 if call.op == "open":
                     # Another rank refused the session: undo this rank's open.
-                    self.pipeline.close_action_session(call.session_id)
+                    left_open = not self._undo_open(call.session_id)
                 rank, message, error_type = failed[0]
                 error_msg = f"rank {rank}: {message}"
+            if failed and call.op == "open":
+                # Every rank takes this branch, since every rank sees the same outcomes.
+                held: List[bool] = [False] * self.world_size
+                dist.all_gather_object(held, left_open)
+                left_open = any(held)
         if self.rank == 0:
             if error_msg is None:
                 response = DiffusionResponse(request_id=req.request_id, output=output)
             else:
+                if left_open:
+                    error_msg += (
+                        "; closing the session again also failed, so a worker still holds it"
+                    )
                 response = DiffusionResponse(
-                    request_id=req.request_id, error_msg=error_msg, error_type=error_type
+                    request_id=req.request_id,
+                    error_msg=error_msg,
+                    error_type=error_type,
+                    session_left_open=left_open,
                 )
             self.response_queue.put(response)
+
+    def _undo_open(self, session_id: str) -> bool:
+        """Close a session this rank opened for an open that fails.
+
+        Returns ``False`` if the close fails too: the worker keeps serving, and the session
+        stays open on this rank until its id is closed again.
+        """
+        try:
+            self.pipeline.close_action_session(session_id)
+        except Exception as e:
+            logger.error(
+                f"Worker {self.device_id}: closing an action session whose open failed also "
+                f"failed on rank {self.rank}: {e}"
+            )
+            return False
+        return True
 
     def process_request(self, req: DiffusionRequest):
         """Run one pipeline call and respond to every original request.

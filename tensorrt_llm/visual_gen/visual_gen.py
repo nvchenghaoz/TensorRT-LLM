@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import concurrent.futures
 import itertools
 import secrets
 import sys
@@ -200,22 +201,38 @@ class _ActionSessionResult(VisualGenResult):
     waiting on the handle: a timeout raises ``TimeoutError``, and a later wait on the
     same handle, blocking or async, returns the answer. A session whose open is no
     longer awaited still opens; closing its id frees it, because calls run in the order
-    they are made.
+    they are made. An open that fails although a worker still holds its session (a
+    rank opened it and could not close it again) raises with ``session_left_open``
+    set on the exception; closing the id frees that session too.
     """
 
     def __init__(self, request_id: int, executor: "DiffusionRemoteClient", op: str):
         super().__init__(request_id, executor)
         self._op = op
+        # The wait for the answer on the executor's loop. One per handle, it runs until
+        # the answer arrives whatever happens to the waits of the handle's callers, so
+        # an answer it takes from the executor stays on the handle.
+        self._wait: Optional["concurrent.futures.Future"] = None
+        self._session_left_open = False
 
     async def aresult(self, timeout: Optional[float] = None) -> Optional["ActionPolicySpec"]:
         if self._finished:
             return self._resolved_value()
-        future = asyncio.run_coroutine_threadsafe(
-            self.executor.await_responses(self.request_id, timeout=timeout),
-            self.executor._event_loop,
-        )
-        response = await asyncio.wrap_future(future)
+        if self._wait is None:
+            self._wait = asyncio.run_coroutine_threadsafe(
+                self.executor.await_responses(self.request_id),
+                self.executor._event_loop,
+            )
+        try:
+            # Shielded: a caller that times out or is cancelled leaves the wait running.
+            response = await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(self._wait)), timeout
+            )
+        except asyncio.TimeoutError:
+            response = None
         if response is None:
+            if self._wait.done():
+                self._wait = None  # it ended without the answer: the next wait starts anew
             # Unlike a generation's, the answer is small and the caller may still need it
             # (an open session holds a worker's episode), so it is not abandoned.
             raise TimeoutError(
@@ -229,6 +246,7 @@ class _ActionSessionResult(VisualGenResult):
 
     def _build_resolved(self, response: "DiffusionResponse") -> Any:
         self._error_type = getattr(response, "error_type", None)
+        self._session_left_open = bool(getattr(response, "session_left_open", False))
         if response.error_msg is not None:
             return VisualGenOutput(request_id=self.request_id, error=response.error_msg)
         return response.output
@@ -237,12 +255,17 @@ class _ActionSessionResult(VisualGenResult):
         # An error resolves to a VisualGenOutput.
         if isinstance(self._resolved, VisualGenOutput):
             message = f"Action session {self._op} failed: {self._resolved.error}"
+            if self._session_left_open:
+                message += ". Close the session's id to free it."
             error_type = getattr(self, "_error_type", None)
             if error_type == "client":
-                raise ValueError(message)
-            if error_type == "capacity":
-                raise MemoryError(message)
-            raise RuntimeError(message)
+                error: Exception = ValueError(message)
+            elif error_type == "capacity":
+                error = MemoryError(message)
+            else:
+                error = RuntimeError(message)
+            setattr(error, "session_left_open", self._session_left_open)
+            raise error
         return self._resolved
 
 

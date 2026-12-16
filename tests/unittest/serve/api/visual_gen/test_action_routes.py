@@ -23,6 +23,7 @@ The server is built through the real constructor with a scripted action policy
 
 import asyncio
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
@@ -464,6 +465,7 @@ def test_an_open_that_changes_the_inputs_is_refused(policy):
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert "change its inputs" in _error_message(response)
     assert client.get(METADATA).json()["sessions"]["open_sessions"] == 0
+    assert fake.closed == []
 
 
 def test_an_overlapping_step_answers_409_and_delete_waits_for_the_running_step(policy):
@@ -494,8 +496,17 @@ def test_an_overlapping_step_answers_409_and_delete_waits_for_the_running_step(p
     assert len(fake.calls) == 1
 
 
-def test_a_deleted_session_keeps_its_place_until_its_state_is_freed(policy):
+def test_a_deleted_session_keeps_its_place_until_its_state_is_freed(policy, monkeypatch):
     client, fake = policy
+    full = threading.Event()
+    room_for_one_more = serving.ActionServing._room_for_one_more
+
+    async def checked(self, spec):
+        if self._places_taken() >= spec.max_sessions:
+            full.set()  # an open reached the capacity check with every place taken
+        return await room_for_one_more(self, spec)
+
+    monkeypatch.setattr(serving.ActionServing, "_room_for_one_more", checked)
     first, _ = _open(client), _open(client)
     gated = GatedResult(
         VisualGenOutput(action=torch.zeros(1, 4, 3), metrics=VisualGenMetrics(generation=0.1))
@@ -511,7 +522,7 @@ def test_a_deleted_session_keeps_its_place_until_its_state_is_freed(policy):
         # The deleted session's episode is still on the workers: a new open waits for
         # its release instead of reaching a full pipeline.
         opening = pool.submit(client.post, SESSIONS, json={})
-        time.sleep(0.2)
+        assert full.wait(30), "the open never reached the capacity check"
         assert not opening.done() and len(fake.opened) == 2
         assert client.get(METADATA).json()["sessions"]["open_sessions"] == 2
         gated.release()
@@ -626,18 +637,32 @@ def _serving(fake) -> serving.ActionServing:
     )
 
 
-async def _cancel_once_started(coro, gated: GatedResult):
+async def _cancel_once_started(coro, gated: GatedResult, timeout: float = 30.0) -> None:
+    """Cancel a handler while it waits on ``gated``.
+
+    Fails instead of hanging when the handler returns before it reaches the gate, or does
+    not reach it within ``timeout`` seconds; the handler is cancelled and awaited either way.
+    """
     task = asyncio.ensure_future(coro)
+    deadline = time.monotonic() + timeout
     while not gated.started.is_set():
-        await asyncio.sleep(0.01)
+        await asyncio.wait({task}, timeout=0.01)
+        if task.done():
+            outcome = task.exception() or task.result()
+            pytest.fail(f"the handler finished before it reached the generator: {outcome!r}")
+        if time.monotonic() > deadline:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            pytest.fail(f"the handler did not reach the generator within {timeout} s")
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
 
-async def _settle(routes: serving.ActionServing) -> None:
-    while routes._background:
-        await asyncio.wait(set(routes._background))
+async def _settle(routes: serving.ActionServing, timeout: float = 30.0) -> None:
+    """Wait for the work the handlers left running; fail instead of hanging after ``timeout``."""
+    left = await routes.settle(timeout)
+    assert left == 0, f"{left} action session task(s) still running after {timeout} s"
 
 
 def test_a_cancelled_open_is_closed_once_it_opens():
@@ -647,8 +672,10 @@ def test_a_cancelled_open_is_closed_once_it_opens():
     async def scenario():
         gated = GatedResult(FAKE_POLICY_SPEC)
         fake.script_open(gated)
-        cancelled = _cancel_once_started(routes.create_session(_Request({})), gated)
-        await asyncio.gather(cancelled, asyncio.to_thread(_release_after_cancel, gated))
+        await _cancel_once_started(routes.create_session(_Request({})), gated)
+        # The open is still running on the workers, and holds its place.
+        assert routes._places_taken() == 1
+        gated.release()
         await _settle(routes)
 
     asyncio.run(scenario())
@@ -656,6 +683,107 @@ def test_a_cancelled_open_is_closed_once_it_opens():
     # Opened for nobody, then closed, and its place given back.
     assert fake.closed == [session_id] and fake.open_sessions == set()
     assert routes._places_taken() == 0 and routes._sessions == {}
+
+
+def test_a_cancelled_open_keeps_its_place_until_its_close_succeeds():
+    """The close after an open nobody received fails: the next action request retries it."""
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+
+    async def scenario():
+        gated = GatedResult(FAKE_POLICY_SPEC)
+        fake.script_open(gated)
+        fake.script_close(RuntimeError("worker unreachable"))
+        await _cancel_once_started(routes.create_session(_Request({})), gated)
+        gated.release()
+        await _settle(routes)
+        ((session_id, _),) = fake.opened
+        # The workers may still hold the session: its place stays taken.
+        assert fake.closed == [] and session_id in routes._releasing
+        assert routes._places_taken() == 1
+        await routes.metadata()
+        await _settle(routes)
+        return session_id
+
+    session_id = asyncio.run(scenario())
+    assert fake.closed == [session_id] and routes._places_taken() == 0
+
+
+def test_an_open_that_left_its_session_open_is_closed():
+    """The workers refused the open but could not close the session again: the server does."""
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+    refusal = ValueError("rank 1: no such robot; closing the session again also failed")
+    setattr(refusal, "session_left_open", True)
+    fake.script_open(refusal)
+
+    async def scenario():
+        response = await routes.create_session(_Request({}))
+        await _settle(routes)
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    ((session_id, _),) = fake.opened
+    assert fake.closed == [session_id] and routes._places_taken() == 0
+
+
+def test_settle_waits_for_the_close_of_an_open_whose_client_left():
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+
+    async def scenario():
+        gated = GatedResult(FAKE_POLICY_SPEC)
+        fake.script_open(gated)
+        await _cancel_once_started(routes.create_session(_Request({})), gated)
+        settling = asyncio.ensure_future(routes.settle(30))
+        # The open is still running on the workers, so settling cannot finish yet.
+        done, _ = await asyncio.wait({settling}, timeout=0.05)
+        assert not done
+        gated.release()
+        return await settling
+
+    assert asyncio.run(scenario()) == 0
+    ((session_id, _),) = fake.opened
+    assert fake.closed == [session_id] and routes._places_taken() == 0
+
+
+def test_settle_cancels_the_work_still_running_at_its_deadline():
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+    gated = GatedResult(FAKE_POLICY_SPEC, gate_timeout_s=10)
+
+    async def scenario():
+        fake.script_open(gated)
+        await _cancel_once_started(routes.create_session(_Request({})), gated)
+        left = await routes.settle(0.05)
+        gated.release()  # ends the fake's waiting thread
+        return left
+
+    assert asyncio.run(scenario()) == 1
+    assert routes._background == set() and fake.closed == []
+
+
+def test_shutdown_settles_action_sessions_before_the_generator(tmp_path, monkeypatch):
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(
+            AggConfig(role=ServerRole.VISUAL_GEN, model_name="fake-policy", visual_gen_policy=True)
+        )
+        order = []
+
+        async def settle(timeout):
+            order.append(("settle", timeout))
+            return 0
+
+        monkeypatch.setattr(server.app.state.visual_gen_serving_actions, "settle", settle)
+        monkeypatch.setattr(server.generator, "shutdown", lambda: order.append(("shutdown", None)))
+
+        async def run_lifespan():
+            async with server.app.router.lifespan_context(server.app):
+                pass
+
+        asyncio.run(run_lifespan())
+        assert order == [("settle", server.graceful_shutdown_timeout), ("shutdown", None)]
 
 
 def test_a_cancelled_step_still_counts_and_holds_the_session_until_it_returns():
@@ -702,12 +830,6 @@ def test_a_cancelled_delete_still_frees_the_session():
 
     session_id = asyncio.run(scenario())
     assert session_id not in routes._sessions and routes._places_taken() == 0
-
-
-def _release_after_cancel(gated: GatedResult) -> None:
-    # Released once the cancelled request has given up waiting on it.
-    time.sleep(0.2)
-    gated.release()
 
 
 def test_the_log_does_not_reuse_session_ids():

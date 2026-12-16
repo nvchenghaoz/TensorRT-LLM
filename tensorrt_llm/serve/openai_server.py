@@ -1182,6 +1182,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 self.resource_governor.close()
             if self._is_visual_gen:
                 await self._shutdown_image_edit_tasks()
+                actions = getattr(app.state, "visual_gen_serving_actions", None)
+                if actions is not None:
+                    # Action session calls whose clients left still run on the workers.
+                    await actions.settle(self.graceful_shutdown_timeout)
             self.generator.shutdown()
             # A stats read still in flight fails fast now that the executor is
             # down; the /metrics handler already treats that as no stats.

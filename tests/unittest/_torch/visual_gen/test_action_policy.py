@@ -444,6 +444,9 @@ def test_a_session_opens_only_where_every_rank_opens_it(monkeypatch):
     from tensorrt_llm._torch.visual_gen import executor as executor_module
 
     def gather_with_a_failed_peer(outcomes, mine):
+        if isinstance(mine, bool):  # whether each rank still holds the session: none does
+            outcomes[:] = [mine, False]
+            return
         outcomes[0] = mine
         outcomes[1] = (1, "no such robot", "client")
 
@@ -452,7 +455,7 @@ def test_a_session_opens_only_where_every_rank_opens_it(monkeypatch):
     worker = _worker(pipeline, rank=0, world_size=2)
     worker.process_request(_open_request())
     response = worker.response_queue.get_nowait()
-    assert response.output is None
+    assert response.output is None and not response.session_left_open
     assert (response.error_msg, response.error_type) == ("rank 1: no such robot", "client")
     assert [session_id for session_id, _ in pipeline.opened] == ["s"]
     assert pipeline.closed == ["s"]
@@ -504,40 +507,190 @@ def test_a_session_answers_success_when_every_rank_opened_it(monkeypatch):
     assert pipeline.closed == []
 
 
+class _StuckClose(_SessionPipeline):
+    """A pipeline whose first ``close_failures`` closes raise."""
+
+    def __init__(self, spec: ActionPolicySpec | None, close_failures: int = 1) -> None:
+        super().__init__(spec)
+        self.close_failures = close_failures
+
+    def close_action_session(self, session_id: str) -> None:
+        if self.close_failures:
+            self.close_failures -= 1
+            raise RuntimeError("the episode is still in use")
+        super().close_action_session(session_id)
+
+
+def _close_request(request_id: int = 6) -> DiffusionRequest:
+    return DiffusionRequest(
+        request_id=request_id,
+        prompt=[],
+        action_session=ActionSessionCall(op="close", session_id="s"),
+    )
+
+
+@pytest.mark.parametrize("stuck_rank", [0, 1])
+def test_a_failed_rollback_still_answers_the_open(monkeypatch, stuck_rank):
+    """Rank 1 refused the open, and a rank that opened it could not close it again.
+
+    Rank 0 answers the open's failure and says a worker still holds the session; the
+    worker keeps serving, and a later close of the id frees it.
+    """
+    from tensorrt_llm._torch.visual_gen import executor as executor_module
+
+    refusals = iter([(1, "no such robot", "client")])
+
+    def gather(outcomes, mine):
+        if isinstance(mine, bool):  # whether each rank still holds the session
+            outcomes[:] = [mine, stuck_rank == 1]
+        else:  # each rank's failure, if any: rank 1 refuses the open only
+            outcomes[:] = [mine, next(refusals, None)]
+
+    monkeypatch.setattr(executor_module.dist, "all_gather_object", gather)
+    pipeline = _StuckClose(SPEC, close_failures=1 if stuck_rank == 0 else 0)
+    worker = _worker(pipeline, rank=0, world_size=2)
+    worker.process_request(_open_request())
+    response = worker.response_queue.get_nowait()
+    assert response.output is None and response.error_type == "client"
+    assert response.error_msg == (
+        "rank 1: no such robot; closing the session again also failed, so a worker still holds it"
+    )
+    assert response.session_left_open
+    assert pipeline.closed == ([] if stuck_rank == 0 else ["s"])
+    worker.process_request(_close_request())
+    assert worker.response_queue.get_nowait().error_msg is None
+    assert pipeline.closed[-1] == "s"
+
+
+def test_an_undo_that_fails_still_answers_the_open():
+    """An open whose session changes the inputs, and whose undo fails, answers both."""
+
+    class _OtherRig(_StuckClose):
+        def open_action_session(self, session_id, params):
+            super().open_action_session(session_id, params)
+            return SPEC.model_copy(update={"camera_keys": ["wrist"]})
+
+    pipeline = _OtherRig(SPEC)
+    worker = _worker(pipeline, rank=0, world_size=1)
+    worker.process_request(_open_request())
+    response = worker.response_queue.get_nowait()
+    assert response.error_type == "client" and response.session_left_open
+    assert "change its inputs (camera_keys)" in response.error_msg
+    assert response.error_msg.endswith("so a worker still holds it")
+    assert pipeline.closed == []
+    worker.process_request(_close_request())
+    assert pipeline.closed == ["s"]
+
+
 class _LateExecutor(_OneRankExecutor):
-    """Answers a session call only after the first wait for it has timed out."""
+    """Hands a session call's answer over only once ``answer`` is set."""
 
     def __init__(self, pipeline: _SessionPipeline) -> None:
         super().__init__(pipeline)
+        self.answer = threading.Event()
         self.waits = 0
 
     async def await_responses(self, request_id, timeout=None):
         self.waits += 1
-        if self.waits == 1:
-            return None  # the wait timed out; the worker answers later
+        while not self.answer.is_set():
+            await asyncio.sleep(0.005)
         return await super().await_responses(request_id, timeout)
 
     async def abandon_request_id(self, request_id):
         raise AssertionError("a session call's answer must not be abandoned")
 
 
-def test_a_timed_out_open_can_be_waited_for_again():
+def _visual_gen_over(executor):
     from tensorrt_llm.visual_gen.visual_gen import VisualGen
 
-    pipeline = _SessionPipeline(SPEC)
-    executor = _LateExecutor(pipeline)
     with patch.object(VisualGen, "__init__", lambda self, *args, **kwargs: None):
         visual_gen = VisualGen.__new__(VisualGen)
     visual_gen.executor = executor
     visual_gen._req_counter = itertools.count()
+    return visual_gen
+
+
+def test_a_timed_out_open_can_be_waited_for_again():
+    pipeline = _SessionPipeline(SPEC)
+    executor = _LateExecutor(pipeline)
+    visual_gen = _visual_gen_over(executor)
     try:
         handle = visual_gen.open_action_session_async("late", VisualGenParams(seed=2))
         with pytest.raises(TimeoutError, match="wait on this handle again"):
             handle.result(timeout=0.01)
+        executor.answer.set()
         # The answer was kept: the same handle returns it, and the session is open.
         assert handle.result() == SPEC
         assert asyncio.run(handle.aresult()) == SPEC
         assert [session_id for session_id, _ in pipeline.opened] == ["late"]
+        # One wait for the answer, which the timed-out caller left running.
+        assert executor.waits == 1
+    finally:
+        executor.stop()
+        visual_gen.executor = None
+
+
+class _HandoffExecutor(_OneRankExecutor):
+    """Takes a session call's answer off the worker's queue, then hands it over on ``handoff``."""
+
+    def __init__(self, pipeline: _SessionPipeline) -> None:
+        super().__init__(pipeline)
+        self.taken = threading.Event()
+        self.handoff = threading.Event()
+
+    async def await_responses(self, request_id, timeout=None):
+        response = await super().await_responses(request_id, timeout)
+        self.taken.set()
+        while not self.handoff.is_set():
+            await asyncio.sleep(0.005)
+        return response
+
+
+def test_a_wait_cancelled_as_the_answer_arrives_leaves_it_on_the_handle():
+    """The executor took the answer off its queue; the caller's wait was cancelled before it."""
+    pipeline = _SessionPipeline(SPEC)
+    executor = _HandoffExecutor(pipeline)
+    visual_gen = _visual_gen_over(executor)
+    try:
+        handle = visual_gen.open_action_session_async("s", VisualGenParams(seed=2))
+
+        async def cancel_then_wait_again():
+            waiting = asyncio.ensure_future(handle.aresult())
+            assert await asyncio.to_thread(executor.taken.wait, 30)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            executor.handoff.set()
+            return await handle.aresult(timeout=30)
+
+        assert asyncio.run(cancel_then_wait_again()) == SPEC
+    finally:
+        executor.handoff.set()
+        executor.stop()
+        visual_gen.executor = None
+
+
+def test_an_open_that_left_its_session_open_says_so():
+    """The open failed and its undo too: the error says so, and closing the id frees it."""
+
+    class _OtherRig(_StuckClose):
+        def open_action_session(self, session_id, params):
+            super().open_action_session(session_id, params)
+            return SPEC.model_copy(update={"camera_keys": ["wrist"]})
+
+    pipeline = _OtherRig(SPEC)
+    executor = _OneRankExecutor(pipeline)
+    visual_gen = _visual_gen_over(executor)
+    try:
+        with pytest.raises(ValueError, match="Close the session's id to free it") as failure:
+            visual_gen.open_action_session("s", VisualGenParams(extra_params={"robot": "droid"}))
+        assert getattr(failure.value, "session_left_open", False)
+        assert visual_gen.close_action_session("s") is None
+        assert pipeline.closed == ["s"]
+        # A failure that left nothing open says that too.
+        with pytest.raises(ValueError, match="no such robot") as refused:
+            visual_gen.open_action_session("t", VisualGenParams(extra_params={"robot": "unknown"}))
+        assert getattr(refused.value, "session_left_open", None) is False
     finally:
         executor.stop()
         visual_gen.executor = None
