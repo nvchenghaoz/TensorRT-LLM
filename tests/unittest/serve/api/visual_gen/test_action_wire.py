@@ -25,6 +25,7 @@ from tensorrt_llm.serve.visual_gen_action_utils import (
     UNIVERSAL_PARAMETERS,
     decode_observation_arrays,
     encode_action_body,
+    json_values,
     pack_msgpack,
     split_action_inputs,
     to_host_arrays,
@@ -179,9 +180,13 @@ def test_json_tensor_payload_objects_become_arrays():
     decoded = decode_observation_arrays(observation)
     exterior = decoded["images"]["exterior"]
     assert exterior.dtype == np.uint8 and exterior.shape == (1, 2, 2, 3)
-    assert decoded["images"]["wrist"].dtype == np.float32
+    np.testing.assert_array_equal(exterior, np.arange(12).reshape(1, 2, 2, 3))
+    wrist = decoded["images"]["wrist"]
+    assert wrist.dtype == np.float32
+    np.testing.assert_array_equal(wrist, [[[[0.0, 0.5, 1.0]]]])
     state = decoded["state"]
     assert state.dtype == np.float32 and state.shape == (2, 2)
+    np.testing.assert_array_equal(state, [[1, 2], [3, 4]])
 
 
 def test_msgpack_arrays_pass_through_unchanged():
@@ -266,6 +271,40 @@ def test_result_tensors_become_numpy():
     assert isinstance(pose, np.ndarray) and pose.dtype == np.float32
     assert host["commands"][0]["grip"] == 0.5
     assert isinstance(host["rows"], list) and host["rows"][0].tolist() == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "dtype, numpy_dtype, value",
+    [
+        (torch.uint16, np.uint16, 2**16 - 1),
+        (torch.uint32, np.uint32, 2**32 - 3),
+        (torch.uint64, np.uint64, 2**64 - 5),
+    ],
+)
+def test_unsigned_result_tensors_keep_their_values(dtype, numpy_dtype, value):
+    # float32 would round all three.
+    host = to_host_arrays(torch.tensor([value, 7], dtype=dtype))
+    assert host.dtype == numpy_dtype and host.tolist() == [value, 7]
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (
+            {"a": np.float32(1.5), "b": [np.int64(2), np.ones(2, np.uint8)]},
+            {"a": 1.5, "b": [2, [1, 1]]},
+        ),
+        ((1, "x", None, True), [1, "x", None, True]),
+    ],
+)
+def test_json_values(value, expected):
+    assert json_values(value) == expected
+
+
+@pytest.mark.parametrize("value", [b"raw", {1: 2}, float("nan"), np.array([np.inf]), object()])
+def test_json_values_rejects_what_json_cannot_hold(value):
+    with pytest.raises(ValueError):
+        json_values(value)
 
 
 def test_body_encodings():

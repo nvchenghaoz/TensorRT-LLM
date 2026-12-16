@@ -12,7 +12,11 @@ posts steps to it and deletes it when the episode ends. Offline callers do the s
 
 Opening a session runs ``BasePipeline.open_action_session`` on every rank, which answers
 with the declaration of that session (``action_policy_spec`` by default), and closing it
-runs ``BasePipeline.close_action_session``, which frees the episode state.
+runs ``BasePipeline.close_action_session``, which frees the episode state. A session
+observes what the pipeline declares: its cameras, its state rows, the ``session_id`` and
+``return_video`` keys (see :func:`changed_session_inputs`), because steps are validated
+against the startup declaration. What it returns, such as its action rows, and its
+session limits may differ per session.
 
 A step is one ``VisualGen.generate`` call, offline and over HTTP, and its observation
 keys are the extra parameters of the same name:
@@ -53,6 +57,7 @@ __all__ = [
     "ActionPolicySpec",
     "ActionSessionCall",
     "action_observation_param_specs",
+    "changed_session_inputs",
     "validate_camera_frames",
     "validate_state_rows",
 ]
@@ -161,8 +166,9 @@ def validate_camera_frames(value: Any, *, camera_keys: tuple[str, ...]) -> None:
         camera_keys: Camera views the policy reads; each must be present.
 
     Raises:
-        ValueError: A view is missing or unknown, or a frame stack is not a numpy
-            array of that shape and dtype.
+        ValueError: A view is missing or unknown, a frame stack is not a numpy array of
+            that shape and dtype, or floating point frames are not finite values in
+            ``[0, 1]``.
     """
     if not isinstance(value, dict):
         raise ValueError(
@@ -192,6 +198,10 @@ def validate_camera_frames(value: Any, *, camera_keys: tuple[str, ...]) -> None:
             raise ValueError(
                 f"camera {key!r}: expected uint8 or floating point frames, got {frames.dtype}"
             )
+        if frames.dtype.kind == "f" and not (
+            np.isfinite(frames).all() and frames.min() >= 0.0 and frames.max() <= 1.0
+        ):
+            raise ValueError(f"camera {key!r}: floating point frames must be finite and in [0, 1]")
 
 
 def validate_state_rows(value: Any, *, state_dim: int) -> None:
@@ -253,3 +263,28 @@ def action_observation_param_specs(spec: ActionPolicySpec) -> dict[str, ExtraPar
             description="Also decode the predicted video into VisualGenOutput.video.",
         )
     return specs
+
+
+def changed_session_inputs(declared: Optional[ActionPolicySpec], session: Any) -> list[str]:
+    """The inputs a session's declaration changes from the pipeline's, by field name.
+
+    A session must observe what the pipeline declares: steps are validated with the
+    observation parameters of ``declared`` (:func:`action_observation_param_specs`). Its
+    outputs and limits may differ.
+
+    Args:
+        declared: The pipeline's ``action_policy_spec``.
+        session: What ``open_action_session`` returned.
+
+    Returns:
+        The changed fields, such as ``["camera_keys"]``; empty when the session observes
+        what ``declared`` does. A ``session`` that is not an ``ActionPolicySpec`` is
+        reported as ``["declaration"]``.
+    """
+    if not isinstance(session, ActionPolicySpec) or declared is None:
+        return ["declaration"]
+    return [
+        name
+        for name in ("camera_keys", "state_dim", "sessions", "predicted_video")
+        if getattr(session, name) != getattr(declared, name)
+    ]

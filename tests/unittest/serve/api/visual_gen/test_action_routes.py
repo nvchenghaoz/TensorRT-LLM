@@ -21,19 +21,23 @@ The server is built through the real constructor with a scripted action policy
 ``closed`` pin what the routes hand the engine: the calls an offline session makes.
 """
 
+import asyncio
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from types import SimpleNamespace
 
 import msgpack
 import numpy as np
 import pytest
 import torch
+from fastapi.responses import Response
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.fakes_visual_gen import FAKE_POLICY_SPEC, FakeActionPolicy, GatedResult
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.serve import openai_action_routes
+from tensorrt_llm.serve.api.visual_gen.actions import serving
 from tensorrt_llm.serve.visual_gen_action_utils import pack_msgpack, unpack_msgpack
 from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.visual_gen.output import VisualGenMetrics, VisualGenOutput
@@ -70,11 +74,21 @@ def policy(tmp_path):
         yield env.client(server.app), server.generator
 
 
+# The routes' wall clock in tests that freeze it: created_at and expires_at are whole
+# seconds of it.
+WALL_CLOCK = 1000.75
+
+
 @pytest.fixture
 def clock(monkeypatch):
-    """The routes' idle clock, as a one-item list the test advances in seconds."""
+    """The routes' idle clock, as a one-item list the test advances in seconds.
+
+    The wall clock stands still at ``WALL_CLOCK``, so ``expires_at`` follows the idle
+    clock alone.
+    """
     now = [1000.0]
-    monkeypatch.setattr(openai_action_routes, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(serving, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(serving, "_wall_clock", lambda: WALL_CLOCK)
     return now
 
 
@@ -177,7 +191,8 @@ def test_a_session_maps_onto_the_offline_session_calls(policy, clock):
     session = response.json()
     session_id = session["id"]
     assert session_id.startswith("as_")
-    assert session.pop("created_at") > 0 and session.pop("expires_at") >= time.time() + 59
+    # Opened at wall time 1000.75 with a 60 s idle timeout.
+    assert (session.pop("created_at"), session.pop("expires_at")) == (1000, 1060)
     assert session == {
         "id": session_id,
         "object": "action.session",
@@ -239,7 +254,8 @@ def test_a_session_maps_onto_the_offline_session_calls(policy, clock):
     clock[0] += 5.0
     status = client.get(f"{SESSIONS}/{session_id}").json()
     assert (status["status"], status["steps"]) == ("idle", 2)
-    assert status["expires_at"] >= time.time() + 54
+    # 5 s idle since the second step: 55 s left.
+    assert status["expires_at"] == 1055
     assert client.get(METADATA).json()["sessions"]["open_sessions"] == 1
 
     response = client.delete(f"{SESSIONS}/{session_id}")
@@ -347,12 +363,16 @@ def test_a_session_meta_comes_from_the_pipeline_and_may_have_no_actions(policy):
     out = unpack_msgpack(response.content)
     assert "action" not in out and out["video"].shape == (2, 4, 4, 3)
 
-    # A session that declares actions must get them.
+    # A session that declares actions must get them. The engine ran the step, so the
+    # session is ended rather than left ahead of what its client received.
     session_id = _open(client)
     fake.script(VisualGenOutput(video=video, metrics=VisualGenMetrics()))
     response = _step(client, session_id)
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
-    assert "returned no action" in _error_message(response)
+    assert "Step 0 of action session" in _error_message(response)
+    assert "the session was ended" in _error_message(response)
+    assert client.get(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.NOT_FOUND
+    assert session_id in fake.closed
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +411,61 @@ def test_an_idle_session_times_out_and_its_state_is_freed(policy, clock):
     assert client.get(METADATA).json()["sessions"]["open_sessions"] == 1
 
 
+@pytest.mark.parametrize("timeout_s", [5.0, 120.0])
+def test_a_session_times_out_by_its_own_timeout(policy, clock, timeout_s):
+    """The metadata's timeout is the default; an opened session's own one applies to it."""
+    client, fake = policy
+    fake.script_open(FAKE_POLICY_SPEC.model_copy(update={"session_idle_timeout_s": timeout_s}))
+    session_id = _open(client)
+    assert client.get(METADATA).json()["sessions"]["idle_timeout_s"] == 60.0
+    assert client.get(f"{SESSIONS}/{session_id}").json()["idle_timeout_s"] == timeout_s
+    if timeout_s < 60.0:
+        clock[0] += timeout_s
+        assert client.get(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.NOT_FOUND
+    else:
+        clock[0] += 61.0
+        assert client.get(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.OK
+        clock[0] += 59.0
+        assert client.get(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.NOT_FOUND
+    # Its state is freed in the background.
+    deadline = time.monotonic() + 10
+    while session_id not in fake.closed and time.monotonic() < deadline:
+        client.get(METADATA)
+    assert fake.closed == [session_id]
+
+
+def test_pending_opens_hold_their_places(policy):
+    client, fake = policy
+    gated = [GatedResult(FAKE_POLICY_SPEC), GatedResult(ValueError("no such robot"))]
+    for result in gated:
+        fake.script_open(result)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        opening = [pool.submit(client.post, SESSIONS, json={}) for _ in gated]
+        for result in gated:
+            assert result.started.wait(30)
+        # Both places are taken while the opens run on the workers.
+        response = client.post(SESSIONS, json={})
+        assert response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+        assert len(fake.opened) == 2
+        for result in gated:
+            result.release()
+        statuses = sorted(future.result(30).status_code for future in opening)
+    assert statuses == [HTTPStatus.CREATED, HTTPStatus.BAD_REQUEST]
+    # The refused open gave its place back.
+    assert client.get(METADATA).json()["sessions"]["open_sessions"] == 1
+    _open(client)
+
+
+def test_an_open_that_changes_the_inputs_is_refused(policy):
+    """A session observes what the policy declares; the server's executor enforces it."""
+    client, fake = policy
+    fake.script_open(ValueError("the session's settings change its inputs (camera_keys)"))
+    response = client.post(SESSIONS, json={})
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert "change its inputs" in _error_message(response)
+    assert client.get(METADATA).json()["sessions"]["open_sessions"] == 0
+
+
 def test_an_overlapping_step_answers_409_and_delete_waits_for_the_running_step(policy):
     client, fake = policy
     session_id = _open(client)
@@ -417,6 +492,226 @@ def test_an_overlapping_step_answers_409_and_delete_waits_for_the_running_step(p
         assert deleting.result(30).status_code == HTTPStatus.NO_CONTENT
     assert fake.closed == [session_id]
     assert len(fake.calls) == 1
+
+
+def test_a_deleted_session_keeps_its_place_until_its_state_is_freed(policy):
+    client, fake = policy
+    first, _ = _open(client), _open(client)
+    gated = GatedResult(
+        VisualGenOutput(action=torch.zeros(1, 4, 3), metrics=VisualGenMetrics(generation=0.1))
+    )
+    fake.script(gated)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        running = pool.submit(_step, client, first)
+        assert gated.started.wait(30)
+        deleting = pool.submit(client.delete, f"{SESSIONS}/{first}")
+        deadline = time.monotonic() + 30
+        while client.get(f"{SESSIONS}/{first}").status_code != HTTPStatus.NOT_FOUND:
+            assert time.monotonic() < deadline, "the delete never took the session out"
+        # The deleted session's episode is still on the workers: a new open waits for
+        # its release instead of reaching a full pipeline.
+        opening = pool.submit(client.post, SESSIONS, json={})
+        time.sleep(0.2)
+        assert not opening.done() and len(fake.opened) == 2
+        assert client.get(METADATA).json()["sessions"]["open_sessions"] == 2
+        gated.release()
+        assert running.result(30).status_code == HTTPStatus.OK
+        assert deleting.result(30).status_code == HTTPStatus.NO_CONTENT
+        response = opening.result(30)
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    # Freed before the next one opened.
+    assert fake.events.index(("close", first)) < fake.events.index(("open", response.json()["id"]))
+
+
+def test_a_failed_close_keeps_the_place_until_a_retry_frees_it(policy):
+    client, fake = policy
+    first, _ = _open(client), _open(client)
+    # The DELETE's close fails, and so does the retry the next request makes.
+    for _ in range(2):
+        fake.script_close(RuntimeError("worker unreachable"))
+    response = client.delete(f"{SESSIONS}/{first}")
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert "freeing its state failed: worker unreachable" in _error_message(response)
+    assert "send DELETE again" in _error_message(response)
+    # Its place stays taken, and the session is gone for steps.
+    assert client.post(SESSIONS, json={}).status_code == HTTPStatus.TOO_MANY_REQUESTS
+    assert _step(client, first).status_code == HTTPStatus.NOT_FOUND
+    # A later request's retry frees it.
+    deadline = time.monotonic() + 10
+    while first not in fake.closed and time.monotonic() < deadline:
+        client.get(METADATA)
+    assert fake.closed == [first]
+    assert client.get(METADATA).json()["sessions"]["open_sessions"] == 1
+    _open(client)
+
+
+def test_delete_retries_a_failed_close(policy):
+    client, fake = policy
+    session_id = _open(client)
+    fake.script_close(RuntimeError("worker unreachable"))
+    assert client.delete(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert client.delete(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.NO_CONTENT
+    assert fake.closed == [session_id]
+    assert client.delete(f"{SESSIONS}/{session_id}").status_code == HTTPStatus.NOT_FOUND
+
+
+def test_a_step_cannot_change_the_session_seed(policy):
+    client, fake = policy
+    session_id = _open(client, seed=7)
+    response = _step(client, session_id, _step_body(seed=8))
+    assert response.status_code == HTTPStatus.BAD_REQUEST, response.content
+    assert "seed is fixed when it opens (7)" in _error_message(response)
+    assert fake.calls == []
+    # Repeating it is fine.
+    assert _step(client, session_id, _step_body(seed=7)).status_code == HTTPStatus.OK
+    assert fake.calls[-1][1].seed == 7
+
+
+def test_msgpack_settings_are_reported_as_json(policy):
+    client, fake = policy
+    body = {"settings": {"seed": np.int64(5), "num_inference_steps": np.int64(4)}}
+    response = client.post(SESSIONS, content=pack_msgpack(body), headers=MSGPACK_HEADERS)
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    assert response.json()["settings"] == {"seed": 5, "num_inference_steps": 4}
+    session_id = response.json()["id"]
+    assert client.get(f"{SESSIONS}/{session_id}").json()["settings"]["seed"] == 5
+    # A value the parameters refuse is a 400 before anything opens.
+    body = {"settings": {"guidance_scale_action": np.float32(1.5)}}
+    response = client.post(SESSIONS, content=pack_msgpack(body), headers=MSGPACK_HEADERS)
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert len(fake.opened) == 1
+
+
+def test_openapi_documents_the_bodies_and_status_codes(policy):
+    client, _ = policy
+    paths = client.get("/openapi.json").json()["paths"]
+    create = paths[SESSIONS]["post"]
+    assert "201" in create["responses"] and "429" in create["responses"]
+    body = create["requestBody"]["content"]
+    assert set(body) == {"application/json", "application/msgpack"}
+    assert "settings" in body["application/json"]["schema"]["properties"]
+    assert "204" in paths[f"{SESSIONS}/{{session_id}}"]["delete"]["responses"]
+    step = paths[f"{SESSIONS}/{{session_id}}/steps"]["post"]
+    step_schema = step["requestBody"]["content"]["application/msgpack"]["schema"]
+    assert {"task", "observation", "parameters"} <= set(step_schema["properties"])
+    assert "$defs" not in json.dumps(step_schema)
+    assert {"404", "409"} <= set(step["responses"])
+
+
+# ---------------------------------------------------------------------------
+# Work on the workers finishes when its request is cancelled
+# ---------------------------------------------------------------------------
+
+
+class _Request:
+    """The parts of a Starlette request the action handlers read."""
+
+    def __init__(self, body: dict) -> None:
+        self._body = pack_msgpack(body)
+        self.headers = {"content-type": "application/msgpack", "accept": "application/msgpack"}
+        self.state = SimpleNamespace(server_arrival_time=0.0)
+
+    async def body(self) -> bytes:
+        return self._body
+
+
+def _serving(fake) -> serving.ActionServing:
+    return serving.ActionServing(
+        generator=fake,
+        model="fake-policy",
+        clock=SimpleNamespace(now=lambda: 0.0),
+        create_error_response=lambda message, err_type, status_code: Response(
+            content=message, status_code=status_code
+        ),
+    )
+
+
+async def _cancel_once_started(coro, gated: GatedResult):
+    task = asyncio.ensure_future(coro)
+    while not gated.started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _settle(routes: serving.ActionServing) -> None:
+    while routes._background:
+        await asyncio.wait(set(routes._background))
+
+
+def test_a_cancelled_open_is_closed_once_it_opens():
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+
+    async def scenario():
+        gated = GatedResult(FAKE_POLICY_SPEC)
+        fake.script_open(gated)
+        cancelled = _cancel_once_started(routes.create_session(_Request({})), gated)
+        await asyncio.gather(cancelled, asyncio.to_thread(_release_after_cancel, gated))
+        await _settle(routes)
+
+    asyncio.run(scenario())
+    ((session_id, _),) = fake.opened
+    # Opened for nobody, then closed, and its place given back.
+    assert fake.closed == [session_id] and fake.open_sessions == set()
+    assert routes._places_taken() == 0 and routes._sessions == {}
+
+
+def test_a_cancelled_step_still_counts_and_holds_the_session_until_it_returns():
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+
+    async def scenario():
+        response = await routes.create_session(_Request({}))
+        session_id = json.loads(response.body)["id"]
+        gated = GatedResult(
+            VisualGenOutput(action=torch.zeros(1, 4, 3), metrics=VisualGenMetrics(generation=0.1))
+        )
+        fake.script(gated)
+        cancelled = _cancel_once_started(routes.step(session_id, _Request(_step_body())), gated)
+        await cancelled
+        # The step is still running for the session: the next one is refused.
+        refused = await routes.step(session_id, _Request(_step_body()))
+        assert refused.status_code == HTTPStatus.CONFLICT
+        gated.release()
+        await _settle(routes)
+        answered = await routes.step(session_id, _Request(_step_body()))
+        assert answered.status_code == HTTPStatus.OK
+        return session_id, unpack_msgpack(answered.body)["index"]
+
+    session_id, index = asyncio.run(scenario())
+    # The cancelled step ran and counted; the next step continues after it.
+    assert index == 1 and len(fake.calls) == 2
+    assert routes._sessions[session_id].steps == 2
+
+
+def test_a_cancelled_delete_still_frees_the_session():
+    fake = FakeActionPolicy()
+    routes = _serving(fake)
+
+    async def scenario():
+        response = await routes.create_session(_Request({}))
+        session_id = json.loads(response.body)["id"]
+        gated = GatedResult(None)
+        fake.script_close(gated)
+        await _cancel_once_started(routes.delete_session(session_id), gated)
+        gated.release()
+        await _settle(routes)
+        return session_id
+
+    session_id = asyncio.run(scenario())
+    assert session_id not in routes._sessions and routes._places_taken() == 0
+
+
+def _release_after_cancel(gated: GatedResult) -> None:
+    # Released once the cancelled request has given up waiting on it.
+    time.sleep(0.2)
+    gated.release()
+
+
+def test_the_log_does_not_reuse_session_ids():
+    assert serving._ref("as_0123456789abcdef0123456789abcdef") == "as_012345…"
 
 
 # ---------------------------------------------------------------------------
@@ -543,14 +838,17 @@ def test_engine_failures_map_to_their_status(policy, result, status):
     fake.script(result)
     response = _step(client, session_id)
     assert response.status_code == status, response.content
-    assert str(result) in _error_message(response)
-    # A failed step leaves the session open.
-    assert client.get(f"{SESSIONS}/{session_id}").json()["status"] == "idle"
+    # A client or capacity error says why; a server error points to the server log.
+    expected = "failed on the server; the server log has" if status == 500 else str(result)
+    assert expected in _error_message(response)
+    # A failed step leaves the session open, and it did not count.
+    status_body = client.get(f"{SESSIONS}/{session_id}").json()
+    assert (status_body["status"], status_body["steps"]) == ("idle", 0)
 
     fake.script_open(result)
     response = client.post(SESSIONS, json={})
     assert response.status_code == status, response.content
-    assert str(result) in _error_message(response)
+    assert expected in _error_message(response)
     # A failed open holds no place in the session limit.
     assert client.get(METADATA).json()["sessions"]["open_sessions"] == 1
     _open(client)
@@ -559,6 +857,16 @@ def test_engine_failures_map_to_their_status(policy, result, status):
 # ---------------------------------------------------------------------------
 # The fake itself
 # ---------------------------------------------------------------------------
+
+
+def test_the_gated_result_fails_when_it_is_never_released():
+    released = GatedResult("done", gate_timeout_s=5.0)
+    released.release()
+    assert asyncio.run(released.aresult()) == "done"
+    stuck = GatedResult("done", gate_timeout_s=0.01)
+    with pytest.raises(TimeoutError, match="not released within 0.01 s"):
+        asyncio.run(stuck.aresult())
+    assert stuck.started.is_set()
 
 
 def test_fake_action_policy_validates_and_replays_like_the_engine():

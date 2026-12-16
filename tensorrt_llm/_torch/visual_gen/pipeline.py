@@ -1017,9 +1017,12 @@ class BasePipeline(nn.Module):
         (``POST /v1/actions/sessions``) or an offline caller calls
         ``VisualGen.open_action_session``. A pipeline that keeps episode state
         (``ActionPolicySpec.sessions``) creates it here; the session's steps then name
-        it with the ``session_id`` extra parameter. A pipeline whose sessions differ,
-        such as by robot type or camera set, returns the declaration that matches
-        ``params``.
+        it with the ``session_id`` extra parameter. A session observes what
+        :attr:`action_policy_spec` declares (its cameras, state rows, ``session_id`` and
+        ``return_video``), since steps are validated against it; a pipeline whose
+        sessions return other actions, or keep other limits, returns the declaration
+        that matches ``params``. An open whose declaration changes the inputs is undone
+        and refused as a client error.
 
         Args:
             session_id: The session's id, unique among open sessions.

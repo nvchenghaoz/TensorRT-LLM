@@ -2976,9 +2976,12 @@ class ActionSessionLimits(OpenAIBaseModel):
     max_sessions: int = Field(
         description="Sessions open at once; opening one more answers 429.")
     idle_timeout_s: float = Field(
-        description=("Seconds a session may go without a step before the "
-                     "server ends it."))
-    open_sessions: int = Field(description="Sessions open now.")
+        description=("Default seconds a session may go without a step before "
+                     "the server ends it; an opened session's idle_timeout_s "
+                     "is the one that applies to it."))
+    open_sessions: int = Field(
+        description=("Places taken now, of max_sessions: open sessions, and "
+                     "sessions still opening or having their state freed."))
 
 
 class ActionMetadataResponse(OpenAIBaseModel):
@@ -3018,7 +3021,8 @@ class ActionSessionCreateRequest(OpenAIBaseModel):
             "max_sequence_length, height, width, num_frames and frame_rate "
             "are the VisualGenParams fields of the same name; every other key "
             "is a model-specific extra parameter. A seed left out is drawn "
-            "when the session opens."))
+            "when the session opens, and every step uses the session's seed. "
+            "Values are JSON values; an array holds at most 4096 numbers."))
     model: Optional[str] = Field(
         default=None,
         description=(
@@ -3041,11 +3045,12 @@ class ActionSession(OpenAIBaseModel):
         description="'running' while a step runs, 'idle' otherwise.")
     steps: int = Field(description="Steps the session has completed.")
     idle_timeout_s: float = Field(
-        description=("Seconds the session may go without a step before the "
+        description=("Seconds this session may go without a step before the "
                      "server ends it."))
     expires_at: int = Field(
-        description=("Unix timestamp at which the server ends the session "
-                     "unless a step arrives first."))
+        description=("Unix timestamp at which the session ends unless a step "
+                     "arrives first. The server frees its state at the next "
+                     "action request after that time."))
     settings: Dict[str, Any] = Field(
         description="The session's settings, with the seed it uses.")
     meta: ActionSessionMeta = Field(
@@ -3074,7 +3079,8 @@ class ActionStepRequest(OpenAIBaseModel):
     parameters: Dict[str, Any] = Field(
         default_factory=dict,
         description=("Parameters of this step only, such as return_video, "
-                     "over the session's settings."))
+                     "over the session's settings. The seed is fixed when the "
+                     "session opens: leave it out or repeat it."))
     output_format: Optional[Literal["list", "numpy"]] = Field(
         default=None,
         description=(

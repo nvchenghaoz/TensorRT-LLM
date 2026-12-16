@@ -195,20 +195,46 @@ class _ActionSessionResult(VisualGenResult):
     ``None`` when it closes one. A failure raises as a failed single-prompt generation
     does: ``ValueError`` for the client's errors, ``MemoryError`` for capacity and
     ``RuntimeError`` otherwise.
+
+    A wait that times out, or is cancelled, leaves the call running and its answer
+    waiting on the handle: a timeout raises ``TimeoutError``, and a later wait on the
+    same handle, blocking or async, returns the answer. A session whose open is no
+    longer awaited still opens; closing its id frees it, because calls run in the order
+    they are made.
     """
 
     def __init__(self, request_id: int, executor: "DiffusionRemoteClient", op: str):
         super().__init__(request_id, executor)
         self._op = op
 
-    def _build_resolved(self, response: "DiffusionResponse"):
+    async def aresult(self, timeout: Optional[float] = None) -> Optional["ActionPolicySpec"]:
+        if self._finished:
+            return self._resolved_value()
+        future = asyncio.run_coroutine_threadsafe(
+            self.executor.await_responses(self.request_id, timeout=timeout),
+            self.executor._event_loop,
+        )
+        response = await asyncio.wrap_future(future)
+        if response is None:
+            # Unlike a generation's, the answer is small and the caller may still need it
+            # (an open session holds a worker's episode), so it is not abandoned.
+            raise TimeoutError(
+                f"Action session {self._op} did not finish within {timeout} s. It may still "
+                "finish: wait on this handle again"
+                + (", or close the session to free it." if self._op == "open" else ".")
+            )
+        self._resolved = self._build_resolved(response)
+        self._finished = True
+        return self._resolved_value()
+
+    def _build_resolved(self, response: "DiffusionResponse") -> Any:
         self._error_type = getattr(response, "error_type", None)
         if response.error_msg is not None:
             return VisualGenOutput(request_id=self.request_id, error=response.error_msg)
         return response.output
 
-    def _resolved_value(self):
-        # An error, or the timeout of aresult(), resolves to a VisualGenOutput.
+    def _resolved_value(self) -> Optional["ActionPolicySpec"]:
+        # An error resolves to a VisualGenOutput.
         if isinstance(self._resolved, VisualGenOutput):
             message = f"Action session {self._op} failed: {self._resolved.error}"
             error_type = getattr(self, "_error_type", None)
@@ -347,8 +373,9 @@ class VisualGen:
         ``None`` unless the pipeline is an action policy. Names the camera views
         an observation carries, the layouts of state and action rows, and whether
         the pipeline keeps an episode per open session. The observation travels in
-        ``extra_params`` (see ``extra_param_specs``). A session can differ:
-        :meth:`open_action_session` returns the declaration of the one it opens.
+        ``extra_params`` (see ``extra_param_specs``). Every session observes what this
+        declares; what one returns can differ, and :meth:`open_action_session` returns
+        its declaration.
         ``trtllm-serve`` reports this one on ``GET /v1/actions/metadata``.
         """
         return self.executor.action_policy_spec
@@ -486,7 +513,12 @@ class VisualGen:
         # broadcasting the resolved value keeps multi-rank parallelism
         # (cfg_size, ulysses_size) deterministic.
         if resolved_params.seed is None:
+            explicit = "seed" in resolved_params.model_fields_set
             resolved_params.seed = secrets.randbits(63)
+            if not explicit:
+                # A drawn seed is not the caller's: a pipeline that fixes the seed of a
+                # session's episode tells "left out" from an explicit value by this.
+                resolved_params.model_fields_set.discard("seed")
 
         # Resolve references to bytes here, on the coordinator, before the
         # request is broadcast. Serve has already read ``path`` references to

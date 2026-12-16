@@ -272,12 +272,15 @@ def test_batch_split_success_image():
 
 
 def test_batch_split_shares_extras():
-    """Extras describe the batched call as a whole, so every item shares the dict."""
+    """Each item gets its own action rows; extras describe the batched call, so items share them."""
     extras = {"commands": [1, 2]}
-    pipeline_out = PipelineOutput(action=torch.zeros(2, 4, 3), extras=extras)
+    action = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+    pipeline_out = PipelineOutput(action=action, extras=extras)
     resp = DiffusionResponse(request_id=8, output=pipeline_out, generation=1.0)
     items = split_visual_gen_output(resp, batch_size=2)
     assert [item.action.shape for item in items] == [(4, 3), (4, 3)]
+    for index, item in enumerate(items):
+        assert torch.equal(item.action, action[index])
     assert all(item.extras is extras for item in items)
 
 

@@ -142,6 +142,10 @@ def test_a_valid_observation_passes():
     )
     # Integer state rows are numbers too.
     _validate({STATE_PARAM: np.zeros((1, 8), dtype=np.int64)})
+    # Float frames may reach both ends of [0, 1].
+    edges = np.zeros((2, 4, 6, 3), dtype=np.float64)
+    edges[1] = 1.0
+    _validate({IMAGES_PARAM: {"exterior": edges, "wrist": edges.astype(np.float16)}})
 
 
 @pytest.mark.parametrize(
@@ -161,6 +165,22 @@ def test_a_valid_observation_passes():
         ),
         ({IMAGES_PARAM: {"exterior": _frames(0), "wrist": _frames()}}, "got shape [0, 4, 6, 3]"),
         ({IMAGES_PARAM: {"exterior": _frames(1, np.int16), "wrist": _frames()}}, "int16"),
+        (
+            {IMAGES_PARAM: {"exterior": _frames(1, np.float32) + 255.0, "wrist": _frames()}},
+            "finite and in [0, 1]",
+        ),
+        (
+            {IMAGES_PARAM: {"exterior": _frames(1, np.float32) - 0.5, "wrist": _frames()}},
+            "finite and in [0, 1]",
+        ),
+        (
+            {IMAGES_PARAM: {"exterior": _frames(1, np.float32) * np.nan, "wrist": _frames()}},
+            "finite and in [0, 1]",
+        ),
+        (
+            {IMAGES_PARAM: {"exterior": _frames(1, np.float64) + np.inf, "wrist": _frames()}},
+            "finite and in [0, 1]",
+        ),
         ({STATE_PARAM: np.zeros((1, 7), np.float32)}, "expected state rows [T, 8]"),
         ({STATE_PARAM: np.zeros(8, np.float32)}, "got shape [8]"),
         ({STATE_PARAM: [[0.0] * 8]}, "numpy array"),
@@ -177,6 +197,10 @@ def test_a_valid_observation_passes():
         "four-channels",
         "no-frames",
         "int16-frames",
+        "float-frames-in-0-255",
+        "negative-float-frames",
+        "nan-frames",
+        "infinite-frames",
         "state-width",
         "state-row",
         "state-as-list",
@@ -278,6 +302,7 @@ class _OneRankExecutor:
         self.worker = DiffusionExecutor.__new__(DiffusionExecutor)
         self.worker.pipeline = pipeline
         self.worker.rank = 0
+        self.worker.world_size = 1
         self.worker.device_id = 0
         self.worker.response_queue = queue.Queue()
         self.default_generation_params = {"num_inference_steps": 4}
@@ -297,7 +322,8 @@ class _OneRankExecutor:
         for request in requests:
             request = pickle.loads(pickle.dumps(request))
             self.requests.append(request)
-            self.worker._process_action_session(request)
+            # The entry point every serve loop calls, the streaming one included.
+            self.worker.process_request(request)
         return [request.request_id for request in requests]
 
     async def await_responses(self, request_id, timeout=None):
@@ -382,13 +408,163 @@ def test_session_failures_raise_by_their_class(one_rank):
     assert len(executor.requests) == sent and pipeline.opened == []
 
 
+def _worker(pipeline: _SessionPipeline, *, rank: int, world_size: int) -> DiffusionExecutor:
+    worker = DiffusionExecutor.__new__(DiffusionExecutor)
+    worker.pipeline, worker.rank, worker.world_size, worker.device_id = (
+        pipeline,
+        rank,
+        world_size,
+        rank,
+    )
+    worker.response_queue = queue.Queue()
+    return worker
+
+
+def _open_request(robot: str = "droid") -> DiffusionRequest:
+    params = VisualGenParams(seed=1, extra_params={"robot": robot})
+    return DiffusionRequest(
+        request_id=5,
+        prompt=[],
+        action_session=ActionSessionCall(op="open", session_id="s", params=params),
+    )
+
+
 def test_only_rank_zero_answers_a_session_call():
     pipeline = _SessionPipeline(SPEC)
-    worker = DiffusionExecutor.__new__(DiffusionExecutor)
-    worker.pipeline, worker.rank, worker.device_id = pipeline, 1, 1
-    worker.response_queue = queue.Queue()
+    worker = _worker(pipeline, rank=1, world_size=1)
     request = DiffusionRequest(
         request_id=5, prompt=[], action_session=ActionSessionCall(op="close", session_id="s")
     )
-    worker._process_action_session(request)
+    worker.process_request(request)
     assert pipeline.closed == ["s"] and worker.response_queue.empty()
+
+
+def test_a_session_opens_only_where_every_rank_opens_it(monkeypatch):
+    """Rank 0 opened the session, rank 1 refused it: rank 0 closes it and answers the failure."""
+    from tensorrt_llm._torch.visual_gen import executor as executor_module
+
+    def gather_with_a_failed_peer(outcomes, mine):
+        outcomes[0] = mine
+        outcomes[1] = (1, "no such robot", "client")
+
+    monkeypatch.setattr(executor_module.dist, "all_gather_object", gather_with_a_failed_peer)
+    pipeline = _SessionPipeline(SPEC)
+    worker = _worker(pipeline, rank=0, world_size=2)
+    worker.process_request(_open_request())
+    response = worker.response_queue.get_nowait()
+    assert response.output is None
+    assert (response.error_msg, response.error_type) == ("rank 1: no such robot", "client")
+    assert [session_id for session_id, _ in pipeline.opened] == ["s"]
+    assert pipeline.closed == ["s"]
+
+
+def test_a_session_that_changes_the_inputs_is_undone():
+    """Steps are validated against the startup declaration: an open that changes it fails."""
+
+    class _OtherRig(_SessionPipeline):
+        def open_action_session(self, session_id, params):
+            super().open_action_session(session_id, params)
+            return SPEC.model_copy(update={"camera_keys": ["wrist"], "state_dim": 3})
+
+    pipeline = _OtherRig(SPEC)
+    worker = _worker(pipeline, rank=0, world_size=1)
+    worker.process_request(_open_request())
+    response = worker.response_queue.get_nowait()
+    assert response.output is None and response.error_type == "client"
+    assert "change its inputs (camera_keys, state_dim)" in response.error_msg
+    assert pipeline.closed == ["s"]
+
+
+def test_a_session_may_return_other_actions():
+    class _VideoOnly(_SessionPipeline):
+        def open_action_session(self, session_id, params):
+            super().open_action_session(session_id, params)
+            return SPEC.model_copy(update={"action_horizon": None, "action_dim": None})
+
+    pipeline = _VideoOnly(SPEC)
+    worker = _worker(pipeline, rank=0, world_size=1)
+    worker.process_request(_open_request())
+    response = worker.response_queue.get_nowait()
+    assert response.error_msg is None and response.output.action_dim is None
+    assert pipeline.closed == []
+
+
+def test_a_session_answers_success_when_every_rank_opened_it(monkeypatch):
+    from tensorrt_llm._torch.visual_gen import executor as executor_module
+
+    def gather_all_ok(outcomes, mine):
+        outcomes[:] = [mine, None]
+
+    monkeypatch.setattr(executor_module.dist, "all_gather_object", gather_all_ok)
+    pipeline = _SessionPipeline(SPEC)
+    worker = _worker(pipeline, rank=0, world_size=2)
+    worker.process_request(_open_request())
+    response = worker.response_queue.get_nowait()
+    assert response.output == SPEC and response.error_msg is None
+    assert pipeline.closed == []
+
+
+class _LateExecutor(_OneRankExecutor):
+    """Answers a session call only after the first wait for it has timed out."""
+
+    def __init__(self, pipeline: _SessionPipeline) -> None:
+        super().__init__(pipeline)
+        self.waits = 0
+
+    async def await_responses(self, request_id, timeout=None):
+        self.waits += 1
+        if self.waits == 1:
+            return None  # the wait timed out; the worker answers later
+        return await super().await_responses(request_id, timeout)
+
+    async def abandon_request_id(self, request_id):
+        raise AssertionError("a session call's answer must not be abandoned")
+
+
+def test_a_timed_out_open_can_be_waited_for_again():
+    from tensorrt_llm.visual_gen.visual_gen import VisualGen
+
+    pipeline = _SessionPipeline(SPEC)
+    executor = _LateExecutor(pipeline)
+    with patch.object(VisualGen, "__init__", lambda self, *args, **kwargs: None):
+        visual_gen = VisualGen.__new__(VisualGen)
+    visual_gen.executor = executor
+    visual_gen._req_counter = itertools.count()
+    try:
+        handle = visual_gen.open_action_session_async("late", VisualGenParams(seed=2))
+        with pytest.raises(TimeoutError, match="wait on this handle again"):
+            handle.result(timeout=0.01)
+        # The answer was kept: the same handle returns it, and the session is open.
+        assert handle.result() == SPEC
+        assert asyncio.run(handle.aresult()) == SPEC
+        assert [session_id for session_id, _ in pipeline.opened] == ["late"]
+    finally:
+        executor.stop()
+        visual_gen.executor = None
+
+
+def test_a_drawn_seed_is_not_the_callers():
+    """generate_async draws a missing seed without marking it as set by the caller."""
+    from tensorrt_llm.visual_gen.visual_gen import VisualGen
+
+    sent: list[DiffusionRequest] = []
+    with patch.object(VisualGen, "__init__", lambda self, *args, **kwargs: None):
+        visual_gen = VisualGen.__new__(VisualGen)
+    visual_gen.executor = SimpleNamespace(
+        default_generation_params={},
+        extra_param_specs={},
+        ref_slot_specs={},
+        enqueue_requests=lambda requests: sent.extend(requests),
+    )
+    visual_gen._req_counter = itertools.count()
+    try:
+        for params in (VisualGenParams(), VisualGenParams(seed=None), VisualGenParams(seed=4)):
+            visual_gen.generate_async("t", params)
+        left_out, explicit_null, explicit = (request.params for request in sent)
+        assert isinstance(left_out.seed, int) and "seed" not in left_out.model_fields_set
+        assert isinstance(explicit_null.seed, int) and "seed" in explicit_null.model_fields_set
+        assert explicit.seed == 4 and "seed" in explicit.model_fields_set
+        # The intent survives the trip to the workers.
+        assert "seed" not in pickle.loads(pickle.dumps(left_out)).model_fields_set
+    finally:
+        visual_gen.executor = None

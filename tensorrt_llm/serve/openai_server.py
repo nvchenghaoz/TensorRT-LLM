@@ -123,7 +123,6 @@ from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
                                                MultiFrontendServing,
                                                SharedClockOffset,
                                                follow_clock_offset)
-from tensorrt_llm.serve.openai_action_routes import attach_action_routes
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionNamedToolChoiceParam, ChatCompletionRequest,
     ChatCompletionResponse, ChatCompletionResponseChoice,
@@ -1120,6 +1119,15 @@ class OpenAIServer(_VideoRoutesMixin):
             model=self.model,
             health_probe=self._health_probe,
             readiness_probe=self._frontend_is_ready)
+        if self.server_role is ServerRole.VISUAL_GEN:
+            # Imported here: only a VisualGen server serves action sessions.
+            from tensorrt_llm.serve.api.visual_gen.actions.serving import \
+                ActionServing
+            self.app.state.visual_gen_serving_actions = ActionServing(
+                generator=self.generator,
+                model=self.model,
+                clock=self._adjusted_steady_clock,
+                create_error_response=self.create_error_response)
         attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
         if self.server_role is ServerRole.VISUAL_GEN:
@@ -2131,15 +2139,6 @@ class OpenAIServer(_VideoRoutesMixin):
                                self.delete_video,
                                methods=["DELETE"])
         self._register_memory_report_route()
-
-        # Action policy endpoints: sessions of an action policy as REST
-        # resources. A model that declares no action policy answers them
-        # with 501.
-        attach_action_routes(self.app,
-                             generator=self.generator,
-                             model=self.model,
-                             clock=self._adjusted_steady_clock,
-                             create_error_response=self.create_error_response)
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""

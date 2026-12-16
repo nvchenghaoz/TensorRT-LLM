@@ -9,8 +9,8 @@ In JSON, an array is a nested list, or ``{"values": <nested list>, "dtype": ...,
 "shape": [...]}``.
 
 This module turns a session's settings and a step into the inputs of
-``VisualGen.generate`` and encodes a response body; ``openai_action_routes.py`` owns the
-HTTP handling and the sessions.
+``VisualGen.generate`` and encodes a response body; ``serve/api/visual_gen/actions/``
+owns the HTTP handling and the sessions.
 """
 
 import json
@@ -28,6 +28,7 @@ __all__ = [
     "decode_observation_arrays",
     "encode_action_body",
     "is_msgpack",
+    "json_values",
     "pack_msgpack",
     "split_action_inputs",
     "to_host_arrays",
@@ -79,6 +80,12 @@ _TORCH_DTYPES_NUMPY_HAS = (
     torch.float32,
     torch.float64,
 )
+# Unsigned integers wider than a byte have numpy dtypes too; torch converts them with a
+# lossless widening copy where .numpy() does not take them.
+_TORCH_UNSIGNED_WIDE = {
+    torch.uint16: (torch.int32, np.uint16),
+    torch.uint32: (torch.int64, np.uint32),
+}
 
 
 def is_msgpack(content_type: str) -> bool:
@@ -294,10 +301,17 @@ def split_action_inputs(
 def to_host_arrays(value: Any) -> Any:
     """Copy tensors in a result to numpy, recursively; other values pass unchanged.
 
-    Dtypes numpy lacks (bfloat16, fp8) become float32.
+    Integer and bool tensors keep their values exactly, unsigned ones included; float
+    dtypes numpy lacks (bfloat16, fp8) become float32.
     """
     if isinstance(value, torch.Tensor):
         tensor = value.detach().cpu()
+        if tensor.dtype in _TORCH_UNSIGNED_WIDE:
+            wide, numpy_dtype = _TORCH_UNSIGNED_WIDE[tensor.dtype]
+            return tensor.to(wide).numpy().astype(numpy_dtype)
+        if tensor.dtype == torch.uint64:
+            # No wider signed type: reinterpret the bits, which are the same in numpy.
+            return tensor.view(torch.int64).numpy().view(np.uint64)
         if tensor.dtype not in _TORCH_DTYPES_NUMPY_HAS:
             tensor = tensor.float()
         return tensor.numpy()
@@ -318,6 +332,45 @@ def _arrays_to_lists(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_arrays_to_lists(item) for item in value]
     return value
+
+
+def json_values(value: Any, *, max_array_values: int | None = None) -> Any:
+    """``value`` as JSON values: numpy arrays and scalars become lists and numbers.
+
+    Args:
+        value: Python and numpy values, as a request body decodes to.
+        max_array_values: The most values a numpy array may hold, checked before it
+            becomes a list; ``None`` for no limit.
+
+    Raises:
+        ValueError: A value JSON cannot hold, such as bytes, a non-string key or a
+            non-finite float, or an array above ``max_array_values``.
+    """
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind not in _NUMERIC_KINDS:
+            raise ValueError(f"a {value.dtype} array is not a JSON value")
+        if max_array_values is not None and value.size > max_array_values:
+            raise ValueError(
+                f"an array of {value.size} values is above the {max_array_values} this field takes"
+            )
+        value = value.tolist()
+    elif isinstance(value, np.generic):
+        value = value.item()
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{value} is not a JSON number")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [json_values(item, max_array_values=max_array_values) for item in value]
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise ValueError("JSON object keys must be strings")
+        return {
+            key: json_values(item, max_array_values=max_array_values) for key, item in value.items()
+        }
+    raise ValueError(f"a {type(value).__name__} is not a JSON value")
 
 
 def encode_action_body(body: Any, *, msgpack_body: bool, numpy_arrays: bool) -> bytes:

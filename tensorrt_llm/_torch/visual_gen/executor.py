@@ -678,9 +678,6 @@ class DiffusionExecutor:
                 break
 
             logger.info(f"Worker {self.device_id}: Processing request {req.request_id}")
-            if req.action_session is not None:
-                self._process_action_session(req)
-                continue
             if req.batch_info is not None:
                 logger.info(
                     f"Dynamic batch: requests={req.batch_info.request_ids}, "
@@ -724,37 +721,77 @@ class DiffusionExecutor:
                     params.extra_params[key] = spec.default
 
     def _process_action_session(self, req: DiffusionRequest) -> None:
-        """Open or close a session of an action policy on this rank; rank 0 answers.
+        """Open or close a session of an action policy on every rank; rank 0 answers.
 
         Opening answers with the session's ``ActionPolicySpec`` as the response's
         ``output``, closing with ``None``. A failure answers with its message and the
-        pipeline's failure class, as a failed generation does.
+        pipeline's failure class, as a failed generation does. With several ranks, the
+        call succeeds only where it succeeds on every rank: a rank that opened a session
+        that another rank failed to open closes it again, so no rank keeps an episode
+        the client was told does not exist.
         """
+        from tensorrt_llm._torch.visual_gen.action_policy import changed_session_inputs
+
         call = req.action_session
+        output = None
+        failure: Optional[Exception] = None
+        error_type: Optional[str] = None
         try:
             if call.op == "open":
                 output = self.pipeline.open_action_session(call.session_id, call.params)
+                mismatch = changed_session_inputs(self.pipeline.action_policy_spec, output)
+                if mismatch:
+                    # Steps are validated against the startup declaration, so a session
+                    # must observe what it declares; undo the open before answering.
+                    self.pipeline.close_action_session(call.session_id)
+                    error_type = "client"
+                    raise ValueError(
+                        f"the session's settings change its inputs ({', '.join(mismatch)}); "
+                        "this server serves sessions that observe what its policy declares"
+                    )
             elif call.op == "close":
                 self.pipeline.close_action_session(call.session_id)
-                output = None
             else:
                 raise ValueError(f"unknown action session call {call.op!r}")
-            response = DiffusionResponse(request_id=req.request_id, output=output)
         except Exception as e:
+            failure = e
             logger.error(
-                f"Worker {self.device_id}: action session {call.op} of {call.session_id!r} "
-                f"failed: {e}"
+                f"Worker {self.device_id}: action session {call.op} failed on rank {self.rank}: {e}"
             )
-            response = DiffusionResponse(
-                request_id=req.request_id,
-                error_msg=str(e),
-                error_type=self.pipeline.classify_request_failure(e),
+        error_msg = None
+        if failure is not None:
+            error_msg = str(failure) or type(failure).__name__
+            error_type = error_type or self.pipeline.classify_request_failure(failure)
+        if self.world_size > 1:
+            outcomes: List[Optional[tuple]] = [None] * self.world_size
+            dist.all_gather_object(
+                outcomes, None if failure is None else (self.rank, error_msg, error_type)
             )
+            failed = [outcome for outcome in outcomes if outcome is not None]
+            if failed and failure is None:
+                if call.op == "open":
+                    # Another rank refused the session: undo this rank's open.
+                    self.pipeline.close_action_session(call.session_id)
+                rank, message, error_type = failed[0]
+                error_msg = f"rank {rank}: {message}"
         if self.rank == 0:
+            if error_msg is None:
+                response = DiffusionResponse(request_id=req.request_id, output=output)
+            else:
+                response = DiffusionResponse(
+                    request_id=req.request_id, error_msg=error_msg, error_type=error_type
+                )
             self.response_queue.put(response)
 
     def process_request(self, req: DiffusionRequest):
-        """Run one pipeline call and respond to every original request."""
+        """Run one pipeline call and respond to every original request.
+
+        A session call of an action policy runs the pipeline's session hook instead (see
+        :meth:`_process_action_session`); every serve loop dispatches here.
+        """
+        if req.action_session is not None:
+            self._process_action_session(req)
+            return
         request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
         pending_request_ids = deque(request_ids)
         log_cuda_memory = _cuda_memory_logging_enabled()

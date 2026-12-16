@@ -102,8 +102,12 @@ def test_a_failed_request_is_reported_after_its_error_response(monkeypatch):
             (type(error), executor.response_queue.qsize())
         ),
     )
+    # The shape of a DiffusionRequest for a generation: no session call.
     request = SimpleNamespace(
-        request_id=7, batch_info=None, params=SimpleNamespace(extra_params=None)
+        request_id=7,
+        batch_info=None,
+        params=SimpleNamespace(extra_params=None),
+        action_session=None,
     )
 
     executor.process_request(request)

@@ -127,6 +127,19 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="serve/api/visual_gen/ does not import the LLM runtime",
+        importers=("tensorrt_llm.serve.api.visual_gen",),
+        forbidden=(
+            "tensorrt_llm.executor",
+            "tensorrt_llm._torch.pyexecutor",
+            "tensorrt_llm.llmapi.llm",
+        ),
+        fix=(
+            "VisualGen endpoints serve the VisualGen generator that the composition root "
+            "injects through their serving object; they never reach the LLM runtime."
+        ),
+    ),
+    Contract(
         name="serve/api/ and serve/_base/ do not import the composition root",
         importers=("tensorrt_llm.serve.api", "tensorrt_llm.serve._base"),
         forbidden=("tensorrt_llm.serve.openai_server", "tensorrt_llm.serve.app"),

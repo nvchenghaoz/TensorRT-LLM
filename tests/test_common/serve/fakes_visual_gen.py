@@ -97,20 +97,23 @@ class GatedResult(_ResolvedResult):
     """A scripted outcome that resolves only once :meth:`release` is called.
 
     ``started`` is set when a caller starts waiting, so a test can act while the call
-    runs, such as send a second step of the same session.
+    runs, such as send a second step of the same session. A wait raises
+    ``TimeoutError`` when the test never releases the gate within ``gate_timeout_s``.
     """
 
-    def __init__(self, result: Any) -> None:
+    def __init__(self, result: Any, *, gate_timeout_s: float = 30.0) -> None:
         super().__init__(result)
         self.started = threading.Event()
         self._gate = threading.Event()
+        self._gate_timeout_s = gate_timeout_s
 
     def release(self) -> None:
         self._gate.set()
 
     async def aresult(self, timeout: float | None = None) -> Any:
         self.started.set()
-        await asyncio.to_thread(self._gate.wait, 30)
+        if not await asyncio.to_thread(self._gate.wait, self._gate_timeout_s):
+            raise TimeoutError(f"the gate was not released within {self._gate_timeout_s} s")
         return self.result(timeout)
 
 
@@ -128,8 +131,11 @@ class FakeActionPolicy(FakeVisualGen):
     client error, as a pipeline that keeps episodes fails it.
 
     ``open_action_session_async`` and ``close_action_session_async`` record the
-    sessions in ``opened`` and ``closed`` and keep ``open_sessions`` current. An open
-    resolves to the declaration, or to the outcome queued with :meth:`script_open`.
+    sessions in ``opened`` and ``closed`` and keep ``open_sessions`` current; ``events``
+    lists the opens and closes in order. An open resolves to the declaration, or to the
+    outcome queued with :meth:`script_open`; a close to ``None``, or to the outcome
+    queued with :meth:`script_close`. A scripted handle (``GatedResult``) is returned
+    as is, and the session counts as open or closed when the call is made.
     """
 
     def __init__(
@@ -152,16 +158,22 @@ class FakeActionPolicy(FakeVisualGen):
         self.opened: list[tuple[str, VisualGenParams]] = []
         self.closed: list[str] = []
         self.open_sessions: set[str] = set()
+        self.events: list[tuple[str, str]] = []
         self._scripted: collections.deque[Any] = collections.deque()
         self._scripted_opens: collections.deque[Any] = collections.deque()
+        self._scripted_closes: collections.deque[Any] = collections.deque()
 
     def script(self, result: VisualGenOutput | BaseException | _ResolvedResult) -> None:
         """Queue the outcome of a later call: an output, the exception it raises, or a handle."""
         self._scripted.append(result)
 
-    def script_open(self, result: ActionPolicySpec | BaseException) -> None:
-        """Queue the outcome of a later open: the session's declaration, or the exception it raises."""
+    def script_open(self, result: ActionPolicySpec | BaseException | _ResolvedResult) -> None:
+        """Queue the outcome of a later open: the session's declaration, the exception it raises, or a handle."""
         self._scripted_opens.append(result)
+
+    def script_close(self, result: BaseException | _ResolvedResult | None) -> None:
+        """Queue the outcome of a later close: ``None``, the exception it raises, or a handle."""
+        self._scripted_closes.append(result)
 
     def _validated(self, params: VisualGenParams | None) -> VisualGenParams:
         executor = self.executor
@@ -183,14 +195,20 @@ class FakeActionPolicy(FakeVisualGen):
         result = self._scripted_opens.popleft() if self._scripted_opens else None
         if result is None:
             result = self.executor.action_policy_spec
-        if not isinstance(result, BaseException):
+        outcome = result._result if isinstance(result, _ResolvedResult) else result
+        if not isinstance(outcome, BaseException):
             self.open_sessions.add(session_id)
-        return _ResolvedResult(result)
+            self.events.append(("open", session_id))
+        return result if isinstance(result, _ResolvedResult) else _ResolvedResult(result)
 
     def close_action_session_async(self, session_id: str) -> _ResolvedResult:
-        self.closed.append(session_id)
-        self.open_sessions.discard(session_id)
-        return _ResolvedResult(None)
+        result = self._scripted_closes.popleft() if self._scripted_closes else None
+        outcome = result._result if isinstance(result, _ResolvedResult) else result
+        if not isinstance(outcome, BaseException):
+            self.closed.append(session_id)
+            self.open_sessions.discard(session_id)
+            self.events.append(("close", session_id))
+        return result if isinstance(result, _ResolvedResult) else _ResolvedResult(result)
 
     def generate_async(self, inputs: str, params: VisualGenParams | None = None) -> _ResolvedResult:
         params = self._validated(params)
