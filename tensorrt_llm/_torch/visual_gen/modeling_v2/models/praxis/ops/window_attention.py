@@ -7,7 +7,7 @@
 An implementation derives what it needs from the layout (a dense mask, a block mask, or spans of a
 shared prefix plus the query's own chunk) and caches it per layout. On CUDA it runs compiled
 FlexAttention with a block mask, on every architecture; elsewhere it runs the reference,
-:func:`dense_window_attention`, SDPA with a dense mask.
+:func:`dense_window_attention`, SDPA with a dense mask (its math kernel on CPU).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 from .window_layout import WindowLayout, window_block_mask, window_mask
@@ -72,6 +73,10 @@ def window_attention(
 def dense_window_attention(q: Tensor, k: Tensor, v: Tensor, layout: WindowLayout) -> Tensor:
     """The reference of :func:`window_attention` on any device: SDPA with the dense mask.
 
+    On CPU it runs SDPA's math kernel. The CPU flash kernel that SDPA picks there by default returned
+    wrong rows for a first-call window once ``torch.set_num_threads(1)`` and back had run in the process
+    (torch 2.15.0a0 of the 2026-12 TensorRT-LLM nightlies); the math kernel is exact.
+
     Args:
         q: ``[B, Hq, N, D]`` queries.
         k: ``[B, Hkv, N, D]`` keys, ``Hq % Hkv == 0``.
@@ -82,9 +87,11 @@ def dense_window_attention(q: Tensor, k: Tensor, v: Tensor, layout: WindowLayout
         ``[B, Hq, N, D]`` in the dtype of ``q``, with the default ``1 / sqrt(D)`` scale.
     """
     _check_window(q, layout)
-    return F.scaled_dot_product_attention(
-        q, k, v, attn_mask=_dense_mask(layout, q.device)[None, None], enable_gqa=True
-    )
+    mask = _dense_mask(layout, q.device)[None, None]
+    if q.device.type != "cpu":
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+    with sdpa_kernel(SDPBackend.MATH):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
 
 
 def _check_window(q: Tensor, layout: WindowLayout) -> None:

@@ -112,6 +112,25 @@ def test_window_attention_rejects_a_sequence_of_another_layout():
         window_attention(q[:, :, 1:], k[:, :, 1:], v[:, :, 1:], window)
 
 
+def test_the_cpu_reference_runs_on_sdpa_math(monkeypatch):
+    """On CPU the reference runs SDPA's math kernel, not the CPU flash kernel (see its doc)."""
+    window = WINDOWS["droid_first_call"]
+    q, k, v = _qkv(window, heads=4, kv_heads=2, dim=16, dtype=torch.float32)
+    sdpa = F.scaled_dot_product_attention
+    enabled = []
+
+    def record(*args, **kwargs):
+        enabled.append(
+            (torch.backends.cuda.flash_sdp_enabled(), torch.backends.cuda.math_sdp_enabled())
+        )
+        return sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(window_attention_op.F, "scaled_dot_product_attention", record)
+    out = dense_window_attention(q, k, v, window)
+    assert enabled == [(False, True)]
+    torch.testing.assert_close(out.double(), _span_attention(q, k, v, window), rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention path runs on CUDA")
 @pytest.mark.parametrize("flex_backend", ["flash", "triton"])
 def test_flex_block_mask_matches_the_dense_mask_on_cuda(flex_backend):
