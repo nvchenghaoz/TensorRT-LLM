@@ -36,6 +36,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.praxis1.pipeline i
     Praxis1Pipeline,
     PraxisRequestError,
 )
+from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
 pytestmark = pytest.mark.cpu_only
@@ -350,8 +351,8 @@ def _session_request(embodiment: str, session_id: str, params: VisualGenParams |
     return _request(["pick"], params, images=images, state=state, session_id=session_id)
 
 
-def test_a_call_commits_only_when_its_output_is_built():
-    """A failed video decode rolls the episode back, so the client can send the step again."""
+def test_a_call_commits_only_when_its_output_is_built(monkeypatch):
+    """A call whose video decode or timing fails rolls the episode back, for the client to retry."""
     policy = _Policy(_commands("bimanual"))
     pipeline = _pipeline("bimanual", policy)
     pipeline.open_action_session("a", VisualGenParams(seed=1))
@@ -368,6 +369,22 @@ def test_a_call_commits_only_when_its_output_is_built():
     assert episode.events == ["commit", "rollback", "commit"]
     # Only a call that returns the video keeps it.
     assert episode.need_video == [False, True, True]
+
+    # Finishing the call's timings is part of the call too.
+    fill = CudaPhaseTimer.fill
+    failures = iter([RuntimeError("timing failed")])
+
+    def fill_once(self, output):
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        return fill(self, output)
+
+    monkeypatch.setattr(CudaPhaseTimer, "fill", fill_once)
+    with pytest.raises(RuntimeError, match="timing failed"):
+        pipeline.infer(request)
+    assert pipeline.infer(request).video is not None
+    assert episode.events == ["commit", "rollback", "commit", "rollback", "commit"]
 
 
 def test_the_profiler_follows_the_euler_updates():

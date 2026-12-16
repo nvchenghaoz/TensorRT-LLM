@@ -408,8 +408,9 @@ class Praxis1Pipeline(BasePipeline):
         # The profiler's windows follow the sampler's Euler updates.
         profiled = self._profile_denoise_steps(range(sampler.num_steps))
         try:
-            # The episode moves on only if the whole call succeeds, the optional video included:
-            # a call that fails leaves it where it was, and the client can send it again.
+            # The episode moves on only if the whole call succeeds, the optional video and the
+            # timings included: a call that fails leaves it where it was, and the client can
+            # send it again.
             with episode.call():
                 return_video = bool(extra.get("return_video"))
                 result = episode.run(
@@ -431,6 +432,7 @@ class Praxis1Pipeline(BasePipeline):
                     extras={"commands": result.commands},
                 )
                 timer.mark_end()
+                output = timer.fill(output)
         finally:
             profiled.close()
-        return timer.fill(output)
+        return output
