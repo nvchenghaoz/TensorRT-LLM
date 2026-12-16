@@ -26,7 +26,6 @@ _IMPORT_CALLS = {"__import__", "find_spec", "import_module"}
 
 # VisualGen runtime services and TensorRT-LLM utilities.
 _SERVICES = {
-    "ops/moe.py": {"tensorrt_llm._utils.get_sm_version"},
     "ops/window_attention.py": {f"{_TORCH}.cute_dsl_utils.load_flash_attn_cute_forward"},
     "pipeline_registry.py": {
         "tensorrt_llm._utils.get_sm_version",
@@ -34,6 +33,8 @@ _SERVICES = {
         f"{_VG}.pipeline.BasePipeline",
     },
     "policy/episode.py": {"tensorrt_llm._utils.maybe_pin_memory"},
+    "policy/rig_droid.py": {"tensorrt_llm._utils.maybe_pin_memory"},
+    "policy/rig_yam.py": {"tensorrt_llm._utils.maybe_pin_memory"},
     "praxis1/pipeline.py": {
         f"{_TORCH}.autotuner.autotune",
         "tensorrt_llm.llmapi.utils.download_hf_model",
@@ -69,6 +70,51 @@ _THIRD_PARTY = {
         "transformers.Qwen3_5TextModel",
     },
     "components/vae.py": {"diffusers.AutoencoderKLWan", "safetensors.torch.load_file"},
+}
+# The served SM120 kernels (serving.py): Triton kernels, FlashInfer (FA2 window attention, the CUTLASS
+# headers of the VAE conv, the fused MoE kept as an alternative implementation) and the cuDNN frontend
+# (pinned VAE conv configs). The fused VAE also rebuilds the Wan2.2 VAE's blocks from diffusers' modules,
+# which requirements.txt pins (diffusers>=0.40,<0.41).
+_TL = {"triton", "triton.language"}
+_LIBDEVICE = {"triton.language.extra.libdevice", "triton.language.extra.cuda.libdevice"}
+_WAN = "diffusers.models.autoencoders.autoencoder_kl_wan"
+_KERNELS = {
+    "kernels/attn_gate.py": _TL | _LIBDEVICE,
+    "kernels/cudnn_pin.py": {"cudnn"},
+    "kernels/dense_gemm.py": _TL | _LIBDEVICE | {"triton.tools.tensor_descriptor.TensorDescriptor"},
+    "kernels/expert_attention.py": _TL,
+    "kernels/expert_rope_norm.py": _TL | {"triton.language.extra.libdevice"},
+    "kernels/ieee.py": _TL,
+    "kernels/launch.py": {"triton.knobs"},
+    "kernels/modulate.py": _TL,
+    "kernels/moe_cuda.py": {"triton"},
+    "kernels/moe_triton.py": _TL | {"triton.language.extra.libdevice"},
+    "kernels/qk_rope_norm.py": _TL,
+    "kernels/residual_norm.py": _TL,
+    "kernels/rms_norm.py": _TL,
+    "kernels/swiglu.py": _TL | _LIBDEVICE,
+    "kernels/vae_avgadd.py": _TL,
+    "kernels/vae_cutlass.py": {"flashinfer"},
+    "kernels/vae_dsgather.py": _TL,
+    "kernels/vae_fused.py": _TL
+    | {"triton.language.extra.libdevice", "diffusers.models.autoencoders.vae.DiagonalGaussianDistribution"}
+    | {
+        f"{_WAN}.{name}"
+        for name in (
+            "AvgDown3D",
+            "DupUp3D",
+            "WanResample",
+            "WanResidualDownBlock",
+            "WanResidualUpBlock",
+            "WanUpsample",
+            "patchify",
+            "unpatchify",
+        )
+    },
+    "kernels/vae_single_pass.py": _TL | {"triton.language.extra.libdevice"},
+    "ops/moe.py": {"flashinfer", "flashinfer.fused_moe.cutlass_fused_moe"},
+    "ops/silu_mul.py": _TL | _LIBDEVICE,
+    "ops/window_attention.py": {"flashinfer"},
 }
 # Native ops and classes, ``torch.ops.<namespace>.<name>`` or ``torch.classes.<namespace>.<name>``.
 _NATIVE_OPS = {
@@ -156,7 +202,7 @@ def _differences(path: str, found: dict[str, int], expected: set[str]) -> list[s
 
 def test_imports_from_outside_the_family() -> None:
     expected: dict[str, set[str]] = {}
-    for listing in (_SERVICES, _V1_BACKEND, _THIRD_PARTY):
+    for listing in (_SERVICES, _V1_BACKEND, _THIRD_PARTY, _KERNELS):
         for path, names in listing.items():
             expected.setdefault(path, set()).update(names)
     problems = []

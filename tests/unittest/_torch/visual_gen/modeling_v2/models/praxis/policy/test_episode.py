@@ -279,12 +279,16 @@ def test_episode_calls(embodiment: str) -> None:
 
 @pytest.mark.parametrize("frames, depth", [(1, 0), (25, 1)])
 def test_decode_video_puts_the_context_first(frames: int, depth: int) -> None:
-    latents = []
+    latents, kept = [], []
 
-    def decode(latent: torch.Tensor) -> torch.Tensor:
+    def decode(latent: torch.Tensor, keep_last: int | None = None) -> torch.Tensor:
+        """A causal decoder's frame indices; ``keep_last``: only its last frames (the work before them is
+        skipped)."""
         latents.append(latent)
+        kept.append(keep_last)
         t = 1 + 4 * (latent.shape[2] - 1)
-        return torch.arange(t, dtype=torch.uint8).view(t, 1, 1, 1).expand(t, 3, 2, 2)
+        frames = torch.arange(t, dtype=torch.uint8).view(t, 1, 1, 1).expand(t, 3, 2, 2)
+        return frames if keep_last is None else frames[t - keep_last :]
 
     policy = _policy("single_arm", decode_video=decode)
     run = policy.episode(seed=0, max_context_chunks=1, exec_horizon=24)
@@ -298,8 +302,10 @@ def test_decode_video_puts_the_context_first(frames: int, depth: int) -> None:
     if depth:
         assert torch.equal(latent[:, :, :6], result.inputs.clean)
         assert latent.dtype == result.inputs.clean.dtype and latent.shape[2] == 12
+        # With context, only the chunk's own frames are decoded: 4 per latent.
+        assert kept == [4 * result.video.shape[2]]
     else:
-        assert torch.equal(latent, result.video)
+        assert torch.equal(latent, result.video) and kept == [None]
     # The decoded frames are the last ones: one per command row.
     t = 1 + 4 * (latent.shape[2] - 1)
     assert int(frames_out[0, 0, 0, 0]) == t - len(result.rows)
@@ -544,7 +550,7 @@ def test_a_call_without_video_skips_only_the_unread_video(
 
 
 def test_decode_video_needs_the_kept_video() -> None:
-    run = _policy("single_arm", decode_video=lambda latent: latent).episode(
+    run = _policy("single_arm", decode_video=lambda latent, keep_last=None: latent).episode(
         seed=0, max_context_chunks=1, exec_horizon=24
     )
     with run.call():

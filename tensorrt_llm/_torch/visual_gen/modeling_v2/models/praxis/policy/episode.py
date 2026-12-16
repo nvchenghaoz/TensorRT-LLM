@@ -26,8 +26,8 @@ import torch
 
 from tensorrt_llm._utils import maybe_pin_memory
 
-from .geometry import ACTION_CHUNK, MAX_CONTEXT_CHUNKS, N_CHUNKS, text_encoder_prompt
-from .rig_droid import DroidRig, RigFrame
+from .geometry import ACTION_CHUNK, MAX_CONTEXT_CHUNKS, N_CHUNKS, TEMPORAL_RATIO, text_encoder_prompt
+from .rig_droid import DroidRig, RigFrame, _setting
 from .rig_yam import YamRig
 from .sampler import (
     ACTION_SALT,
@@ -237,17 +237,22 @@ class PraxisSession:
                 self.prompt = new
         view = self.rig.observe(obs)
         window: StreamWindow | None = None
+        clean: torch.Tensor | None = None
         if self.stateless:
             self.restart()
         elif self._has_context:
-            window = self._append_executed(view)
+            if _setting("PRAXIS_DEFER_POSES") and getattr(view, "device_canvas", False):
+                window, clean = self._append_encode(view)
+            else:
+                window = self._append_executed(view)
         boundary: np.ndarray | None = None
         if window is None:
             anchor = self._encode(view.current, latent_frames=1)
             clean, depth = None, 0
         else:
             depth, boundary = window.depth, window.boundary_poses
-            clean = self._encode(window.clip, latent_frames=depth * self.stream.lat_per_chunk)
+            if clean is None:
+                clean = self._encode(window.clip, latent_frames=depth * self.stream.lat_per_chunk)
             anchor = clean[:, :, :1].contiguous()
         self._has_context = True
         poses = [*self._poses, view.pose][-(self.max_context_chunks + 1) :]
@@ -284,17 +289,47 @@ class PraxisSession:
             commands = commands[: self.exec_horizon]
         return commands, rows
 
+    def _gpu_canvas(self, view: RigObservation) -> bool:
+        """PRAXIS_GPU_CANVAS (read per call): the rig builds the executed canvas on the session's CUDA device."""
+        return (
+            _setting("PRAXIS_GPU_CANVAS")
+            and getattr(view, "device_canvas", False)
+            and torch.device(self.device).type == "cuda"
+        )
+
     def _append_executed(self, view: RigObservation) -> StreamWindow | None:
         need = self.stream.expected_next_rows
-        executed = view.executed(need)
+        executed = view.executed(need, self.device) if self._gpu_canvas(view) else view.executed(need)
         if executed is None:
             self.restart()
             return None
         clip, rows = executed
-        return self.stream.append(clip.to(self.device), rows)
+        # The rig's canvas is pinned (rig_droid.tile_clip): a non-blocking copy, no host synchronize.
+        return self.stream.append(clip.to(self.device, non_blocking=True), rows)
+
+    def _append_encode(
+        self, view: RigObservation
+    ) -> tuple[StreamWindow | None, torch.Tensor | None]:
+        """PRAXIS_DEFER_POSES: :meth:`_append_executed` then the window's encode, with the encode queued before
+        the executed pose rows are converted to the model frame (the stream takes the same rows before any
+        read). ``(None, None)`` when the context restarts."""
+        need = self.stream.expected_next_rows
+        device = self.device if self._gpu_canvas(view) else None
+        executed = view.executed(need, device, convert=False)
+        if executed is None:
+            self.restart()
+            return None, None
+        clip, rows = executed
+        clip, depth, finish = self.stream.begin_append(clip.to(self.device, non_blocking=True))
+        try:
+            clean = self._encode(clip, latent_frames=depth * self.stream.lat_per_chunk)
+        except BaseException:
+            finish(view.model_rows(rows))   # the stream as main's leaves it when its encode raises
+            raise
+        return finish(view.model_rows(rows)), clean
 
     def _encode(self, clip: torch.Tensor, *, latent_frames: int) -> torch.Tensor:
-        latents = self.encode(clip.to(self.device).float())
+        latents = self.encode(clip.to(self.device, non_blocking=True).float())
         if latents.shape[2] != latent_frames:
             raise ValueError(
                 f"the video encoder made {latents.shape[2]} latent frames of {clip.shape[2]} frames, "
@@ -358,16 +393,68 @@ class DitForward(Protocol):
 
 
 def dit_velocity(
-    forward: DitForward, window: Window, *, dtype: torch.dtype = WINDOW_DTYPE
+    forward: DitForward,
+    window: Window,
+    *,
+    dtype: torch.dtype = WINDOW_DTYPE,
+    pair_forward: Callable[..., tuple] | None = None,
 ) -> Velocity:
     """The velocity of a DiT forward on ``window``, with the dtypes of the reference.
 
     The video state and its ``[1, num_chunks]`` timestep go in ``dtype``, the noised actions as
     ``[1, frames, A]`` with a float32 timestep; both velocities come back in float32, the actions as
     ``[frames, A]``.
+
+    With ``pair_forward`` (``PraxisTransformer.forward_pair``) the velocity also has ``pair(text,
+    text_uncond, x_video, x_action, t_cur, decode_uncond, act_uncond)``: the guided and the unguided
+    pass of one state batched, ``(v, a, v_u, a_u)`` in the same dtypes and shapes.
     """
     device = window.anchor.device
     chunks = window.num_chunks
+
+    def times(t_cur: float) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.full((1, chunks), t_cur, dtype=dtype, device=device),
+            torch.full((1, chunks), t_cur, dtype=torch.float32, device=device),
+        )
+
+    def pair(
+        text: torch.Tensor,
+        text_uncond: torch.Tensor,
+        x_video: torch.Tensor,
+        x_action: torch.Tensor,
+        t_cur: float,
+        decode_uncond: bool,
+        act_uncond: bool,
+        decode: bool = True,
+        rows_uncond: bool = True,
+    ):
+        t_video, t_action = times(t_cur)
+        extra = {} if decode else {"decode": False}
+        if not rows_uncond:
+            # no later step of this call runs the unguided pass (forward_pair keeps no rows for it)
+            extra["rows_uncond"] = False
+        parts = pair_forward(
+            x_video.to(dtype),
+            text,
+            text_uncond,
+            t_video,
+            anchor=window.anchor,
+            clean=window.clean,
+            noised_actions=x_action[None],
+            action_timestep=t_action,
+            proprio=window.proprio,
+            decode_uncond=decode_uncond,
+            act_uncond=act_uncond,
+            **extra,
+        )
+        video, action, video_u, action_u = parts
+        return (
+            None if video is None else video.float(),
+            action.float()[0],
+            None if video_u is None else video_u.float(),
+            None if action_u is None else action_u.float()[0],
+        )
 
     def velocity(
         text: torch.Tensor,
@@ -394,6 +481,8 @@ def dit_velocity(
             None if action is None else action.float()[0],
         )
 
+    if pair_forward is not None:
+        velocity.pair = pair  # type: ignore[attr-defined]
     return velocity
 
 
@@ -443,8 +532,9 @@ class PraxisPolicy:
         encode_text: Prompt to ``[1, S, D]`` states; caching per prompt is up to the encoder.
         velocity: Builds the DiT velocity of a window; :func:`dit_velocity` adapts a DiT forward.
         device: Device of the model inputs.
-        decode_video: Video decoder of policy latents ``[1, C, t, h, w]`` to uint8 frames ``[T, 3, H, W]``;
-            only :meth:`PraxisEpisode.decode_video` needs it.
+        decode_video: Video decoder of policy latents ``[1, C, t, h, w]`` to uint8 frames ``[T, 3, H, W]``
+            (``keep_last=n``: only the last ``n`` of them); only :meth:`PraxisEpisode.decode_video` and
+            :meth:`PraxisEpisode.step_video` need it.
     """
 
     def __init__(
@@ -628,10 +718,59 @@ class PraxisEpisode:
         commands, rows = session.finish(inputs, actions)
         return StepResult(commands=commands, rows=rows, video=video, inputs=inputs)
 
-    def step(self, obs: Observation, settings: SamplerSettings) -> StepResult:
+    def step(
+        self, obs: Observation, settings: SamplerSettings, *, need_video: bool = True
+    ) -> StepResult:
         """One policy call on ``obs`` (:meth:`run` inside :meth:`call`)."""
         with self.call():
-            return self.run(obs, settings)
+            return self.run(obs, settings, need_video=need_video)
+
+    @torch.no_grad()
+    def step_video(
+        self, obs: Observation, settings: SamplerSettings, *, mark: Callable[[], None] | None = None
+    ) -> tuple[StepResult, torch.Tensor]:
+        """:meth:`step` and :meth:`decode_video` of one call (inside :meth:`call`), with the decode queued
+        before the commands.
+
+        The same ops on the same inputs in the same GPU stream order as ``step`` then ``decode_video``;
+        only the host order changes: the action tokens go to a pinned host buffer without a blocking
+        copy, the video decode is queued, and the rig decodes the commands on the CPU while the GPU
+        decodes the video. ``mark`` runs once the denoise is queued, before the decode (a timing event).
+        Returns the step result and the GPU uint8 frames ``[len(commands), 3, H, W]``.
+        """
+        decode = self._policy.decode_video
+        if decode is None:
+            raise ValueError("the policy has no video decoder")
+        with self.call():
+            policy, session = self._policy, self.session
+            inputs = session.prepare(obs)
+            text = policy.encode_text(inputs.prompt)
+            text_uncond = (
+                policy.encode_text(policy.layout.blank_caption) if settings.guided else None
+            )
+            video, actions = policy.sample_chunk(
+                text=text,
+                text_uncond=text_uncond,
+                inputs=inputs,
+                seed=self.seed + inputs.chunk_index,
+                settings=settings,
+            )
+            ready = None
+            if actions.device.type == "cuda":
+                host = torch.empty(actions.shape, dtype=actions.dtype, pin_memory=True)
+                host.copy_(actions, non_blocking=True)
+                ready = torch.cuda.Event()
+                ready.record()
+                actions = host
+            if mark is not None:
+                mark()
+            latent, keep_last = _video_latent(inputs.clean, video)
+            frames = decode(latent, keep_last=keep_last)
+            if ready is not None:
+                ready.synchronize()
+            commands, rows = session.finish(inputs, actions)
+        result = StepResult(commands=commands, rows=rows, video=video, inputs=inputs)
+        return result, _video_frames(frames, keep_last, rows, commands)
 
     @torch.no_grad()
     def decode_video(self, result: StepResult) -> torch.Tensor:
@@ -645,12 +784,25 @@ class PraxisEpisode:
             raise ValueError("the policy has no video decoder")
         if result.video is None:
             raise ValueError("the call did not keep its predicted video: run it with need_video")
-        clean = result.inputs.clean
-        latent = result.video
-        if clean is not None:
-            latent = torch.cat([clean, latent.to(clean.device, clean.dtype)], dim=2)
-        frames = decode(latent)
-        return frames[-len(result.rows) :][: len(result.commands)]
+        latent, keep_last = _video_latent(result.inputs.clean, result.video)
+        frames = decode(latent, keep_last=keep_last)
+        return _video_frames(frames, keep_last, result.rows, result.commands)
+
+
+def _video_latent(clean: torch.Tensor | None, video: torch.Tensor) -> tuple[torch.Tensor, int | None]:
+    """The latent the video decoder runs on (the clean context in front of the chunk's, for the causal decoder) and
+    the frames to keep: with context, the chunk's own frames (TEMPORAL_RATIO per latent), so the decoder can skip
+    the work that reaches only context frames; without, all (None)."""
+    if clean is None:
+        return video, None
+    latent = torch.cat([clean, video.to(clean.device, clean.dtype)], dim=2)
+    return latent, TEMPORAL_RATIO * video.shape[2]
+
+
+def _video_frames(frames: torch.Tensor, keep_last: int | None, rows, commands) -> torch.Tensor:
+    if keep_last is not None and len(rows) > keep_last:
+        raise ValueError(f"{len(rows)} command rows but only the last {keep_last} video frames decoded")
+    return frames[-len(rows) :][: len(commands)]
 
 
 __all__ = [

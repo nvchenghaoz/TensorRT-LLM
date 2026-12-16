@@ -12,11 +12,14 @@ own chunk.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+
+from .geometry_cache import MAX_ENTRIES
 
 GLOBAL, NOISED, CLEAN = 0, 1, 2
 # Key tokens per block of the FlexAttention block mask.
@@ -39,6 +42,10 @@ class WindowLayout:
         tokens_per_frame: Tokens of one latent frame.
         chunk_frames: Latent frames per chunk.
         num_clean_frames: Frames of the clean copies of the leading chunks (0 in the decoder).
+        first_chunk: Chunk index of the first noised frame present (idea 148, the encoder's live
+            window ``[global | noised chunks first_chunk.. | clean]``: the noised copies of the
+            chunks before it are left out, which no query of the other rows reads). Every present
+            token reads what it reads in the whole window; 0 (default) is the whole window.
     """
 
     num_global: int
@@ -46,10 +53,11 @@ class WindowLayout:
     tokens_per_frame: int
     chunk_frames: int
     num_clean_frames: int = 0
+    first_chunk: int = 0
 
     def __post_init__(self) -> None:
         if (
-            min(self.num_global, self.num_clean_frames) < 0
+            min(self.num_global, self.num_clean_frames, self.first_chunk) < 0
             or min(self.frames, self.tokens_per_frame, self.chunk_frames) < 1
         ):
             raise ValueError(f"invalid window layout {self}")
@@ -58,13 +66,18 @@ class WindowLayout:
 
     @property
     def num_chunks(self) -> int:
-        """Noised chunks of the window."""
+        """Noised chunks of the window (present ones)."""
         return self.frames // self.chunk_frames
 
     @property
     def num_tokens(self) -> int:
         """Length of the attended sequence."""
         return self.num_global + (self.frames + self.num_clean_frames) * self.tokens_per_frame
+
+    @property
+    def full_tokens(self) -> int:
+        """Length of the whole window this one is the live part of (num_tokens when first_chunk is 0)."""
+        return self.num_tokens + self.first_chunk * self.chunk_frames * self.tokens_per_frame
 
     def kinds_and_chunks(self, device: torch.device) -> tuple[Tensor, Tensor]:
         """Kind and chunk index of every token, as :func:`token_layout` returns them."""
@@ -75,6 +88,7 @@ class WindowLayout:
             chunk_frames=self.chunk_frames,
             num_clean_frames=self.num_clean_frames,
             device=device,
+            first_chunk=self.first_chunk,
         )
 
 
@@ -86,13 +100,15 @@ def token_layout(
     chunk_frames: int,
     num_clean_frames: int,
     device: torch.device,
+    first_chunk: int = 0,
 ) -> tuple[Tensor, Tensor]:
-    """Kind (GLOBAL, NOISED, CLEAN) and chunk index (-1 for global) of every window token.
+    """Kind (GLOBAL, NOISED, CLEAN) and chunk index (-1 for global) of every window token; the noised
+    chunks are numbered from ``first_chunk``.
 
     Returns:
         Two int64 tensors ``[N]`` over ``[global | noised | clean]``.
     """
-    noised_chunks = (torch.arange(frames, device=device) // chunk_frames).repeat_interleave(
+    noised_chunks = (torch.arange(frames, device=device) // chunk_frames + first_chunk).repeat_interleave(
         tokens_per_frame
     )
     clean_chunks = (
@@ -156,6 +172,7 @@ def video_positions(
     return (start + 1 + frame + row + col).reshape(-1)
 
 
+@functools.lru_cache(maxsize=MAX_ENTRIES)
 def encoder_positions(
     *,
     num_registers: int,
@@ -170,6 +187,8 @@ def encoder_positions(
     """``[1, N]`` encoder positions: anchor in frame block 0, text in block 1, video from block 2.
 
     The registers sit at 0, and the clean copy of a frame reuses the positions of its noised frame.
+    Cached per geometry (plain ints and the device): every call of one geometry returns the same
+    tensor, which its consumers only read.
     """
     registers = torch.zeros(num_registers, dtype=torch.int64, device=device)
     anchor = video_positions(
@@ -183,10 +202,46 @@ def encoder_positions(
     return torch.cat([registers, anchor, text, noised, clean])[None]
 
 
+@functools.lru_cache(maxsize=MAX_ENTRIES)
+def encoder_positions_live(
+    *,
+    num_registers: int,
+    anchor_hw: tuple[int, int],
+    num_text: int,
+    frames: int,
+    height: int,
+    width: int,
+    num_clean_frames: int,
+    dead_frames: int,
+    device: torch.device,
+) -> Tensor:
+    """The positions of the live window ``[global | noised frames dead_frames.. | clean]`` (idea 148):
+    :func:`encoder_positions` of the whole window without the rows of noised frames ``[0, dead_frames)``.
+    Built from integers only and cached per geometry like it (every row the whole window's id)."""
+    full = encoder_positions(num_registers=num_registers, anchor_hw=anchor_hw, num_text=num_text, frames=frames,
+                             height=height, width=width, num_clean_frames=num_clean_frames, device=device)
+    g = full.shape[1] - (frames + num_clean_frames) * height * width
+    return torch.cat([full[:, :g], full[:, g + dead_frames * height * width:]], dim=1)
+
+
+@functools.lru_cache(maxsize=MAX_ENTRIES)
 def decoder_positions(
     *, num_registers: int, frames: int, height: int, width: int, device: torch.device
 ) -> Tensor:
-    """``[1, N]`` decoder positions: the registers at 0, then the video from frame block 0."""
+    """``[1, N]`` decoder positions: the registers at 0, then the video from frame block 0.
+
+    Cached per geometry like :func:`encoder_positions`."""
     registers = torch.zeros(num_registers, dtype=torch.int64, device=device)
     video = video_positions(frames=frames, height=height, width=width, start=0, device=device)
     return torch.cat([registers, video])[None]
+
+
+@functools.lru_cache(maxsize=MAX_ENTRIES)
+def decoder_positions_live(
+    *, num_registers: int, frames: int, height: int, width: int, dead_frames: int, device: torch.device
+) -> Tensor:
+    """The positions of the decoder's live window ``[registers | frames dead_frames..]`` (idea 170, stage A):
+    :func:`decoder_positions` of the whole window without the rows of frames ``[0, dead_frames)``, every kept
+    row its whole-window position. Built from integers only and cached per geometry like it."""
+    full = decoder_positions(num_registers=num_registers, frames=frames, height=height, width=width, device=device)
+    return torch.cat([full[:, :num_registers], full[:, num_registers + dead_frames * height * width:]], dim=1)

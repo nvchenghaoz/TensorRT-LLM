@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from .errors import ObservationError, ObservationKeyError
+from .geometry import batched_commands
 from .settings import RIGS
 
 POSE8_DIM = 8
@@ -127,6 +128,17 @@ def commands_to_actions(
             ],
             dtype=np.float32,
         )
+    if commands and batched_commands():
+        poses = [c["robot_command"]["pose"] for c in commands]
+        if all(
+            isinstance(p, np.ndarray) and p.dtype == np.float32 and p.shape == (12,) for p in poses
+        ):
+            # the same float32 values: the poses are float32 already, and each grip is a Python
+            # float (float(np.float32), whose float32 cast is exact) cast as np.asarray casts it
+            out = np.empty((len(commands), 13), dtype=np.float32)
+            out[:, :12] = np.stack(poses)
+            out[:, 12] = np.asarray([c["target_grip"] for c in commands], dtype=np.float32)
+            return out
     return np.asarray(
         [[*c["robot_command"]["pose"], c["target_grip"]] for c in commands],
         dtype=np.float32,

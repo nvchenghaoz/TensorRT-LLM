@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from tensorrt_llm._utils import maybe_pin_memory
 from .errors import ObservationError, ObservationKeyError
 from .geometry import (
     ACTION_CHUNK,
@@ -283,7 +284,11 @@ def proprio_tensors(
     p = proprio_normalize(pose16_to_20d(poses), stats.proprio_mean, stats.proprio_std)
     p = np.asarray(p).reshape(-1, p.shape[-1])
     every = torch.from_numpy(np.ascontiguousarray(p)).reshape(1, p.shape[0], -1)
-    every = every.to(device, torch.float32)
+    every = every.to(torch.float32)    # on the CPU (the same values), then a pinned non-blocking copy
+    if torch.device(device).type != "cuda":
+        every = every.to(device)
+    else:
+        every = maybe_pin_memory(every).to(device, non_blocking=True)
     return every[:, -1:], every
 
 

@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from tensorrt_llm._utils import maybe_pin_memory
 from .errors import ObservationError, ObservationKeyError
 from .geometry import (
     ASPECT_TOL,
@@ -28,12 +29,15 @@ from .geometry import (
     TILE_CHUNK_FRAMES,
     NormStats,
     action_rows,
+    action_rows_batched,
     aspect_crop,
+    batched_commands,
     clip_grip,
     denormalize_rows,
     pose8_to_10d,
     proprio_normalize,
     rot6d_to_matrix,
+    rot6d_to_matrix_rows,
     unit_quat_wxyz_to_matrix,
 )
 
@@ -269,21 +273,26 @@ def check_tile(tile_h: int, tile_w: int, antialias: bool) -> None:
         raise ValueError(f"the fit size {fit_h}x{fit_w} is below the tile {tile_h}x{tile_w}")
 
 
-def _fit_view(fr: torch.Tensor, tile_h: int, tile_w: int, tol: float) -> torch.Tensor:
-    """Fit rule of an antialiased checkpoint: crop to the native aspect, resize once, trim to the tile."""
+def _fit_view(fr: torch.Tensor, tile_h: int, tile_w: int, tol: float, contiguous: bool = True) -> torch.Tensor:
+    """Fit rule of an antialiased checkpoint: crop to the native aspect, resize once, trim to the tile.
+
+    ``contiguous=False``: the trimmed tile as a view (same values), for a caller that copies it on anyway."""
     check_tile(tile_h, tile_w, antialias=True)
     fit_h, fit_w = fit_resize_size(tile_w)
     cropped = aspect_crop(fr, *NATIVE_VIEW, tol)
     if tuple(cropped.shape[-2:]) != (fit_h, fit_w):
         cropped = _resize_uint8(cropped, (fit_h, fit_w), antialias=True)
     y0, x0 = (fit_h - tile_h) // 2, (fit_w - tile_w) // 2
-    return cropped[..., y0 : y0 + tile_h, x0 : x0 + tile_w].contiguous()
+    tile = cropped[..., y0 : y0 + tile_h, x0 : x0 + tile_w]
+    return tile.contiguous() if contiguous else tile
 
 
 def _tile_view(
-    frames: np.ndarray, tile_h: int, tile_w: int, tol: float, antialias: bool = False
+    frames: np.ndarray, tile_h: int, tile_w: int, tol: float, antialias: bool = False, contiguous: bool = True
 ) -> torch.Tensor:
-    """``(T, 3, tile_h, tile_w)`` uint8 tile of one view; all resizes are bilinear float32, rounded to uint8."""
+    """``(T, 3, tile_h, tile_w)`` uint8 tile of one view; all resizes are bilinear float32, rounded to uint8.
+
+    ``contiguous=False``: possibly a strided view of the frames (same values; tile_clip copies it into its canvas)."""
     a = np.asarray(frames, np.uint8)
     if a.ndim == 3:
         a = a[None]
@@ -291,7 +300,7 @@ def _tile_view(
         raise ObservationError(f"frames must be (T,H,W,3), got {a.shape}")
     fr = torch.from_numpy(np.ascontiguousarray(a)).permute(0, 3, 1, 2)
     if antialias:
-        return _fit_view(fr, tile_h, tile_w, tol)
+        return _fit_view(fr, tile_h, tile_w, tol, contiguous)
     return _resize_uint8(aspect_crop(fr, tile_h, tile_w, tol), (tile_h, tile_w), False)
 
 
@@ -303,15 +312,85 @@ def tile_clip(
     tol: float = ASPECT_TOL,
     antialias: bool = False,
 ) -> torch.Tensor:
-    """``[1, 3, T, tile_h, 2 * tile_w]`` uint8 CPU tile canvas; exterior left, wrist right."""
+    """``[1, 3, T, tile_h, 2 * tile_w]`` uint8 CPU tile canvas; exterior left, wrist right.
+
+    The tiles are written straight into one contiguous canvas, pinned (caching host allocator) when CUDA is
+    available, so the session's copy to the GPU is one non-blocking DMA: the values of
+    ``torch.cat(tiles, -1).permute(1, 0, 2, 3)[None]`` without the cat and the H2D's contiguous copy.
+    """
+    return tiles_canvas(clip_tiles(exterior, wrist, tile_h, tile_w, tol, antialias))
+
+
+def clip_tiles(
+    exterior: np.ndarray,
+    wrist: np.ndarray | None,
+    tile_h: int = TILE_SIZE[0],
+    tile_w: int = TILE_SIZE[1],
+    tol: float = ASPECT_TOL,
+    antialias: bool = False,
+) -> list[torch.Tensor]:
+    """The two ``(T, 3, tile_h, tile_w)`` uint8 tiles of :func:`tile_clip` (checked, before the canvas)."""
     if wrist is None:
         raise ObservationError("The tile canvas needs the exterior and the wrist view.")
-    tiles = [_tile_view(v, tile_h, tile_w, tol, antialias) for v in (exterior, wrist)]
+    # Each tile may be a strided view of its frames (the fit path without a resize): copied once, into the canvas.
+    tiles = [_tile_view(v, tile_h, tile_w, tol, antialias, contiguous=False) for v in (exterior, wrist)]
     if tiles[0].shape[0] != tiles[1].shape[0]:
         raise ObservationError(
             f"exterior has {tiles[0].shape[0]} frames, wrist has {tiles[1].shape[0]}"
         )
-    return torch.cat(tiles, dim=-1).permute(1, 0, 2, 3).unsqueeze(0)
+    return tiles
+
+
+def tiles_canvas(tiles: list[torch.Tensor], device: torch.device | str | None = None) -> torch.Tensor:
+    """The ``[1, 3, T, tile_h, 2 * tile_w]`` uint8 canvas of :func:`clip_tiles`' tiles (:func:`tile_clip`).
+
+    ``device`` (a CUDA device; ``PRAXIS_GPU_CANVAS``): when both tiles are channels-innermost (views of the
+    HWC frames on the fit path without a resize, or a resize's channels-last output), each tile's HWC bytes
+    go to a pinned buffer (caching host allocator: reused only after its copy's event), are copied to
+    ``device`` without a host synchronize, and the HWC -> CHW permute runs there: the same uint8 bytes as the
+    CPU canvas, on ``device``. Otherwise (or without ``device``) the pinned CPU canvas.
+    """
+    t, c, h, w0 = tiles[0].shape
+    if tuple(tiles[1].shape[1:3]) != (c, h):
+        return torch.cat(tiles, dim=-1).permute(1, 0, 2, 3).unsqueeze(0)   # raises as before
+    if (
+        device is not None
+        and torch.device(device).type == "cuda"
+        and all(tile.stride(1) == 1 for tile in tiles)
+    ):
+        return _device_canvas(tiles, device)
+    canvas = torch.empty(
+        (1, c, t, h, w0 + tiles[1].shape[-1]), dtype=torch.uint8, pin_memory=torch.cuda.is_available()
+    )
+    canvas[0, :, :, :, :w0].copy_(tiles[0].permute(1, 0, 2, 3))
+    canvas[0, :, :, :, w0:].copy_(tiles[1].permute(1, 0, 2, 3))
+    return canvas
+
+
+def _device_canvas(tiles: list[torch.Tensor], device: torch.device | str) -> torch.Tensor:
+    """:func:`tiles_canvas` on ``device`` from HWC tile views: pinned HWC staging, H2D, permute on the GPU."""
+    t, c, h, _ = tiles[0].shape
+    canvas = torch.empty(
+        (1, c, t, h, sum(tile.shape[-1] for tile in tiles)), dtype=torch.uint8, device=device
+    )
+    x0 = 0
+    for tile in tiles:
+        w = tile.shape[-1]
+        staged = torch.empty((t, h, w, c), dtype=torch.uint8, pin_memory=True)
+        staged.copy_(tile.permute(0, 2, 3, 1))
+        on_device = staged.to(device, non_blocking=True)
+        canvas[0, :, :, :, x0 : x0 + w].copy_(on_device.permute(3, 0, 1, 2))
+        x0 += w
+    return canvas
+
+
+def _setting(name: str) -> bool:
+    """A recipe switch of backbone.settings (declared in __init__.py), read per call."""
+    try:
+        from ..runtime import settings
+    except ImportError:
+        return False
+    return bool(getattr(settings, name, False))
 
 
 def _tile_args(
@@ -351,10 +430,12 @@ def executed_clip(
     tile_size: tuple[int, int] | None = None,
     aspect_tol: float | None = None,
     antialias: bool = False,
+    device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, np.ndarray | None] | None:
     """Canvas (uint8) and pose8 rows of the ``need`` executed raws (stack rows ``[-(need + 1):-1]``), or None.
 
     None means an image stack is missing or too short. The pose rows are None without a pose stack.
+    ``device``: the canvas as :func:`tiles_canvas` builds it there (the same bytes).
     """
     ext = np.asarray(_pick(obs, VIEW_KEY_CANDIDATES["exterior"]))
     if ext.ndim != 4 or ext.shape[0] < need + 1:
@@ -368,7 +449,7 @@ def executed_clip(
         return None
     wrist_chunk = _as_uint8(wrist[-(need + 1) : -1], "wrist")
     tile_h, tile_w, tol = _tile_args(tile_size, aspect_tol)
-    clip = tile_clip(ext_chunk, wrist_chunk, tile_h, tile_w, tol, antialias)
+    clip = tiles_canvas(clip_tiles(ext_chunk, wrist_chunk, tile_h, tile_w, tol, antialias), device)
     return clip, pose8_history(obs, need)
 
 
@@ -509,9 +590,19 @@ def proprio_tensors(
     """Proprio of the ``K`` boundary poses (current last): the current one ``[1, 1, 10]`` and all ``[1, K, 10]``."""
     p = proprio_rows(poses, stats)
     p = np.asarray(p).reshape(-1, p.shape[-1])
-    every = torch.from_numpy(np.ascontiguousarray(p)).reshape(1, p.shape[0], -1)
-    every = every.to(device, torch.float32)
-    return every[:, -1:], every
+    # float32 on the CPU (the values .to(device, float32) gives), then a pinned non-blocking copy: a pageable
+    # H2D would make the host wait for the queued video encode before it seeds the noise and launches the DiT.
+    last = _staged(torch.from_numpy(np.ascontiguousarray(p[-1:])).reshape(1, 1, -1), device)
+    every = _staged(torch.from_numpy(np.ascontiguousarray(p)).reshape(1, p.shape[0], -1), device)
+    return last, every
+
+
+def _staged(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """``tensor.to(device, torch.float32)``; to a GPU through a pinned copy without a host synchronize."""
+    tensor = tensor.to(torch.float32)
+    if torch.device(device).type != "cuda":
+        return tensor.to(device)
+    return maybe_pin_memory(tensor).to(device, non_blocking=True)
 
 
 def rel10_to_wire(
@@ -551,27 +642,88 @@ def rel10_to_wire(
     return out
 
 
+def rel10_to_wire_batched(
+    rel: np.ndarray,
+    pose8_now: np.ndarray,
+    dt: float = 1.0 / FPS,
+    mode: dict[str, object] | None = None,
+    frame: RigFrame = TURNED_FLANGE,
+) -> list[dict[str, object]]:
+    """:func:`rel10_to_wire` over all rows at once: the same commands, bit for bit.
+
+    Each operation is main's per-row one on stacked rows: elementwise math, ``np.cross``, the per-row dot
+    kernel of :func:`~.geometry.rot6d_to_matrix_rows`, and stacked ``np.matmul`` (one 3 x 3 GEMM per row,
+    the per-row operands' strides, ``(R @ NO_TURN.T) @ turn`` left-associated). Each ``pose`` is a
+    C-contiguous float32 ``(12,)`` row of one ``(T, 12)`` array.
+    """
+    rel = np.asarray(rel, dtype=np.float32)
+    if rel.ndim != 2 or rel.shape[1] < ACTION_DIM:
+        raise ValueError(f"rel actions must be (T, >={ACTION_DIM}), got {rel.shape}")
+    anchor = np.asarray(pose8_now)
+    anchor_xyz = anchor[:3].astype(np.float64)
+    r_anchor = unit_quat_wxyz_to_matrix(anchor[3:7])
+    n = rel.shape[0]
+    if n == 0:
+        return []
+    xyz_abs = rel[:, :3].astype(np.float64) + anchor_xyz
+    r_abs = np.matmul(rot6d_to_matrix_rows(rel[:, 3:9]), r_anchor)
+    # pose_to_rig per row: (xyz + tool_offset * R[:, 2]) + base; (R @ NO_TURN.T) @ turn
+    xyz_abs = xyz_abs + frame.tool_offset * r_abs[:, :, 2] + np.asarray(frame.base_offset)
+    r_abs = np.matmul(np.matmul(r_abs, NO_TURN.T), np.asarray(frame.turn))
+    poses = np.concatenate([xyz_abs, r_abs.reshape(n, 9)], axis=1).astype(np.float32)
+    grips = rel[:, 9].tolist()
+    out: list[dict[str, object]] = []
+    for t in range(n):
+        command: dict[str, object] = {"type": "cartesian_pos", "pose": poses[t]}
+        if mode is not None:
+            command["mode"] = mode
+        out.append(
+            {
+                "robot_command": command,
+                "target_grip": grips[t],
+                "timestamp": float(t * dt),
+            }
+        )
+    return out
+
+
 def decode_actions(
     pred_action: torch.Tensor,
     stats: NormStats,
     depth: int,
     dims: np.ndarray = Q99_DIMS,
+    batched: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Normalized rows (no clip) and relative actions: clip ``dims`` to [-1, 1], invert the q99 map, clip the grip."""
-    rows = action_rows(pred_action, depth, FRAMES_PER_TOKEN, ACTION_DIM)
+    """Normalized rows (no clip) and relative actions: clip ``dims`` to [-1, 1], invert the q99 map, clip the grip.
+
+    ``batched``: the rows by :func:`~.geometry.action_rows_batched` (the same rows and values).
+    """
+    unpack = action_rows_batched if batched else action_rows
+    rows = unpack(pred_action, depth, FRAMES_PER_TOKEN, ACTION_DIM)
     return rows, clip_grip(denormalize_rows(rows, stats, dims), GRIP_DIMS)
 
 
 class DroidObservation:
     """One parsed single-arm observation: the current pose in the model frame and the frames of the call."""
 
+    # The session may pass a device to :meth:`executed` (PRAXIS_GPU_CANVAS) and convert the executed pose rows
+    # itself (:meth:`model_rows`, PRAXIS_DEFER_POSES).
+    device_canvas = True
+
     def __init__(
-        self, *, rig: "DroidRig", obs: Observation, pose: np.ndarray, frame: RigFrame
+        self,
+        *,
+        rig: "DroidRig",
+        obs: Observation,
+        pose: np.ndarray | None,
+        frame: RigFrame,
+        client_pose: np.ndarray | None = None,
     ) -> None:
         self._rig = rig
         self._obs = obs
-        self.pose = pose
-        """``(8,)`` float32 current pose8 in the flange frame of the model."""
+        self._pose = pose
+        # PRAXIS_DEFER_POSES: the checked client pose8, converted on first read of ``pose``
+        self._client_pose = client_pose
         self.frame = frame
         """Pose frame of the client; the commands of the call go to it."""
         # Checked now, as current_clip checks them, and tiled on first use: a call that
@@ -590,21 +742,37 @@ class DroidObservation:
         rig = self._rig
         return current_clip(self._obs, rig.tile_size, rig.aspect_tol, rig.antialias)
 
-    def executed(self, need: int) -> tuple[torch.Tensor, np.ndarray | None] | None:
+    @property
+    def pose(self) -> np.ndarray:
+        """``(8,)`` float32 current pose8 in the flange frame of the model."""
+        if self._pose is None:
+            self._pose = pose8_to_model(self._client_pose, self.frame)
+        return self._pose
+
+    def executed(
+        self, need: int, device: torch.device | str | None = None, convert: bool = True
+    ) -> tuple[torch.Tensor, np.ndarray | None] | None:
         """Canvas ``[1, 3, need, H, W]`` (uint8, CPU) and model-frame pose8 rows of the executed raws.
 
         None when an image stack is missing or too short; the pose rows are None without a pose stack.
         Raises :class:`ObservationError` for executed frames or poses that cannot be served.
+        ``device``: the canvas built there (:func:`tiles_canvas`); ``convert=False``: the checked client
+        pose8 rows, for :meth:`model_rows`.
         """
         rig = self._rig
-        executed = executed_clip(self._obs, need, rig.tile_size, rig.aspect_tol, rig.antialias)
+        executed = executed_clip(self._obs, need, rig.tile_size, rig.aspect_tol, rig.antialias, device)
         if executed is None:
             return None
         clip, rows = executed
         if rows is not None:
             check_pose_rows(rows, "the ee_pose history")
-            rows = pose8_to_model(rows, self.frame)
+            if convert:
+                rows = pose8_to_model(rows, self.frame)
         return clip, rows
+
+    def model_rows(self, rows: np.ndarray | None) -> np.ndarray | None:
+        """The model-frame rows of :meth:`executed`'s ``convert=False`` rows (what ``convert=True`` returns)."""
+        return None if rows is None else pose8_to_model(rows, self.frame)
 
 
 class DroidRig:
@@ -651,6 +819,10 @@ class DroidRig:
         frame = rig_frame(obs)
         pose8 = extract_pose8(obs)
         check_pose_rows(pose8, "ee_pose")
+        if _setting("PRAXIS_DEFER_POSES") and "robot_state.q" not in obs:
+            # nothing checks the converted pose (check_flange returns without joints): converted on first read,
+            # after the session has queued the call's encode
+            return DroidObservation(rig=self, obs=obs, pose=None, frame=frame, client_pose=pose8)
         pose8 = pose8_to_model(pose8, frame)
         check_flange(obs, pose8)
         return DroidObservation(rig=self, obs=obs, pose=pose8, frame=frame)
@@ -665,16 +837,18 @@ class DroidRig:
         self, pred_action: torch.Tensor, depth: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """Normalized action rows and relative actions of a predicted chunk ``[1, L, 4 * 10]``."""
-        return decode_actions(pred_action, self.stats, depth, self.dims)
+        return decode_actions(pred_action, self.stats, depth, self.dims, batched_commands())
 
     def commands(
         self, rel: np.ndarray, pose_now: np.ndarray, frame: RigFrame | None
     ) -> list[dict[str, object]]:
-        """Command dicts of relative actions against the current pose, in the client ``frame``."""
+        """Command dicts of relative actions against the current pose, in the client ``frame``.
+
+        With ``PRAXIS_BATCHED_COMMANDS`` (read per call): :func:`rel10_to_wire_batched`, the same commands.
+        """
         dt = 1.0 / max(self.fps, 1e-6)
-        return rel10_to_wire(
-            rel, pose_now, dt, self.mode, TURNED_FLANGE if frame is None else frame
-        )
+        to_wire = rel10_to_wire_batched if batched_commands() else rel10_to_wire
+        return to_wire(rel, pose_now, dt, self.mode, TURNED_FLANGE if frame is None else frame)
 
 
 # Size of the views of a robot client for the antialiased checkpoint: the fit size of the tiles.
@@ -720,6 +894,7 @@ __all__ = [
     "check_flange",
     "check_pose_rows",
     "check_tile",
+    "clip_tiles",
     "control_mode_payload",
     "current_clip",
     "decode_actions",
@@ -737,7 +912,9 @@ __all__ = [
     "q99_dims",
     "quat_xyzw_to_matrix",
     "rel10_to_wire",
+    "rel10_to_wire_batched",
     "rig_frame",
     "tile_clip",
+    "tiles_canvas",
     "warmup_obs",
 ]

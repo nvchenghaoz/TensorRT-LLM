@@ -158,29 +158,65 @@ def _passes_in_sequence(
     return v, a, v_u, a_u
 
 
-def _last_action(
+def _passes_batched(
+    *,
+    velocity: Velocity,
+    state: _State,
+    text: torch.Tensor,
+    text_uncond: torch.Tensor,
+    uncond_parts: tuple[bool, bool],
+    uncond_later: bool = True,
+) -> Passes:
+    """Both passes of a guided step at once through ``velocity.pair`` (the same velocities as
+    :func:`_passes_in_sequence`, the towers run the two passes as one batch). ``uncond_later=False``:
+    no later step of the call runs the unguided pass (a hint for what the model keeps; the same
+    velocities)."""
+    xv, xa, t_cur = state
+    decode_uncond, act_uncond = uncond_parts
+    if uncond_later:
+        v, a, v_u, a_u = velocity.pair(text, text_uncond, xv, xa, t_cur, decode_uncond, act_uncond)  # type: ignore[attr-defined]
+    else:
+        v, a, v_u, a_u = velocity.pair(text, text_uncond, xv, xa, t_cur, decode_uncond, act_uncond,  # type: ignore[attr-defined]
+                                       rows_uncond=False)
+    if v is None or a is None:
+        raise ValueError("the guided pass must return the video and the action velocity")
+    return v, a, v_u, a_u
+
+
+def _last_step_actions(
     *,
     velocity: Velocity,
     state: _State,
     text: torch.Tensor,
     text_uncond: torch.Tensor | None,
-    cfg_scale: float,
-) -> torch.Tensor:
-    """The action velocity of the last update when its video is not read.
+    uncond_parts: tuple[bool, bool],
+    batched: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The action velocities of the last step when nothing reads its video velocity.
 
-    The guided pass skips the decoder (the action head reads the encoder's taps), and the unguided
-    pass runs only when the actions are guided, without its decoder either.
+    The last step's video velocity (guided and unguided) feeds only the returned video state, and
+    the unguided pass reaches the actions only when ``act_uncond`` (``cfg_scale`` not 1). So: the
+    guided pass without its decoder tower; the unguided pass only when its actions are read, also
+    without its decoder (batched with the guided pass through ``velocity.pair`` when available, as
+    the full step runs it).
     """
     xv, xa, t_cur = state
+    _, act_uncond = uncond_parts
+    if text_uncond is not None and act_uncond:
+        if batched:
+            _, a, _, a_u = velocity.pair(  # type: ignore[attr-defined]
+                text, text_uncond, xv, xa, t_cur, False, True, decode=False
+            )
+        else:
+            _, a = velocity(text, xv, xa, t_cur, False)
+            _, a_u = velocity(text_uncond, xv, xa, t_cur, False, act=True)
+        if a is None or a_u is None:
+            raise ValueError("the last step's passes must return the action velocities")
+        return a, a_u
     _, a = velocity(text, xv, xa, t_cur, False)
     if a is None:
         raise ValueError("the guided pass must return the action velocity")
-    if text_uncond is not None and float(cfg_scale) != 1.0:
-        _, a_u = velocity(text_uncond, xv, xa, t_cur, False)
-        if a_u is None:
-            raise ValueError("the unguided pass must return the action velocity")
-        a = guidance_combine(cond=a, uncond=a_u, scale=cfg_scale)
-    return a
+    return a, None
 
 
 def sample_window_joint(
@@ -200,7 +236,9 @@ def sample_window_joint(
     A guided step makes a second, unguided pass with ``text_uncond`` that computes only what a guidance scale
     reads: its video with ``cfg_video_scale`` not 1, its actions with ``cfg_scale`` not 1. A trace keeps both
     parts. Without ``need_video`` (and without a trace), the last update computes only the actions: their
-    values are the same, since an update's actions read the video state before it.
+    values are the same, since an update's actions read the video state before it. The unguided pass then
+    runs only when its actions are read. A velocity with a ``pair`` method runs a guided step's two passes
+    as one batch (the same velocities).
 
     Args:
         velocity: The model velocity of the window (see :class:`Velocity`).
@@ -231,6 +269,10 @@ def sample_window_joint(
     )
     uncond_text = text_uncond if guided else None
     xv, xa = noise_video, noise_action
+    # A velocity with ``pair`` runs a guided step's two passes as one batch; a trace keeps the
+    # passes in sequence (its pass markers sit between them).
+    batched = uncond_text is not None and trace is None and hasattr(velocity, "pair")
+    skip_last = not need_video and trace is None
     done = 0
     for step in range(num_steps) if steps is None else steps:
         if done == num_steps or step != done:
@@ -239,27 +281,46 @@ def sample_window_joint(
                 f"update {done} got {step!r}"
             )
         t_cur, t_next = grid[step], grid[step + 1]
-        if step == num_steps - 1 and not need_video and trace is None:
-            a = _last_action(
+        if skip_last and step == num_steps - 1:
+            a, a_u = _last_step_actions(
                 velocity=velocity,
                 state=(xv, xa, t_cur),
                 text=text,
                 text_uncond=uncond_text,
-                cfg_scale=settings.cfg_scale,
+                uncond_parts=uncond_parts,
+                batched=batched,
             )
+            if a_u is not None:
+                a = guidance_combine(cond=a, uncond=a_u, scale=settings.cfg_scale)
             xa = xa + (t_next - t_cur) * a
             xv = None
             done += 1
             continue
-        v, a, v_u, a_u = _passes_in_sequence(
-            velocity=velocity,
-            trace=trace,
-            step=step,
-            state=(xv, xa, t_cur),
-            text=text,
-            text_uncond=uncond_text,
-            uncond_parts=uncond_parts,
-        )
+        if batched:
+            # whether a later step runs the unguided pass: any full step after this one, or a skipped
+            # last step that still reads the unguided actions
+            last = num_steps - 1
+            uncond_later = step + 1 < last or (
+                step + 1 == last and (not skip_last or uncond_parts[1])
+            )
+            v, a, v_u, a_u = _passes_batched(
+                velocity=velocity,
+                state=(xv, xa, t_cur),
+                text=text,
+                text_uncond=uncond_text,
+                uncond_parts=uncond_parts,
+                uncond_later=uncond_later,
+            )
+        else:
+            v, a, v_u, a_u = _passes_in_sequence(
+                velocity=velocity,
+                trace=trace,
+                step=step,
+                state=(xv, xa, t_cur),
+                text=text,
+                text_uncond=uncond_text,
+                uncond_parts=uncond_parts,
+            )
         for kind, cond, uncond, scale in (
             ("video", v, v_u, settings.cfg_video_scale),
             ("action", a, a_u, settings.cfg_scale),

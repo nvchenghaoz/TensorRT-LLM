@@ -102,6 +102,39 @@ def rot6d_to_matrix(r6: np.ndarray) -> np.ndarray:
     return np.stack([c0, c1, c2], axis=1)
 
 
+def batched_commands() -> bool:
+    """``PRAXIS_BATCHED_COMMANDS`` (backbone.settings, declared by the recipe), read per call; False without it."""
+    try:
+        from ..runtime import settings
+    except ImportError:
+        return False
+    return bool(getattr(settings, "PRAXIS_BATCHED_COMMANDS", False))
+
+
+def _rowdot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``np.dot(a[n], b[n])`` per row of two C-contiguous ``(N, 3)`` float64 arrays, ``(N,)``.
+
+    numpy's matmul calls the same dot kernel per row (``DOUBLE_dot``: ``cblas_ddot(3, a, 1, b, 1)``)
+    that ``np.dot`` and ``x.dot(x)`` (``np.linalg.norm``) of two contiguous 3-vectors call.
+    """
+    return np.matmul(a[:, None, :], b[:, :, None])[:, 0, 0]
+
+
+def rot6d_to_matrix_rows(r6: np.ndarray) -> np.ndarray:
+    """:func:`rot6d_to_matrix` of each row of ``(N, 6)``, ``(N, 3, 3)`` float64: the same operations per row.
+
+    The norms and the projection are the per-row dot of :func:`_rowdot` (``np.linalg.norm`` of a 1-D
+    float array is ``sqrt(x.dot(x))``); the rest is elementwise, ``np.cross`` included.
+    """
+    a0 = np.ascontiguousarray(r6[:, :3], dtype=np.float32).astype(np.float64)
+    a1 = np.ascontiguousarray(r6[:, 3:6], dtype=np.float32).astype(np.float64)
+    c0 = a0 / (np.sqrt(_rowdot(a0, a0)) + 1e-8)[:, None]
+    a1 = a1 - _rowdot(c0, a1)[:, None] * c0
+    c1 = a1 / (np.sqrt(_rowdot(a1, a1)) + 1e-8)[:, None]
+    c2 = np.cross(c0, c1)
+    return np.stack([c0, c1, c2], axis=2)
+
+
 def pose8_to_10d(pose8: np.ndarray, anchor8: np.ndarray | None = None) -> np.ndarray:
     """``[xyz3, quat_wxyz4, grip1]`` to ``[xyz3, rot6d6, grip1]``, relative to ``anchor8`` when given."""
     xyz = pose8[..., :3]
@@ -218,6 +251,23 @@ def action_rows(
     return np.stack(rows, axis=0)
 
 
+def action_rows_batched(
+    pred_action: torch.Tensor, depth: int, frames_per_token: int, action_dim: int
+) -> np.ndarray:
+    """:func:`action_rows` by one reshape: the same rows and float32 values, C-contiguous."""
+    a = pred_action.detach().cpu().numpy().astype(np.float32)
+    if a.ndim == 3:
+        a = a[0]
+    n_latents, packed = a.shape
+    if n_latents == 0:
+        return action_rows(pred_action, depth, frames_per_token, action_dim)
+    per_frame = packed // frames_per_token
+    frames = a.reshape(n_latents, frames_per_token, per_frame).reshape(-1, per_frame)[:, :action_dim]
+    if depth == 0 and frames_per_token > 1:
+        return np.concatenate([frames[:1], frames[frames_per_token:]], axis=0)
+    return np.ascontiguousarray(frames)
+
+
 def text_encoder_prompt(prompt: str) -> str:
     """A blank prompt becomes one space, the blank caption of the checkpoint."""
     return prompt if prompt.strip() else " "
@@ -235,7 +285,9 @@ __all__ = [
     "TILE_CHUNK_FRAMES",
     "NormStats",
     "action_rows",
+    "action_rows_batched",
     "aspect_crop",
+    "batched_commands",
     "aspect_crop_box",
     "clip_grip",
     "clip_normalized",
@@ -248,6 +300,7 @@ __all__ = [
     "quat_wxyz_to_matrix",
     "rot6d",
     "rot6d_to_matrix",
+    "rot6d_to_matrix_rows",
     "text_encoder_prompt",
     "unit_quat_wxyz_to_matrix",
 ]

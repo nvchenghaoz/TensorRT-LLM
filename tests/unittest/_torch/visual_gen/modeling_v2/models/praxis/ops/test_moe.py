@@ -8,14 +8,24 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.ops.moe import (
     moe_feed_forward,
-    pack_routed_experts,
+    pack_banks,
     route_sigmoid_topk,
     routed_experts,
-    select_moe_impl,
+    served_to_checkpoint,
     shared_expert,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.runtime import ops
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _reference_ops():
+    """Every op on its reference; the selection is restored afterwards."""
+    saved = {name: ops.selected(name) for name in ops.registered()}
+    ops.select({name: "reference" for name in saved})
+    yield
+    ops.select(saved)
 
 EXPERTS, TOP_K, DIM, HIDDEN, SCALE = 8, 3, 32, 16, 2.5
 
@@ -81,9 +91,8 @@ def test_routed_experts_match_a_dense_combination(dtype, tol):
         tokens, router_weight=w["router_weight"], expert_bias=w["expert_bias"], top_k=TOP_K
     )
     scaled = weights.float() * SCALE
-    out = routed_experts(
-        tokens, topk_ids=ids, topk_weights=scaled, gate_up=w["gate_up"], down=w["down"]
-    )
+    fc1, fc2 = pack_banks(w["gate_up"], w["down"])
+    out = routed_experts(tokens, topk_ids=ids, topk_weights=scaled, fc1=fc1, fc2=fc2)
     assert out.dtype == dtype
     expected = _dense_moe(tokens, w, topk_ids=ids, topk_weights=scaled)
     torch.testing.assert_close(out.double(), expected, rtol=tol, atol=tol)
@@ -97,9 +106,8 @@ def test_routed_experts_round_like_a_fused_expert_kernel():
         tokens, router_weight=w["router_weight"], expert_bias=w["expert_bias"], top_k=TOP_K
     )
     scaled = weights.float() * SCALE
-    out = routed_experts(
-        tokens, topk_ids=ids, topk_weights=scaled, gate_up=w["gate_up"], down=w["down"]
-    )
+    fc1, fc2 = pack_banks(w["gate_up"], w["down"])
+    out = routed_experts(tokens, topk_ids=ids, topk_weights=scaled, fc1=fc1, fc2=fc2)
     picks = torch.zeros(40, TOP_K, DIM, dtype=torch.bfloat16)
     for e in range(EXPERTS):
         # The picks of expert e in token order: the same rows, in the same order, as the reference.
@@ -123,15 +131,13 @@ def test_shared_expert_is_an_eager_swiglu():
 def test_moe_feed_forward_is_routed_plus_shared():
     w = _weights(torch.bfloat16)
     tokens = _tokens(32, torch.bfloat16)
-    assert select_moe_impl(w["gate_up"], w["down"]) == "torch"
-    experts = pack_routed_experts(w["gate_up"], w["down"])
-    assert experts.impl == "torch"
-    assert experts.gate_up is w["gate_up"] and experts.down is w["down"]
+    fc1, fc2 = pack_banks(w["gate_up"], w["down"])
     out = moe_feed_forward(
         tokens,
         router_weight=w["router_weight"],
         expert_bias=w["expert_bias"],
-        experts=experts,
+        fc1=fc1,
+        fc2=fc2,
         shared_gate_up=w["shared_gate_up"],
         shared_down=w["shared_down"],
         top_k=TOP_K,
@@ -141,11 +147,7 @@ def test_moe_feed_forward_is_routed_plus_shared():
         tokens, router_weight=w["router_weight"], expert_bias=w["expert_bias"], top_k=TOP_K
     )
     routed = routed_experts(
-        tokens,
-        topk_ids=ids,
-        topk_weights=weights.float() * SCALE,
-        gate_up=w["gate_up"],
-        down=w["down"],
+        tokens, topk_ids=ids, topk_weights=weights.float() * SCALE, fc1=fc1, fc2=fc2
     )
     shared = shared_expert(tokens, gate_up=w["shared_gate_up"], down=w["shared_down"])
     assert out.dtype == torch.bfloat16 and torch.equal(out, routed + shared)
@@ -155,11 +157,12 @@ def test_a_token_is_routed_independently_of_the_other_tokens():
     """Routing reads one token at a time, so a token's output ignores the rest of the batch."""
     w = _weights(torch.float32)
     tokens = _tokens(48, torch.float32)
-    experts = pack_routed_experts(w["gate_up"], w["down"])
+    fc1, fc2 = pack_banks(w["gate_up"], w["down"])
     kwargs = dict(
         router_weight=w["router_weight"],
         expert_bias=w["expert_bias"],
-        experts=experts,
+        fc1=fc1,
+        fc2=fc2,
         shared_gate_up=w["shared_gate_up"],
         shared_down=w["shared_down"],
         top_k=TOP_K,
@@ -176,4 +179,14 @@ def test_a_token_is_routed_independently_of_the_other_tokens():
 def test_pack_rejects_banks_that_are_not_one_layer_of_experts():
     w = _weights(torch.float32)
     with pytest.raises(ValueError, match=r"are not \[E, C, 2H\] and \[E, H, C\]"):
-        pack_routed_experts(w["gate_up"], w["down"][:, :-1])
+        pack_banks(w["gate_up"], w["down"][:, :-1])
+
+
+def test_served_banks_unpack_to_the_checkpoint_layout():
+    """fc1 holds the up rows, then the gate rows, K-major; fc2 the down bank transposed."""
+    w = _weights(torch.float32)
+    fc1, fc2 = pack_banks(w["gate_up"], w["down"])
+    assert fc1.shape == (EXPERTS, 2 * HIDDEN, DIM) and fc2.shape == (EXPERTS, DIM, HIDDEN)
+    assert torch.equal(fc1[:, :HIDDEN], w["gate_up"][..., HIDDEN:].transpose(1, 2))
+    gate_up, down = served_to_checkpoint(fc1, fc2)
+    assert torch.equal(gate_up, w["gate_up"]) and torch.equal(down, w["down"])

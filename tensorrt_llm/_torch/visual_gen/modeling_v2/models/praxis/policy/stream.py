@@ -14,6 +14,7 @@ Between calls the stream keeps only the raws a later call can read: the next app
 one context chunk that is none: a later window holds only frames that arrived with its call.
 """
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
@@ -108,6 +109,18 @@ class ContextStream:
             The window after the append, sliding on overflow; its clip holds ``first_len + cont_len *
             (depth - 1)`` raws.
         """
+        _window_clip, _window_depth, finish = self.begin_append(clip)
+        return finish(poses)
+
+    def begin_append(
+        self, clip: torch.Tensor
+    ) -> tuple[torch.Tensor, int, Callable[[np.ndarray | None], StreamWindow]]:
+        """:meth:`append` in two halves: the window's clip and depth now, its poses later.
+
+        Returns the clip and depth :meth:`append` would return for ``clip`` (the stream unchanged) and
+        ``finish(poses)``, which appends with those poses and returns :meth:`append`'s window (whose clip is
+        the returned one). Call ``finish`` once, before any other call on the stream.
+        """
         raws = int(clip.shape[2])
         if raws != self.expected_next_rows:
             raise ValueError(
@@ -116,27 +129,32 @@ class ContextStream:
             )
         was_empty = self.n_raws == 0
         frames = clip if self._frames is None else torch.cat([self._frames, clip], dim=2)
-        aligned = self._poses is not None or was_empty
-        rows: np.ndarray | None = None
-        if poses is not None and len(poses) == raws and aligned:
-            rows = np.asarray(poses, dtype=np.float32)
-            if self._poses is not None:
-                rows = np.concatenate([self._poses, rows], axis=0)
         n_raws = min(self.n_raws + raws, self.max_raws)
         frames = frames[:, :, frames.shape[2] - n_raws :]
-        if rows is not None:
-            rows = rows[len(rows) - n_raws :]
         depth = self._depth(n_raws)
-        window = StreamWindow(
-            clip=frames[:, :, : self.first_len + self.cont_len * (depth - 1)],
-            depth=depth,
-            boundary_poses=self._boundary_poses(rows, n_raws, depth),
-        )
-        keep = min(n_raws, self.retained_raws)
-        self.n_raws = n_raws
-        self._frames = frames[:, :, n_raws - keep :].clone() if keep else None
-        self._poses = None if rows is None else rows[n_raws - keep :].copy()
-        return window
+        window_clip = frames[:, :, : self.first_len + self.cont_len * (depth - 1)]
+
+        def finish(poses: np.ndarray | None = None) -> StreamWindow:
+            aligned = self._poses is not None or was_empty
+            rows: np.ndarray | None = None
+            if poses is not None and len(poses) == raws and aligned:
+                rows = np.asarray(poses, dtype=np.float32)
+                if self._poses is not None:
+                    rows = np.concatenate([self._poses, rows], axis=0)
+            if rows is not None:
+                rows = rows[len(rows) - n_raws :]
+            window = StreamWindow(
+                clip=window_clip,
+                depth=depth,
+                boundary_poses=self._boundary_poses(rows, n_raws, depth),
+            )
+            keep = min(n_raws, self.retained_raws)
+            self.n_raws = n_raws
+            self._frames = frames[:, :, n_raws - keep :].clone() if keep else None
+            self._poses = None if rows is None else rows[n_raws - keep :].copy()
+            return window
+
+        return window_clip, depth, finish
 
     def _depth(self, raws: int) -> int:
         if raws < self.first_len:

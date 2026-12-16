@@ -252,8 +252,9 @@ def test_proprio_of_the_window_and_its_current_pose() -> None:
     assert current.shape == (1, 1, 10) and every.shape == (1, 3, 10)
     assert current.dtype == every.dtype == torch.float32
     assert torch.equal(every[0], want) and torch.equal(current[0], want[-1:])
-    # The current pose is a view of the window rows: the poses go to the device once.
-    assert current.untyped_storage().data_ptr() == every.untyped_storage().data_ptr()
+    # Both go to the device as pinned non-blocking copies (no host wait on the queued video encode); the
+    # current pose is the window's last row.
+    assert torch.equal(current[0], every[0, -1:])
 
 
 def test_pose_stacks() -> None:

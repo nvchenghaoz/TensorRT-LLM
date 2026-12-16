@@ -8,7 +8,7 @@ root. Both keep the DiT weights in ``*.safetensors`` files at the root, sharded 
 """
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -92,3 +92,48 @@ class LazyWeights(Mapping):
 
     def __len__(self) -> int:
         return len(self._shard_of)
+
+
+ROUTED_GATE_UP, ROUTED_DOWN = ".routed.gate_up_weight", ".routed.down_weight"
+SERVED_FC1, SERVED_FC2 = ".routed.fc1", ".routed.fc2"
+
+
+def model_keys(checkpoint_keys: Iterable[str]) -> list[str]:
+    """The model's parameter names of the checkpoint's tensors (see :func:`to_model_state`)."""
+    names = []
+    for key in checkpoint_keys:
+        if key.endswith(ROUTED_GATE_UP):
+            names.append(key[: -len(ROUTED_GATE_UP)] + SERVED_FC1)
+        elif key.endswith(ROUTED_DOWN):
+            names.append(key[: -len(ROUTED_DOWN)] + SERVED_FC2)
+        else:
+            names.append(key)
+    return names
+
+
+def to_model_state(
+    weights: Mapping[str, torch.Tensor], device: torch.device | None = None
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """The checkpoint's DiT tensors under the model's names, each moved to ``device`` first.
+
+    The routed expert banks (gate|up ``[E, C, 2H]``, down ``[E, H, C]``) come in the served layout
+    (``routed.fc1`` ``[E, 2H, C]``, up rows then gate rows; ``routed.fc2`` ``[E, C, H]``; see
+    ``ops.moe.pack_banks``); every other tensor as stored. One layer's banks are in flight at a time.
+    """
+    from .ops.moe import pack_banks
+
+    for key in weights:
+        if key.endswith(ROUTED_DOWN):
+            if key[: -len(ROUTED_DOWN)] + ROUTED_GATE_UP not in weights:
+                raise ValueError(f"{key} has no gate|up bank beside it")
+            continue
+        value = weights[key].to(device) if device is not None else weights[key]
+        if key.endswith(ROUTED_GATE_UP):
+            stem = key[: -len(ROUTED_GATE_UP)]
+            down = weights[stem + ROUTED_DOWN]
+            fc1, fc2 = pack_banks(value, down.to(device) if device is not None else down)
+            del value, down
+            yield stem + SERVED_FC1, fc1
+            yield stem + SERVED_FC2, fc2
+        else:
+            yield key, value

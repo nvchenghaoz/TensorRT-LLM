@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The kernel paths of the Praxis-1 MoE boundary against its torch reference.
+"""The kernel implementations of ``praxis.moe_experts`` against its torch reference.
 
-Each kernel test runs on the GPUs that select the kernel: the CUTLASS fused MoE on the SM120 family,
-the trtllm-gen BF16 runner on SM100 and SM103. The layout test of the trtllm-gen runner runs on CPU.
-Every test gets an AutoTuner of its own, so none reads the tactics another one tuned.
+Each kernel test runs on the GPUs that serve the kernel: the CUDA and Triton grouped GEMMs and TRT-LLM's
+CUTLASS fused MoE on the SM120 family, the trtllm-gen BF16 runner on SM100 and SM103. The layout tests of
+the trtllm-gen runner run on CPU. Every test gets an AutoTuner of its own, so none reads the tactics
+another one tuned.
 """
 
 from types import SimpleNamespace
@@ -15,23 +16,22 @@ from _torch.helpers import isolate_autotuner_cache
 
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.moe.fused_moe.quantization import BF16TRTLLMGenFusedMoEMethod
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis import serving
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.layers import (
     MoEFeedForward,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.ops import moe_trtllm_gen
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.ops.moe import (
-    CUTLASS_SMS,
-    TRTLLM_GEN_SMS,
     moe_feed_forward,
-    pack_routed_experts,
-    select_moe_impl,
+    pack_banks,
+    repack_for_trtllm_gen,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.runtime import ops
 from tensorrt_llm._utils import get_sm_version
 
 SM = get_sm_version() if torch.cuda.is_available() else None
-KERNEL_SMS = {"cutlass": CUTLASS_SMS, "trtllm_gen": TRTLLM_GEN_SMS}
-# The kernel this GPU selects for bf16 banks, if any.
-GPU_KERNEL = next((impl for impl, sms in KERNEL_SMS.items() if SM in sms), None)
+SM120 = (120, 121)
+KERNEL_SMS = {"cuda": SM120, "triton": SM120, "cutlass": SM120, "trtllm_gen": (100, 103)}
 SCALE = 2.5
 
 
@@ -44,17 +44,21 @@ def _kernel(impl: str):
     )
 
 
-KERNELS = [_kernel("cutlass"), _kernel("trtllm_gen")]
-needs_kernel_gpu = pytest.mark.skipif(
-    GPU_KERNEL is None, reason=f"no MoE kernel serves SM {SM}; kernels serve {KERNEL_SMS}"
-)
+KERNELS = [_kernel(impl) for impl in KERNEL_SMS]
+# The kernel the pipeline serves on this GPU, if any.
+GPU_KERNEL = "cuda" if SM in SM120 else "trtllm_gen" if SM in (100, 103) else None
+needs_kernel_gpu = pytest.mark.skipif(GPU_KERNEL is None, reason=f"no MoE kernel serves SM {SM}")
 
 
 @pytest.fixture(autouse=True)
-def _fresh_tuner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give each test on a GPU an AutoTuner of its own; the previous one comes back afterwards."""
+def _fresh_state(monkeypatch: pytest.MonkeyPatch):
+    """An AutoTuner of the test's own on a GPU; every op on its reference, restored afterwards."""
     if torch.cuda.is_available():
         isolate_autotuner_cache(monkeypatch)
+    saved = {name: ops.selected(name) for name in ops.registered()}
+    ops.select({name: "reference" for name in saved})
+    yield
+    ops.select(saved)
 
 
 def _layer_weights(
@@ -82,12 +86,20 @@ def _tokens(n: int, dim: int, *, seed: int = 1) -> torch.Tensor:
     return torch.randn(n, dim, generator=g, device="cuda", dtype=torch.bfloat16)
 
 
-def _moe(tokens: torch.Tensor, w: dict, experts, top_k: int) -> torch.Tensor:
+def _banks(w: dict, impl: str) -> tuple[torch.Tensor, torch.Tensor]:
+    fc1, fc2 = pack_banks(w["gate_up"], w["down"])
+    return repack_for_trtllm_gen(fc1, fc2) if impl == "trtllm_gen" else (fc1, fc2)
+
+
+def _moe(tokens: torch.Tensor, w: dict, banks, top_k: int, impl: str = "reference") -> torch.Tensor:
+    ops.select({"praxis.moe_experts": impl})
+    fc1, fc2 = banks
     return moe_feed_forward(
         tokens,
         router_weight=w["router_weight"],
         expert_bias=w["expert_bias"],
-        experts=experts,
+        fc1=fc1,
+        fc2=fc2,
         shared_gate_up=w["shared_gate_up"],
         shared_down=w["shared_down"],
         top_k=top_k,
@@ -127,13 +139,15 @@ def test_trtllm_gen_layout_is_what_the_trtllm_gen_moe_feeds_the_runner():
     assert torch.equal(gemm1, expected1) and torch.equal(gemm2, expected2)
 
 
-def test_a_kernel_refuses_banks_it_does_not_run():
-    g = torch.Generator().manual_seed(0)
-    gate_up, down = torch.randn(4, 64, 32, generator=g), torch.randn(4, 16, 64, generator=g)
-    with pytest.raises(ValueError, match="does not run"):
-        pack_routed_experts(gate_up, down, impl="cutlass")
-    with pytest.raises(ValueError, match="does not run"):
-        pack_routed_experts(gate_up.bfloat16(), down.bfloat16(), impl="trtllm_gen")
+def test_served_banks_repack_to_the_trtllm_gen_layout():
+    """The loader's served banks, repacked one expert at a time, equal the runner's layout of the checkpoint."""
+    experts, dim, hidden = 3, 256, 128
+    g = torch.Generator().manual_seed(1)
+    gate_up = torch.randn(experts, dim, 2 * hidden, generator=g).bfloat16()
+    down = torch.randn(experts, hidden, dim, generator=g).bfloat16()
+    gemm1, gemm2 = repack_for_trtllm_gen(*pack_banks(gate_up, down))
+    expected1, expected2 = moe_trtllm_gen.pack(gate_up, down)
+    assert torch.equal(gemm1, expected1) and torch.equal(gemm2, expected2)
 
 
 def test_the_trtllm_gen_runner_routes_1_to_32_of_more_experts():
@@ -143,29 +157,14 @@ def test_the_trtllm_gen_runner_routes_1_to_32_of_more_experts():
     assert not moe_trtllm_gen._routes(8, 8) and not moe_trtllm_gen._routes(8, 0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the MoE kernels take CUDA banks")
-def test_a_top_k_the_trtllm_gen_runner_cannot_route_is_refused_before_packing():
-    w = _layer_weights(128, 256, 128)
-    gate_up, down = w["gate_up"], w["down"]
-    assert moe_trtllm_gen.supports(gate_up, down, 32)
-    assert not moe_trtllm_gen.supports(gate_up, down, 33)
-    with pytest.raises(ValueError, match="does not run"):
-        pack_routed_experts(gate_up, down, top_k=33, impl="trtllm_gen")
-    if GPU_KERNEL == "trtllm_gen":
-        # Selection falls back to the reference, as for banks the runner does not take.
-        assert select_moe_impl(gate_up, down, 32) == "trtllm_gen"
-        assert select_moe_impl(gate_up, down, 33) == "torch"
-
-
 @needs_kernel_gpu
-def test_the_gpu_selects_its_kernel_for_bf16_banks_only():
-    w = _layer_weights(8, 256, 128)
-    assert select_moe_impl(w["gate_up"], w["down"]) == GPU_KERNEL
-    assert select_moe_impl(w["gate_up"].float(), w["down"].float()) == "torch"
-    assert select_moe_impl(w["gate_up"].cpu(), w["down"].cpu()) == "torch"
-    # Widths that are not whole kernel tiles fall back to the reference.
-    unaligned = _layer_weights(8, 200, 100)
-    assert select_moe_impl(unaligned["gate_up"], unaligned["down"]) == "torch"
+def test_the_gpu_serves_its_kernel_for_the_checkpoint_widths():
+    choice = serving.serving_ops(torch.device("cuda"), moe_dims=(128, 3072, 1280, 8))
+    assert choice.get("praxis.moe_experts") == GPU_KERNEL
+    if GPU_KERNEL == "trtllm_gen":
+        # A top-k the runner cannot route stays on the reference.
+        choice = serving.serving_ops(torch.device("cuda"), moe_dims=(128, 3072, 1280, 33))
+        assert "praxis.moe_experts" not in choice
 
 
 @pytest.mark.parametrize("impl", KERNELS)
@@ -174,10 +173,8 @@ def test_kernel_matches_the_reference(impl, num_tokens):
     experts, dim, hidden, top_k = 16, 256, 128, 4
     w = _layer_weights(experts, dim, hidden)
     tokens = _tokens(num_tokens, dim)
-    kernel = pack_routed_experts(w["gate_up"], w["down"], impl=impl)
-    reference = pack_routed_experts(w["gate_up"], w["down"], impl="torch")
-    assert kernel.impl == impl
-    _assert_bf16_close(_moe(tokens, w, kernel, top_k), _moe(tokens, w, reference, top_k))
+    reference = _moe(tokens, w, _banks(w, "reference"), top_k)
+    _assert_bf16_close(_moe(tokens, w, _banks(w, impl), top_k, impl), reference)
 
 
 @pytest.mark.parametrize("impl", KERNELS)
@@ -189,32 +186,42 @@ def test_kernel_matches_the_reference_under_skewed_routing(impl):
     w["expert_bias"][3], w["expert_bias"][5] = 10.0, 9.5
     w["expert_bias"][7] = 9.0
     tokens = _tokens(300, dim)
-    kernel = pack_routed_experts(w["gate_up"], w["down"], impl=impl)
-    reference = pack_routed_experts(w["gate_up"], w["down"], impl="torch")
-    _assert_bf16_close(_moe(tokens, w, kernel, top_k), _moe(tokens, w, reference, top_k))
+    reference = _moe(tokens, w, _banks(w, "reference"), top_k)
+    _assert_bf16_close(_moe(tokens, w, _banks(w, impl), top_k, impl), reference)
 
 
-# The autotuner keys of each kernel's custom op.
+@pytest.mark.skipif(SM not in SM120, reason="the CUDA grouped GEMMs serve the SM120 family")
+@pytest.mark.parametrize("num_tokens", [1, 37, 1279, 4372])
+def test_cuda_grouped_gemms_are_bitwise_the_triton_ones(num_tokens):
+    """The served "cuda" kernels run the Triton kernels' k16 MMA chain and epilogues: the same bits."""
+    experts, dim, hidden, top_k = 16, 256, 128, 4
+    w = _layer_weights(experts, dim, hidden)
+    tokens = _tokens(num_tokens, dim)
+    banks = _banks(w, "cuda")
+    assert torch.equal(_moe(tokens, w, banks, top_k, "cuda"), _moe(tokens, w, banks, top_k, "triton"))
+
+
+# The autotuner keys of each TRT-LLM kernel's custom op.
 TUNED_OPS = {
     "cutlass": ("trtllm::fused_moe::gemm1", "trtllm::fused_moe::gemm2"),
     "trtllm_gen": ("trtllm::bf16_moe_runner",),
 }
 
 
-@pytest.mark.parametrize("impl", KERNELS)
-def test_kernel_tunes_under_autotune(impl):
+@pytest.mark.parametrize("impl", [_kernel("cutlass"), _kernel("trtllm_gen")])
+def test_trtllm_kernel_tunes_under_autotune(impl):
     """The pipeline warmup runs the kernels under ``autotune()``: tactics are cached and stay correct."""
     experts, dim, hidden, top_k = 16, 256, 128, 4
     w = _layer_weights(experts, dim, hidden)
     tokens = _tokens(256, dim)
-    kernel = pack_routed_experts(w["gate_up"], w["down"], impl=impl)
-    reference = pack_routed_experts(w["gate_up"], w["down"], impl="torch")
+    banks = _banks(w, impl)
     cache = AutoTuner.get().profiling_cache
     assert len(cache) == 0  # the test's own tuner
     with autotune(skip_dynamic_tuning_buckets=True):
-        _moe(tokens, w, kernel, top_k)
+        _moe(tokens, w, banks, top_k, impl)
     assert all(cache.get_specific_custom_op(op) for op in TUNED_OPS[impl]), list(cache.cache)
-    _assert_bf16_close(_moe(tokens, w, kernel, top_k), _moe(tokens, w, reference, top_k))
+    reference = _moe(tokens, w, _banks(w, "reference"), top_k)
+    _assert_bf16_close(_moe(tokens, w, banks, top_k, impl), reference)
 
 
 @pytest.mark.parametrize("impl", KERNELS)
@@ -222,19 +229,19 @@ def test_kernel_path_replays_in_a_cuda_graph(impl):
     """No host sync on the kernel path: the whole layer captures, and a replay reads new tokens."""
     experts, dim, hidden, top_k = 16, 256, 128, 4
     w = _layer_weights(experts, dim, hidden)
-    kernel = pack_routed_experts(w["gate_up"], w["down"], impl=impl)
+    banks = _banks(w, impl)
     tokens = _tokens(256, dim)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        _moe(tokens, w, kernel, top_k)
+        _moe(tokens, w, banks, top_k, impl)
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = _moe(tokens, w, kernel, top_k)
+        out = _moe(tokens, w, banks, top_k, impl)
     tokens.copy_(_tokens(256, dim, seed=7))
     graph.replay()
-    torch.testing.assert_close(out, _moe(tokens, w, kernel, top_k), rtol=0, atol=0)
+    torch.testing.assert_close(out, _moe(tokens, w, banks, top_k, impl), rtol=0, atol=0)
 
 
 def _cuda_ms(fn, iters: int = 5) -> float:
@@ -260,11 +267,12 @@ def _peak_bytes(fn) -> int:
 
 
 @needs_kernel_gpu
-def test_a_full_size_layer_packs_in_place_and_beats_the_reference_loop():
+def test_a_full_size_layer_on_its_kernel_beats_the_reference_loop():
     """One Praxis-1 MoE layer (C=3072, H=1280, 128 experts, top 8) on 4096 tokens.
 
-    Packing keeps one copy of the routed banks on the GPU: the checkpoint layout is released. The
-    kernel matches the reference loop and runs faster than it.
+    The layer's banks are the loader's served layout; ``prepare_experts`` keeps one copy on the GPU (the
+    trtllm-gen repack replaces it one expert at a time). The kernel matches the reference loop and runs
+    faster than it.
     """
     experts, dim, hidden, top_k, num_tokens = 128, 3072, 1280, 8, 4096
     with torch.device("meta"):
@@ -276,53 +284,30 @@ def test_a_full_size_layer_packs_in_place_and_beats_the_reference_loop():
     with torch.no_grad():
         for param, fan_in in (
             (layer.router.weight, dim),
-            (layer.routed.gate_up_weight, dim),
-            (layer.routed.down_weight, hidden),
+            (layer.routed.fc1, dim),
+            (layer.routed.fc2, hidden),
             (layer.shared.gate_up, dim),
             (layer.shared.down, hidden),
         ):
             param.normal_(0.0, fan_in**-0.5, generator=g)
         layer.expert_bias.normal_(0.0, 0.05, generator=g)
-    w = dict(
-        router_weight=layer.router.weight,
-        expert_bias=layer.expert_bias,
-        shared_gate_up=layer.shared.gate_up,
-        shared_down=layer.shared.down,
-    )
     tokens = _tokens(num_tokens, dim)
-    bank_bytes = sum(
-        p.numel() * p.element_size()
-        for p in (layer.routed.gate_up_weight, layer.routed.down_weight)
-    )
-
+    bank_bytes = sum(p.numel() * p.element_size() for p in (layer.routed.fc1, layer.routed.fc2))
     with torch.no_grad():
-        reference = pack_routed_experts(
-            layer.routed.gate_up_weight, layer.routed.down_weight, impl="torch"
-        )
-        reference_peak = _peak_bytes(lambda: _moe(tokens, w, reference, top_k))
-        expected = _moe(tokens, w, reference, top_k)
-        reference_ms = _cuda_ms(lambda: _moe(tokens, w, reference, top_k))
-
+        expected = layer(tokens)  # every op on its reference
+        reference_ms = _cuda_ms(lambda: layer(tokens))
+        ops.select({"praxis.moe_experts": GPU_KERNEL})
         before = torch.cuda.memory_allocated()
         pack_peak = _peak_bytes(layer.prepare_experts)
         after = torch.cuda.memory_allocated()
-        assert layer.impl == GPU_KERNEL
-        assert layer.routed.gate_up_weight.numel() == layer.routed.down_weight.numel() == 0
-        # The packed banks are buffers of the layer, which the memory monitor counts.
-        assert sum(b.numel() * b.element_size() for b in layer.buffers()) >= bank_bytes
         assert abs(after - before) < 64 << 20, (before, after)
-        assert pack_peak <= 1.05 * bank_bytes, (pack_peak, bank_bytes)
-
-        # The first call also allocates the kernel's workspace.
-        kernel_peak = _peak_bytes(lambda: layer(tokens))
+        assert pack_peak <= 0.05 * bank_bytes + (64 << 20), (pack_peak, bank_bytes)
         out = layer(tokens)
         kernel_ms = _cuda_ms(lambda: layer(tokens))
     _assert_bf16_close(out, expected)
     print(
         f"\nfull-size MoE layer, {num_tokens} tokens, SM {SM}, {GPU_KERNEL}: "
-        f"reference {reference_ms:.2f} ms (peak +{reference_peak / 2**20:.0f} MiB), "
-        f"kernel {kernel_ms:.2f} ms (first call peak +{kernel_peak / 2**20:.0f} MiB); "
-        f"banks {bank_bytes / 2**30:.2f} GiB, allocated {before / 2**30:.2f} GiB before "
-        f"packing and {after / 2**30:.2f} GiB after, packing peak +{pack_peak / 2**30:.2f} GiB"
+        f"reference {reference_ms:.2f} ms, kernel {kernel_ms:.2f} ms; banks {bank_bytes / 2**30:.2f} GiB, "
+        f"prepare peak +{pack_peak / 2**20:.0f} MiB"
     )
     assert kernel_ms < reference_ms

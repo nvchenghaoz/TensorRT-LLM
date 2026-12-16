@@ -4,7 +4,7 @@
 
 A tiny random model with MoE blocks in both towers, at widths the MoE kernels take (multiples of
 128), runs DROID-like and YAM-like windows of a first and a later call: in float32 and bf16 on the
-CPU reference path, and in bf16 on the GPU with the MoE kernel of its SM and FlexAttention.
+CPU reference path, and in bf16 on the GPU with the ops its SM serves (``serving.serving_ops``).
 """
 
 import copy
@@ -13,18 +13,14 @@ import pytest
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components import layers
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis import serving
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.layers import (
     MoEFeedForward,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.transformer import (
     PraxisTransformer,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.ops.moe import (
-    CUTLASS_SMS,
-    TRTLLM_GEN_SMS,
-    RoutedExpertBanks,
-)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.runtime import ops
 
 from ._tiny_praxis import tiny_arch, tiny_model
 
@@ -33,59 +29,46 @@ CHUNK_FRAMES = 2
 TEXT_TOKENS = 7
 
 
-def _gpu_kernel() -> str | None:
+def _gpu_ops() -> dict[str, str]:
     if not torch.cuda.is_available():
-        return None
-    major, minor = torch.cuda.get_device_capability()
-    sm = 10 * major + minor
-    return "cutlass" if sm in CUTLASS_SMS else "trtllm_gen" if sm in TRTLLM_GEN_SMS else None
+        return {}
+    return serving.serving_ops(torch.device("cuda"), moe_dims=(8, 256, 128, 2))
 
 
-GPU_KERNEL = _gpu_kernel()
+GPU_OPS = _gpu_ops()
 
 
-def test_a_kernel_pack_releases_the_checkpoint_banks(monkeypatch):
-    """After a kernel pack the module keeps one copy of the routed experts: the packed one.
+@pytest.fixture(autouse=True)
+def _reference_ops():
+    """Every op on its reference; the selection is restored afterwards."""
+    saved = {name: ops.selected(name) for name in ops.registered()}
+    ops.select({name: "reference" for name in saved})
+    yield
+    ops.select(saved)
 
-    The packed banks are non-persistent buffers, so ``buffers()`` (which the memory monitor walks)
-    counts them and the state dict keeps the checkpoint layout; forward reads them.
-    """
+
+def test_prepare_experts_keeps_the_served_banks_unless_trtllm_gen_serves_them(monkeypatch):
+    """Every implementation but trtllm-gen reads the loader's layout; trtllm-gen's repack replaces it once."""
     layer = MoEFeedForward(dim=16, hidden=8, num_experts=4, top_k=2, routed_scaling_factor=2.5)
     for param in layer.parameters():
         nn.init.normal_(param)
-    packed: list[RoutedExpertBanks] = []
-    top_ks: list[int] = []
-
-    def kernel_pack(gate_up, down, *, top_k):
-        top_ks.append(top_k)
-        packed.append(RoutedExpertBanks("cutlass", gate_up.detach().clone(), down.detach().clone()))
-        return packed[-1]
-
-    read: list[RoutedExpertBanks] = []
-
-    def moe_feed_forward(tokens, *, experts, **kwargs):
-        read.append(experts)
-        return tokens
-
-    monkeypatch.setattr(layers, "pack_routed_experts", kernel_pack)
-    monkeypatch.setattr(layers, "moe_feed_forward", moe_feed_forward)
-    keys = set(layer.state_dict())
-    assert layer.impl is None
+    fc1 = layer.routed.fc1
     layer.prepare_experts()
-    assert layer.impl == "cutlass" and top_ks == [2]
-    assert layer.routed.gate_up_weight.numel() == layer.routed.down_weight.numel() == 0
-    buffers = dict(layer.named_buffers())
-    assert buffers["gate_up_packed"] is packed[0].gate_up
-    assert buffers["down_packed"] is packed[0].down
-    assert set(layer.state_dict()) == keys
-    # A module cast replaces the buffers; forward reads the buffers the module holds then.
-    layer.double()
-    layer(torch.zeros(3, 16, dtype=torch.float64))
-    assert read[-1].impl == "cutlass"
-    assert read[-1].gate_up is layer.gate_up_packed and read[-1].down is layer.down_packed
-    assert layer.gate_up_packed.dtype == torch.float64
-    with pytest.raises(RuntimeError, match="released"):
-        layer.prepare_experts()
+    assert layer.routed.fc1 is fc1 and layer.routed.fc1.shape == (4, 16, 16)
+    calls = []
+
+    def repack(fc1, fc2):
+        calls.append((fc1.shape, fc2.shape))
+        return fc1.new_zeros(4, 1, 16, 16), fc2.new_zeros(4, 1, 16, 8)
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.ops import moe
+
+    monkeypatch.setattr(moe, "repack_for_trtllm_gen", repack)
+    monkeypatch.setattr(ops._OPS["praxis.moe_experts"], "selected", "trtllm_gen")
+    layer.prepare_experts()
+    layer.prepare_experts()  # once only
+    assert calls == [((4, 16, 16), (4, 16, 8))]
+    assert layer.routed.fc1.shape == (4, 1, 16, 16) and layer.routed.fc2.shape == (4, 1, 16, 8)
 
 
 def _arch():
@@ -161,7 +144,7 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm()).item()
 
 
-@pytest.mark.skipif(GPU_KERNEL is None, reason="no MoE kernel serves this GPU")
+@pytest.mark.skipif(not GPU_OPS, reason="no GPU")
 @pytest.mark.parametrize("grid", list(GRIDS))
 @pytest.mark.parametrize("chunks", [1, 2], ids=["first_call", "later_call"])
 def test_gpu_kernel_paths_match_the_reference_path(grid, chunks):
@@ -173,12 +156,11 @@ def test_gpu_kernel_paths_match_the_reference_path(grid, chunks):
     model_bf16 = copy.deepcopy(model).to(torch.bfloat16)
     model_bf16.post_load_weights()
     reference_bf16 = model_bf16(**_cast(inputs, "cpu", torch.bfloat16))
+    ops.select(GPU_OPS)
     model_gpu = copy.deepcopy(model).to("cuda", torch.bfloat16)
     model_gpu.post_load_weights()
     moe_layers = [m for m in model_gpu.modules() if isinstance(m, MoEFeedForward)]
-    assert len(moe_layers) == 3 and all(m.impl == GPU_KERNEL for m in moe_layers)
-    assert all(m.routed.gate_up_weight.numel() == 0 for m in moe_layers)
-    assert all(m.gate_up_packed.is_cuda and m.down_packed.is_cuda for m in moe_layers)
+    assert len(moe_layers) == 3 and all(m.impl == GPU_OPS.get("praxis.moe_experts", "reference") for m in moe_layers)
     gpu = model_gpu(**_cast(inputs, "cuda", torch.bfloat16))
     for name, ref, ref_bf16, out in zip(("video", "action"), reference, reference_bf16, gpu):
         assert out.dtype == torch.bfloat16 and out.shape == ref.shape and out.isfinite().all()

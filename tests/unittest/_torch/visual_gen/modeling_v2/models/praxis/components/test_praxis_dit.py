@@ -35,8 +35,19 @@ def _window_inputs(*, chunks: int, seed: int = 0):
 
 
 def test_state_dict_keys_are_the_checkpoint_keys():
-    """The checkpoint loads without a name mapping; a renamed module would break the strict load."""
-    keys = set(tiny_model(encoder_dense_blocks=[0], decoder_dense_blocks=[0]).state_dict())
+    """The checkpoint loads with one name mapping, the routed banks' (``checkpoint.model_keys``); a renamed
+    module would break the strict load."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.checkpoint import (
+        ROUTED_DOWN,
+        ROUTED_GATE_UP,
+        SERVED_FC1,
+        SERVED_FC2,
+    )
+
+    served = set(tiny_model(encoder_dense_blocks=[0], decoder_dense_blocks=[0]).state_dict())
+    keys = {
+        k.replace(SERVED_FC1, ROUTED_GATE_UP).replace(SERVED_FC2, ROUTED_DOWN) for k in served
+    }
     for key in (
         "backbone.encoder.registers",
         "backbone.encoder.t_embedding.freqs",
@@ -94,12 +105,20 @@ def test_routing_bias_stays_float32_under_a_dtype_cast():
     assert model.backbone.encoder.core.rope.frequencies.dtype == torch.float32
 
 
-def test_the_moe_needs_its_post_load_step():
+def test_the_post_load_step_derives_only_and_runs_again():
+    """The routed banks load in the served layout, so the model runs before its post-load step; the step
+    derives tensors only (the same outputs), and running it again, as after a cast, is the same."""
     model = PraxisTransformer(tiny_arch(encoder_dense_blocks=[0]))
     for param in model.parameters():
         nn.init.normal_(param, std=0.2)
-    with pytest.raises(RuntimeError, match="prepare_experts"):
-        model(**_window_inputs(chunks=1, seed=0) | dict(clean=None))
+    inputs = _window_inputs(chunks=1, seed=0) | dict(clean=None)
+    before = model(**inputs)
+    model.post_load_weights()
+    after = model(**inputs)
+    model.post_load_weights()
+    again = model(**inputs)
+    for a, b, c in zip(before, after, again):
+        assert torch.equal(a, b) and torch.equal(b, c)
 
 
 def test_a_state_dict_round_trips_with_strict_loading():

@@ -17,7 +17,13 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.checkpoint import read_praxis_config
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.checkpoint import (
+    ROUTED_DOWN,
+    ROUTED_GATE_UP,
+    SERVED_FC1,
+    SERVED_FC2,
+    read_praxis_config,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.transformer import (
     PraxisTransformer,
 )
@@ -167,9 +173,20 @@ def expected_checkpoint_shapes(cfg: PraxisArchConfig) -> dict[str, tuple[int, ..
 
 
 def _meta_state_dict(cfg: PraxisArchConfig) -> dict[str, torch.Tensor]:
+    """The model's state dict under the checkpoint's names: the routed banks, which the model holds in the
+    served layout (``routed.fc1`` ``[E, 2H, C]``, ``routed.fc2`` ``[E, C, H]``), as the checkpoint's
+    ``gate_up_weight`` ``[E, C, 2H]`` and ``down_weight`` ``[E, H, C]`` (``checkpoint.to_model_state``)."""
     with torch.device("meta"):
         model = PraxisTransformer(cfg)
-    return model.to(torch.bfloat16).state_dict()
+    state = {}
+    for key, value in model.to(torch.bfloat16).state_dict().items():
+        if key.endswith(SERVED_FC1):
+            state[key[: -len(SERVED_FC1)] + ROUTED_GATE_UP] = value.transpose(1, 2)
+        elif key.endswith(SERVED_FC2):
+            state[key[: -len(SERVED_FC2)] + ROUTED_DOWN] = value.transpose(1, 2)
+        else:
+            state[key] = value
+    return state
 
 
 def _component(key: str) -> str:

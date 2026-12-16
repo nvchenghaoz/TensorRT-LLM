@@ -14,7 +14,6 @@ the predicted video.
 """
 
 import contextlib
-import functools
 import os
 import time
 from collections.abc import Iterator, Mapping
@@ -30,21 +29,23 @@ from .....action_policy import IMAGES_PARAM, ActionPolicySpec, action_observatio
 from .....output import CudaPhaseTimer, PipelineOutput
 from .....pipeline import BasePipeline, ExtraParamSchema
 from .....pipeline_registry import PipelineComponent, register_pipeline
+from .. import serving
 from ..checkpoint import (
     DOWNLOAD_PATTERNS,
     PRAXIS_CONFIG_TYPE,
     PRAXIS_HF_IDS,
     LazyWeights,
+    model_keys,
     read_praxis_config,
+    to_model_state,
 )
-from ..components.layers import MoEFeedForward
 from ..components.text_encoder import PraxisTextEncoder
 from ..components.transformer import PraxisTransformer
 from ..components.vae import PraxisVae
 from ..config import PraxisArchConfig
 from ..pipeline_registry import route
 from ..policy import rig_droid, rig_yam
-from ..policy.episode import PraxisEpisode, PraxisPolicy, dit_velocity
+from ..policy.episode import PraxisEpisode, PraxisPolicy
 from ..policy.request import (
     PASSTHROUGH_KEYS,
     ObservationError,
@@ -55,6 +56,8 @@ from ..policy.request import (
 from ..policy.sampler import SamplerSettings
 from ..policy.sessions import MAX_SESSIONS, SessionExistsError, SessionTable, SessionTableFullError
 from ..policy.settings import RIGS, PolicyLayout, praxis_settings, sampler_settings
+from ..runtime import ops
+from ..runtime import settings as praxis_switches
 
 DEFAULT_TEXT_ENCODER_PATH = "Qwen/Qwen3.5-2B"
 # The Diffusers copy of the Wan2.2 VAE; only its ``vae`` folder is downloaded.
@@ -112,7 +115,8 @@ def _local_path(path: str) -> str:
     router=route,
 )
 class Praxis1Pipeline(BasePipeline):
-    """BF16 Praxis-1 on one GPU; attention and MoE pick their kernels per SM."""
+    """BF16 Praxis-1 on one GPU; every compute step serves the implementation its GPU selects
+    (:mod:`..serving`)."""
 
     def _init_transformer(self) -> None:
         checkpoint_dir = self.config._name_or_path
@@ -120,6 +124,18 @@ class Praxis1Pipeline(BasePipeline):
         self.settings = praxis_settings(self.praxis_config)
         self.layout = PolicyLayout.from_config(self.praxis_config)
         self.arch = PraxisArchConfig.from_model_config(self.praxis_config["model_config"])
+        # The served ops and the GPU's tuning profile, before the model is built.
+        summary = serving.configure(
+            self.device,
+            moe_dims=(
+                self.arch.num_routed_experts,
+                self.arch.dim,
+                self.arch.expert_hidden,
+                self.arch.top_k,
+            ),
+            attention_backend=self.arch.attention_backend,
+        )
+        logger.info(f"Praxis-1: {summary}")
         with _default_dtype(torch.bfloat16):
             self.transformer = PraxisTransformer(self.arch)
         self.policy: Optional[PraxisPolicy] = None
@@ -137,17 +153,22 @@ class Praxis1Pipeline(BasePipeline):
         return LazyWeights(checkpoint_dir)
 
     def load_weights(self, weights: Mapping[str, torch.Tensor]) -> None:
-        """Copy the checkpoint into the DiT one tensor at a time; every key must match."""
+        """Copy the checkpoint into the DiT one tensor at a time; every key must match.
+
+        The routed expert banks go to the served layout as they load (``to_model_state``): one layer's
+        banks are in flight at a time.
+        """
         targets = self.transformer.state_dict()
-        missing = sorted(set(targets) - set(weights))
-        unexpected = sorted(set(weights) - set(targets))
+        names = model_keys(weights)
+        missing = sorted(set(targets) - set(names))
+        unexpected = sorted(set(names) - set(targets))
         if missing or unexpected:
             raise ValueError(
                 f"Praxis-1 checkpoint does not match the model: missing {missing[:8]} "
                 f"({len(missing)}), unexpected {unexpected[:8]} ({len(unexpected)})"
             )
-        for key, target in targets.items():
-            source = weights[key]
+        for key, source in to_model_state(weights, targets[next(iter(targets))].device):
+            target = targets[key]
             if source.shape != target.shape or source.dtype != target.dtype:
                 raise ValueError(
                     f"Praxis-1 weight {key}: checkpoint {tuple(source.shape)} {source.dtype}, "
@@ -156,14 +177,15 @@ class Praxis1Pipeline(BasePipeline):
             target.copy_(source)
 
     def post_load_weights(self) -> None:
-        """Pack the MoE expert banks for this GPU's kernel; the checkpoint-layout banks are freed."""
+        """Derive the DiT's served tensors (the routed banks' layout for the selected MoE, the packed
+        modulators) and, with PRAXIS_MOE_ENCODED_BANKS, the encoder's lossless 12-bit fc1 copies, each
+        proven bitwise equal to its bank (fail closed)."""
         super().post_load_weights()
-        impls = {
-            getattr(module.impl, "value", module.impl)
-            for module in self.transformer.modules()
-            if isinstance(module, MoEFeedForward)
-        }
-        logger.info(f"Praxis-1: routed experts run on {', '.join(sorted(map(str, impls)))}")
+        if praxis_switches.PRAXIS_MOE_ENCODED_BANKS and self.device.type == "cuda":
+            from ..kernels import moe_enc
+
+            moe_enc.encode_model(self.transformer)
+        logger.info(f"Praxis-1: routed experts run on {ops.selected('praxis.moe_experts')}")
 
     def load_standard_components(
         self,
@@ -183,13 +205,16 @@ class Praxis1Pipeline(BasePipeline):
             logger.info(f"Praxis-1: loading the VAE from {path}")
             self.vae = PraxisVae.from_pretrained(path, device=device)
         if self.text_encoder is not None and self.vae is not None:
+            vae, text_encoder = self.vae, self.text_encoder
             self.policy = PraxisPolicy(
                 layout=self.layout,
-                encode_video=self.vae.encode,
-                encode_text=self.text_encoder.encode,
-                velocity=functools.partial(dit_velocity, self.transformer),
+                encode_video=lambda frames: ops.call("praxis.vae_encode", vae, frames),
+                encode_text=lambda prompt: ops.call("praxis.text_encode", text_encoder, prompt),
+                velocity=serving.make_velocity(self.transformer),
                 device=device,
-                decode_video=self.vae.decode,
+                decode_video=lambda latent, keep_last=None: ops.call(
+                    "praxis.vae_decode", vae, latent, keep_last=keep_last
+                ),
             )
 
     def torch_compile(self) -> None:
@@ -206,7 +231,6 @@ class Praxis1Pipeline(BasePipeline):
             logger.info("Praxis-1: warmup skipped; the text encoder or the VAE was not loaded")
             return
         rig = rig_yam if self.embodiment == "bimanual" else rig_droid
-        episode = self._new_episode(self.settings.seed)
         sampler = sampler_settings(self.settings)
         tune = self.pipeline_config.torch_compile.enable_autotune
         tuning = (
@@ -219,8 +243,15 @@ class Praxis1Pipeline(BasePipeline):
         )
         start = time.perf_counter()
         with tuning:
-            for step, stack in ((0, 1), (1, 25)):
-                episode.step(rig.warmup_obs(step=step, stack=stack), sampler)
+            serving.warmup(
+                transformer=self.transformer,
+                vae=self.vae,
+                episode_factory=lambda: self._new_episode(self.settings.seed),
+                rig=rig,
+                sampler=sampler,
+                device=self.device,
+                log=logger.info,
+            )
         logger.info(
             "Praxis-1: warmed up the first-call and later-call windows"
             f"{' and tuned the MoE kernels' if tune else ''} in {time.perf_counter() - start:.1f}s"
