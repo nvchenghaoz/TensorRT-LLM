@@ -3,7 +3,8 @@
 """The window attention boundary against attention over explicit key spans.
 
 On CUDA the boundary runs compiled FlexAttention; the GPU tests check it at the real Praxis-1 window
-sizes against the dense SDPA reference and float32 attention over the key spans.
+sizes against the dense SDPA reference and float32 attention over the key spans, and record what
+each backend passes to the compiled FlexAttention.
 """
 
 import math
@@ -193,8 +194,20 @@ def _assert_bf16_attention_close(out: torch.Tensor, expected: torch.Tensor) -> N
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
 
+# What window_attention passes to the compiled FlexAttention per GPU major and backend: the kernel
+# options (None for the default Triton kernel) and the (query, key) block sizes of the block mask.
+# SM120 has no CuTe flash kernel for the block mask, so both backends run the default kernel.
+COMPILED_CALLS = {
+    10: {"flash": ({"BACKEND": "FLASH"}, (256, 128)), "triton": (None, (128, 128))},
+    12: {"flash": (None, (128, 128)), "triton": (None, (128, 128))},
+}
+GPU_MAJOR = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else None
+# The window that runs both backends; the other windows run the default one.
+BACKEND_WINDOW = "yam_encoder_later_call"
+
+
 @needs_cuda
-@pytest.mark.parametrize("name", list(PRAXIS_WINDOWS))
+@pytest.mark.parametrize("name", [name for name in PRAXIS_WINDOWS if name != BACKEND_WINDOW])
 def test_flex_attention_matches_the_references_on_praxis_windows(name):
     """Compiled FlexAttention and the dense SDPA reference at the real window sizes."""
     window = PRAXIS_WINDOWS[name]
@@ -204,37 +217,52 @@ def test_flex_attention_matches_the_references_on_praxis_windows(name):
     _assert_bf16_attention_close(dense_window_attention(q, k, v, window), expected)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
-    reason="checks the backend choice of the SM120 family",
-)
-def test_the_flash_backend_runs_the_triton_kernel_on_sm120():
-    """SM120 has no CuTe flash kernel for the 128 x 128 block mask; both backends run Triton."""
-    window = PRAXIS_WINDOWS["yam_encoder_later_call"]
-    q, k, v = _cuda_qkv(window)
-    flash = window_attention(q, k, v, window, flex_backend="flash")
-    assert torch.equal(flash, window_attention(q, k, v, window, flex_backend="triton"))
+@needs_cuda
+def test_each_backend_compiles_its_kernel_on_the_yam_later_window(monkeypatch):
+    """Both backends and the dense reference against one float32 reference.
 
+    The test records what each backend passes to the compiled FlexAttention: its kernel options
+    and the block sizes of its block mask.
+    """
+    if GPU_MAJOR == 10:
+        # The flash backend needs flash_attn.cute, which the B200 CI image provides (see
+        # test_fa4_cutlass_compatibility.py): a missing provider fails here instead of falling back.
+        assert window_attention_op._upstream_fa4_available(), "flash_attn.cute does not import"
+    compiled = window_attention_op._compiled_flex_attention()
+    calls = []
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] != 10
-    or not window_attention_op._upstream_fa4_available(),
-    reason="checks the flash kernel of the SM100 family",
-)
-def test_the_flash_backend_runs_the_cute_kernel_on_sm100():
-    """SM100 runs the CuTe flash kernel on 256-row query blocks, the Triton kernel on 128-row ones."""
-    window = PRAXIS_WINDOWS["yam_encoder_later_call"]
+    def recording(*args, block_mask, kernel_options, **kwargs):
+        calls.append((kernel_options, block_mask.BLOCK_SIZE))
+        return compiled(*args, block_mask=block_mask, kernel_options=kernel_options, **kwargs)
+
+    monkeypatch.setattr(window_attention_op, "_compiled_flex_attention", lambda: recording)
+    window = PRAXIS_WINDOWS[BACKEND_WINDOW]
     q, k, v = _cuda_qkv(window)
-    device = q.device
-    options = window_attention_op._flex_kernel_options("flash", device)
-    assert options == {"BACKEND": "FLASH"}
-    assert window_attention_op._q_block_size(options, device) == 256
-    assert window_attention_op._q_block_size(None, device) == 128
     expected = _span_attention_fp32(q, k, v, window)
-    flash = window_attention(q, k, v, window, flex_backend="flash")
-    triton = window_attention(q, k, v, window, flex_backend="triton")
-    _assert_bf16_attention_close(flash, expected)
-    _assert_bf16_attention_close(triton, expected)
-    # Two kernels: the outputs agree within bf16 noise but not bit for bit.
-    assert not torch.equal(flash, triton)
+    _assert_bf16_attention_close(dense_window_attention(q, k, v, window), expected)
+    for backend in ("flash", "triton"):
+        calls.clear()
+        out = window_attention(q, k, v, window, flex_backend=backend)
+        _assert_bf16_attention_close(out, expected)
+        if GPU_MAJOR in COMPILED_CALLS:
+            assert calls == [COMPILED_CALLS[GPU_MAJOR][backend]], backend
+
+
+@pytest.mark.parametrize(
+    "major, fa4, backend, expected",
+    [
+        (10, True, "flash", ({"BACKEND": "FLASH"}, 256)),
+        (10, False, "flash", (None, 128)),
+        (10, True, "triton", (None, 128)),
+        (12, True, "flash", (None, 128)),
+    ],
+    ids=["sm100_flash", "sm100_flash_without_fa4", "sm100_triton", "sm120_flash"],
+)
+def test_kernel_options_by_architecture_and_flash_provider(
+    monkeypatch, major, fa4, backend, expected
+):
+    """The flash backend falls back to the default kernel where flash_attn.cute does not import."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (major, 0))
+    monkeypatch.setattr(window_attention_op, "_upstream_fa4_available", lambda: fa4)
+    options = window_attention_op._flex_kernel_options(backend, CPU)
+    assert (options, window_attention_op._q_block_size(options, CPU)) == expected

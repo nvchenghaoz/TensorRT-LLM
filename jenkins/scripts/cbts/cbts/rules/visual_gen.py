@@ -91,6 +91,8 @@ _BLACKWELL_UTILS = "tensorrt_llm/_torch/kernels/blackwell/utils.py"
 _MOE_QUANTIZATION = "tensorrt_llm._torch.moe.fused_moe.quantization"
 _MOE_ROUTING = "tensorrt_llm._torch.moe.fused_moe.routing"
 _MOE_MODULES = (_MOE_QUANTIZATION, _MOE_ROUTING)
+# Defines the trtllm-gen row permutations that the MoE quantization module re-exports.
+_MOE_ROW_PERMUTATION = "tensorrt_llm/_torch/moe/core/trtllm_gen/row_permutation.py"
 _SHARED_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER, *_MOE_MODULES)
 _SHARED_VG_KERNELS = "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/"
 _SOL_PREDICTOR_KERNEL = "tensorrt_llm/_torch/visual_gen/attention/backends/sparse/sol/kernels.py"
@@ -221,6 +223,8 @@ def _external_provider(path: str) -> Optional[str]:
         return _SAGE_PACKAGE
     if path in _LOW_M_RUNNER_SOURCES or path == _BLACKWELL_UTILS:
         return _LOW_M_RUNNER
+    if path == _MOE_ROW_PERMUTATION:
+        return _MOE_QUANTIZATION
     for module in _MOE_MODULES:
         if path == module.replace(".", "/") + ".py":
             return module

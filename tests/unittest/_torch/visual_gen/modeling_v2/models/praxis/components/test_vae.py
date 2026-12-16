@@ -10,10 +10,13 @@ import pytest
 import torch
 from safetensors import safe_open
 
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.backbone import (
+    patch,
+    unpatch,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.vae import (
+    POLICY_PATCH,
     PraxisVae,
-    from_policy_latent,
-    to_policy_latent,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -48,12 +51,14 @@ def _frames(num_frames: int) -> torch.Tensor:
 
 
 def test_policy_latent_round_trip():
+    """The VAE packs the policy latent with the backbone's patch, 2 x 2."""
+    assert POLICY_PATCH == (2, 2)
     z = torch.randn(1, 48, 3, 16, 52)
-    packed = to_policy_latent(z)
+    packed = patch(z, POLICY_PATCH)
     assert packed.shape == (1, 192, 3, 8, 26)
     # Channel 4c + 2i + j holds pixel (2y + i, 2x + j) of channel c.
     assert torch.equal(packed[0, 4 * 5 + 2 * 1 + 0, 2, 3, 7], z[0, 5, 2, 7, 14])
-    assert torch.equal(from_policy_latent(packed), z)
+    assert torch.equal(unpatch(packed, POLICY_PATCH), z)
 
 
 def test_encode_normalizes_and_packs():
@@ -65,7 +70,7 @@ def test_encode_normalizes_and_packs():
     mu = vae.model.encode((frames.float() / 255) * 2 - 1).latent_dist.mode()
     mean = torch.tensor([0.5, -0.25, 0.125, 1.0]).view(1, Z_DIM, 1, 1, 1)
     inv_std = (1.0 / torch.tensor([2.0, 0.5, 1.5, 3.0])).view(1, Z_DIM, 1, 1, 1)
-    expected = to_policy_latent(((mu.float() - mean) * inv_std).to(torch.bfloat16))
+    expected = patch(((mu.float() - mean) * inv_std).to(torch.bfloat16), (2, 2))
     assert torch.equal(latent, expected)
 
 
@@ -92,6 +97,7 @@ def test_real_wan22_vae_keys_match_the_model():
     assert len(config["latents_mean"]) == len(config["latents_std"]) == 48
     with torch.device("meta"):
         model = diffusers.AutoencoderKLWan.from_config(config)
+    assert not isinstance(model, tuple)
     with safe_open(str(path / "diffusion_pytorch_model.safetensors"), framework="pt") as handle:
         keys = set(handle.keys())
     assert set(model.state_dict()) == keys

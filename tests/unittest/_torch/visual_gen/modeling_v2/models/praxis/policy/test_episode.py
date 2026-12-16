@@ -12,6 +12,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.policy import (
     rig_droid,
     rig_yam,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.policy.errors import ObservationError
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.policy.geometry import NormStats
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.policy.sampler import (
     SamplerSettings,
@@ -89,11 +90,16 @@ class _Texts:
 
 
 class _Velocities:
-    """A velocity factory over :func:`episode.dit_velocity` that records windows and first states."""
+    """A velocity factory over :func:`episode.dit_velocity` that records windows and first states.
 
-    def __init__(self) -> None:
+    ``fail_next`` makes the next velocity call raise, as a failing DiT forward would.
+    """
+
+    def __init__(self, events: list[str] | None = None) -> None:
         self.windows: list[episode.Window] = []
         self.noise: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.fail_next = False
+        self.events = events
 
     def __call__(self, window: episode.Window):
         self.windows.append(window)
@@ -102,6 +108,11 @@ class _Velocities:
 
         def velocity(text, x_video, x_action, t_cur, decode, act=True):
             nonlocal first
+            if self.events is not None:
+                self.events.append("velocity")
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("the DiT forward failed")
             if first:
                 self.noise.append((x_video.clone(), x_action.clone()))
                 first = False
@@ -302,3 +313,244 @@ def test_make_rig_follows_the_embodiment() -> None:
     with pytest.raises(ValueError, match="no video decoder"):
         run = _policy("single_arm").episode(seed=0, max_context_chunks=1, exec_horizon=24)
         run.decode_video(run.step(_droid_obs(np.random.default_rng(2), 1), SamplerSettings()))
+
+
+def _state(run: episode.PraxisEpisode) -> tuple:
+    """What a later call of ``run`` depends on."""
+    session = run.session
+    frames = session.stream.retained_frames
+    return (
+        session.prompt,
+        session.chunk_index,
+        session.restart_count,
+        session._has_context,
+        [pose.tolist() for pose in session._poses],
+        session.stream.n_raws,
+        None if frames is None else frames.clone(),
+    )
+
+
+def _assert_same_state(got: tuple, want: tuple) -> None:
+    *head, frames = got
+    *want_head, want_frames = want
+    assert head == want_head
+    assert (frames is None) == (want_frames is None)
+    if frames is not None:
+        assert torch.equal(frames, want_frames)
+
+
+def _copy_obs(obs: dict) -> dict:
+    return {
+        key: value.copy() if isinstance(value, np.ndarray) else value for key, value in obs.items()
+    }
+
+
+@pytest.mark.parametrize("embodiment", ["single_arm", "bimanual"])
+@pytest.mark.parametrize("max_context_chunks", [1, 3])
+def test_a_failed_call_leaves_the_episode_as_it_was(embodiment: str, max_context_chunks: int):
+    """A call that fails after preparing its window can be sent again: the retry matches a clean run."""
+    make_obs = _yam_obs if embodiment == "bimanual" else _droid_obs
+    rng = np.random.default_rng(5)
+    observations = [make_obs(rng, frames) for frames in (1, 25, 25)]
+    settings = SamplerSettings()
+
+    control = _policy(embodiment).episode(
+        seed=3, max_context_chunks=max_context_chunks, exec_horizon=24
+    )
+    expected = [control.step(_copy_obs(obs), settings) for obs in observations]
+
+    velocities = _Velocities()
+    run = _policy(embodiment, velocities=velocities).episode(
+        seed=3, max_context_chunks=max_context_chunks, exec_horizon=24
+    )
+    got = [run.step(_copy_obs(observations[0]), settings)]
+    for obs in observations[1:]:
+        before = _state(run)
+        velocities.fail_next = True
+        with pytest.raises(RuntimeError, match="DiT forward failed"):
+            run.step(_copy_obs(obs), settings)
+        _assert_same_state(_state(run), before)
+        got.append(run.step(_copy_obs(obs), settings))
+    for result, want in zip(got, expected, strict=True):
+        assert result.inputs.chunk_index == want.inputs.chunk_index
+        assert result.inputs.depth == want.inputs.depth
+        assert np.array_equal(result.rows, want.rows)
+        assert len(result.commands) == len(want.commands)
+
+
+@pytest.mark.parametrize("embodiment", ["single_arm", "bimanual"])
+def test_a_refused_reset_keeps_the_prompt_and_the_context(embodiment: str):
+    """A reset with a new task and a zero quaternion is refused before it changes the episode."""
+    make_obs = _yam_obs if embodiment == "bimanual" else _droid_obs
+    rng = np.random.default_rng(6)
+    first, later = make_obs(rng, 1), make_obs(rng, 25)
+    run = _policy(embodiment).episode(seed=0, max_context_chunks=1, exec_horizon=24)
+    run.step(_copy_obs(first), SamplerSettings())
+    before = _state(run)
+
+    refused = _copy_obs(later)
+    refused.update(reset_context=True, task="Wave instead.")
+    pose_keys = [key for key in refused if key.endswith("ee_pose")]
+    refused[pose_keys[0]] = refused[pose_keys[0]].copy()
+    refused[pose_keys[0]][-1, 3:7] = 0.0
+    with pytest.raises(ObservationError, match="quaternion"):
+        run.step(refused, SamplerSettings())
+    _assert_same_state(_state(run), before)
+    # The context survived: the retry continues it (24 commands) rather than starting over (21).
+    assert len(run.step(_copy_obs(later), SamplerSettings()).commands) == 24
+
+
+def test_a_call_scope_rolls_back_work_after_the_run():
+    """Work that must succeed with a call, such as decoding its video, runs inside its scope."""
+    run = _policy("single_arm").episode(seed=0, max_context_chunks=1, exec_horizon=24)
+    rng = np.random.default_rng(7)
+    run.step(_droid_obs(rng, 1), SamplerSettings())
+    before = _state(run)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        with run.call():
+            run.run(_droid_obs(rng, 25), SamplerSettings())
+            raise RuntimeError("decode failed")
+    _assert_same_state(_state(run), before)
+    with run.call():
+        run.run(_droid_obs(rng, 25), SamplerSettings())
+    assert run.session.chunk_index == 2
+
+
+class _Marks:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    def denoise_start(self) -> None:
+        self.events.append("denoise_start")
+
+    def post_start(self) -> None:
+        self.events.append("post_start")
+
+
+@pytest.mark.parametrize("embodiment", ["single_arm", "bimanual"])
+def test_marks_bracket_only_the_denoising_loop(embodiment: str):
+    """Encoding the observation and the text comes before the denoise mark, the action decode after."""
+    events: list[str] = []
+    texts = _Texts()
+
+    def encode_video(clip):
+        events.append("encode_video")
+        return _encode(clip)
+
+    def encode_text(prompt):
+        events.append("encode_text")
+        return texts(prompt)
+
+    policy = episode.PraxisPolicy(
+        layout=_layout(embodiment),
+        encode_video=encode_video,
+        encode_text=encode_text,
+        velocity=_Velocities(events),
+        device="cpu",
+    )
+    run = policy.episode(seed=0, max_context_chunks=1, exec_horizon=24)
+    rig = run.session.rig
+    decode_actions = rig.decode_actions
+
+    def recorded_decode(pred_action, depth):
+        events.append("decode_actions")
+        return decode_actions(pred_action, depth)
+
+    rig.decode_actions = recorded_decode
+    make_obs = _yam_obs if embodiment == "bimanual" else _droid_obs
+    rng = np.random.default_rng(8)
+    for frames in (1, 25):
+        events.clear()
+        with run.call():
+            run.run(make_obs(rng, frames), SamplerSettings(), marks=_Marks(events))
+        start, end = events.index("denoise_start"), events.index("post_start")
+        assert set(events[:start]) == {"encode_video", "encode_text"}
+        assert set(events[start + 1 : end]) == {"velocity"}
+        assert events[end + 1 :] == ["decode_actions"]
+
+
+def test_the_step_iterator_drives_the_euler_updates():
+    """A profiler's step iterator is consumed once per Euler update."""
+    seen: list[int] = []
+
+    def steps(count: int):
+        for index in range(count):
+            seen.append(index)
+            yield index
+
+    run = _policy("single_arm").episode(seed=0, max_context_chunks=1, exec_horizon=24)
+    settings = SamplerSettings(num_steps=3)
+    with run.call():
+        run.run(_droid_obs(np.random.default_rng(9), 1), settings, steps=steps(3))
+    assert seen == [0, 1, 2]
+
+
+def _coupled_forward(passes: list[tuple[bool, bool]]):
+    """A stand-in DiT forward whose actions read the video state, recording ``(decode, act)`` per pass."""
+
+    def forward(hidden_states, encoder_hidden_states, timestep, **kwargs):
+        passes.append((kwargs["decode"], kwargs["act"]))
+        video, action = _forward(hidden_states, encoder_hidden_states, timestep, **kwargs)
+        if action is not None:
+            action = action + 0.25 * hidden_states.float().mean()
+        return video, action
+
+    return forward
+
+
+@pytest.mark.parametrize(
+    "settings, passes_with_video, passes_without_video",
+    [
+        # Video guidance only (the DROID recipe): the last update skips the decoder and the
+        # unguided pass.
+        (SamplerSettings(num_steps=2, cfg_scale=1.0, cfg_video_scale=4.0), (4, 4), (3, 2)),
+        # No guidance (the YAM recipe): the last update skips the decoder.
+        (SamplerSettings(num_steps=2, cfg_scale=1.0, cfg_video_scale=1.0), (2, 2), (2, 1)),
+        # Action guidance keeps the unguided pass of the last update, without its decoder.
+        (SamplerSettings(num_steps=3, cfg_scale=2.0, cfg_video_scale=4.0), (6, 6), (6, 4)),
+    ],
+    ids=["video-guided", "unguided", "action-guided"],
+)
+def test_a_call_without_video_skips_only_the_unread_video(
+    settings, passes_with_video, passes_without_video
+):
+    """The actions are the same bit for bit, and only the last update's video work is skipped."""
+    window = episode.Window(
+        anchor=torch.randn(1, 4, 1, 2, 2).to(torch.bfloat16),
+        clean=torch.randn(1, 4, 6, 2, 2).to(torch.bfloat16),
+        proprio=torch.randn(1, 2, 10),
+        num_chunks=2,
+    )
+    noise = dict(noise_video=torch.randn(1, 4, 12, 2, 2), noise_action=torch.randn(12, 40))
+    text = dict(
+        text=torch.randn(1, 3, 16).to(torch.bfloat16),
+        text_uncond=torch.randn(1, 2, 16).to(torch.bfloat16),
+    )
+    results, counts = [], []
+    for need_video in (True, False):
+        passes: list[tuple[bool, bool]] = []
+        velocity = episode.dit_velocity(_coupled_forward(passes), window)
+        results.append(
+            sample_window_joint(
+                velocity=velocity, settings=settings, need_video=need_video, **noise, **text
+            )
+        )
+        counts.append((len(passes), sum(decode for decode, _ in passes)))
+    (video, actions), (no_video, same_actions) = results
+    assert no_video is None and video is not None
+    assert torch.equal(actions, same_actions)
+    # (passes, decoder passes) with and without the video.
+    assert counts == [passes_with_video, passes_without_video]
+
+
+def test_decode_video_needs_the_kept_video() -> None:
+    run = _policy("single_arm", decode_video=lambda latent: latent).episode(
+        seed=0, max_context_chunks=1, exec_horizon=24
+    )
+    with run.call():
+        result = run.run(
+            _droid_obs(np.random.default_rng(10), 1), SamplerSettings(), need_video=False
+        )
+    assert result.video is None
+    with pytest.raises(ValueError, match="did not keep its predicted video"):
+        run.decode_video(result)

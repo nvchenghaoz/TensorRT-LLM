@@ -4,13 +4,16 @@
 
 Each kernel test runs on the GPUs that select the kernel: the CUTLASS fused MoE on the SM120 family,
 the trtllm-gen BF16 runner on SM100 and SM103. The layout test of the trtllm-gen runner runs on CPU.
+Every test gets an AutoTuner of its own, so none reads the tactics another one tuned.
 """
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from _torch.helpers import isolate_autotuner_cache
 
+from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.moe.fused_moe.quantization import BF16TRTLLMGenFusedMoEMethod
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.components.layers import (
     MoEFeedForward,
@@ -45,6 +48,13 @@ KERNELS = [_kernel("cutlass"), _kernel("trtllm_gen")]
 needs_kernel_gpu = pytest.mark.skipif(
     GPU_KERNEL is None, reason=f"no MoE kernel serves SM {SM}; kernels serve {KERNEL_SMS}"
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_tuner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give each test on a GPU an AutoTuner of its own; the previous one comes back afterwards."""
+    if torch.cuda.is_available():
+        isolate_autotuner_cache(monkeypatch)
 
 
 def _layer_weights(
@@ -126,6 +136,27 @@ def test_a_kernel_refuses_banks_it_does_not_run():
         pack_routed_experts(gate_up.bfloat16(), down.bfloat16(), impl="trtllm_gen")
 
 
+def test_the_trtllm_gen_runner_routes_1_to_32_of_more_experts():
+    """Its routing kernels reject other counts, such as a local 128-expert, 33-pick layout."""
+    assert moe_trtllm_gen._routes(128, 1) and moe_trtllm_gen._routes(128, 32)
+    assert not moe_trtllm_gen._routes(128, 33)
+    assert not moe_trtllm_gen._routes(8, 8) and not moe_trtllm_gen._routes(8, 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the MoE kernels take CUDA banks")
+def test_a_top_k_the_trtllm_gen_runner_cannot_route_is_refused_before_packing():
+    w = _layer_weights(128, 256, 128)
+    gate_up, down = w["gate_up"], w["down"]
+    assert moe_trtllm_gen.supports(gate_up, down, 32)
+    assert not moe_trtllm_gen.supports(gate_up, down, 33)
+    with pytest.raises(ValueError, match="does not run"):
+        pack_routed_experts(gate_up, down, top_k=33, impl="trtllm_gen")
+    if GPU_KERNEL == "trtllm_gen":
+        # Selection falls back to the reference, as for banks the runner does not take.
+        assert select_moe_impl(gate_up, down, 32) == "trtllm_gen"
+        assert select_moe_impl(gate_up, down, 33) == "torch"
+
+
 @needs_kernel_gpu
 def test_the_gpu_selects_its_kernel_for_bf16_banks_only():
     w = _layer_weights(8, 256, 128)
@@ -173,15 +204,13 @@ TUNED_OPS = {
 @pytest.mark.parametrize("impl", KERNELS)
 def test_kernel_tunes_under_autotune(impl):
     """The pipeline warmup runs the kernels under ``autotune()``: tactics are cached and stay correct."""
-    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
-
     experts, dim, hidden, top_k = 16, 256, 128, 4
     w = _layer_weights(experts, dim, hidden)
     tokens = _tokens(256, dim)
     kernel = pack_routed_experts(w["gate_up"], w["down"], impl=impl)
     reference = pack_routed_experts(w["gate_up"], w["down"], impl="torch")
     cache = AutoTuner.get().profiling_cache
-    cache.clear()
+    assert len(cache) == 0  # the test's own tuner
     with autotune(skip_dynamic_tuning_buckets=True):
         _moe(tokens, w, kernel, top_k)
     assert all(cache.get_specific_custom_op(op) for op in TUNED_OPS[impl]), list(cache.cache)
@@ -279,6 +308,8 @@ def test_a_full_size_layer_packs_in_place_and_beats_the_reference_loop():
         after = torch.cuda.memory_allocated()
         assert layer.impl == GPU_KERNEL
         assert layer.routed.gate_up_weight.numel() == layer.routed.down_weight.numel() == 0
+        # The packed banks are buffers of the layer, which the memory monitor counts.
+        assert sum(b.numel() * b.element_size() for b in layer.buffers()) >= bank_bytes
         assert abs(after - before) < 64 << 20, (before, after)
         assert pack_peak <= 1.05 * bank_bytes, (pack_peak, bank_bytes)
 

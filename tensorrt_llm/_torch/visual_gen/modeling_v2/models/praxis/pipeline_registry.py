@@ -50,15 +50,19 @@ def route(config: "DiffusionPipelineConfig", checkpoint_dir: str) -> Type["BaseP
     ``AutoPipeline`` calls this family router before construction. The functional target serves every
     Praxis-1 checkpoint, so ``checkpoint_dir`` does not change the choice.
     """
-    quant = config.quant_config
-    if (
-        (quant is not None and quant.quant_algo is not None)
-        or config.quant_config_dict
-        or config.vae_conv_quant_config is not None
+    # A QuantConfig without an algorithm, such as an explicit full-precision VAE override, is BF16.
+    for what, quant in (
+        ("quantization", config.quant_config),
+        ("VAE quantization", config.vae_conv_quant_config),
     ):
-        algo = quant.quant_algo if quant is not None and quant.quant_algo is not None else "set"
+        if quant is not None and quant.quant_algo is not None:
+            raise NotImplementedError(
+                f"Praxis-1 runs in BF16 only; {what} ({quant.quant_algo}) is not supported yet."
+            )
+    if config.quant_config_dict:
         raise NotImplementedError(
-            f"Praxis-1 runs in BF16 only; quantization ({algo}) is not supported yet."
+            "Praxis-1 runs in BF16 only; per-layer quantization (quant_config_dict) is an "
+            "unsupported override."
         )
     parallel = config.parallel
     layout = {name: getattr(parallel, name) for name in _PARALLEL_SIZES}

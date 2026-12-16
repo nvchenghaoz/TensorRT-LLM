@@ -57,12 +57,15 @@ class RoutedExpertBanks:
     down: Tensor
 
 
-def select_moe_impl(gate_up_weight: Tensor, down_weight: Tensor) -> MoEImpl:
+def select_moe_impl(
+    gate_up_weight: Tensor, down_weight: Tensor, top_k: int | None = None
+) -> MoEImpl:
     """The implementation for these checkpoint banks: a kernel for bf16 banks on a GPU it serves.
 
     Args:
         gate_up_weight: ``[E, C, 2H]``, gate then up along the last dim.
         down_weight: ``[E, H, C]``.
+        top_k: Routed experts per token, which a kernel must route; None checks the banks only.
     """
     if gate_up_weight.device.type != "cuda" or gate_up_weight.dtype != torch.bfloat16:
         return "torch"
@@ -72,7 +75,7 @@ def select_moe_impl(gate_up_weight: Tensor, down_weight: Tensor) -> MoEImpl:
     if sm in TRTLLM_GEN_SMS:
         from . import moe_trtllm_gen
 
-        if moe_trtllm_gen.supports(gate_up_weight, down_weight):
+        if moe_trtllm_gen.supports(gate_up_weight, down_weight, top_k):
             return "trtllm_gen"
     if sm in CUTLASS_SMS:
         from . import moe_cutlass
@@ -83,7 +86,11 @@ def select_moe_impl(gate_up_weight: Tensor, down_weight: Tensor) -> MoEImpl:
 
 
 def pack_routed_experts(
-    gate_up_weight: Tensor, down_weight: Tensor, *, impl: MoEImpl | None = None
+    gate_up_weight: Tensor,
+    down_weight: Tensor,
+    *,
+    top_k: int | None = None,
+    impl: MoEImpl | None = None,
 ) -> RoutedExpertBanks:
     """Lay the checkpoint banks out for an MoE implementation, once, after the weights load.
 
@@ -93,8 +100,9 @@ def pack_routed_experts(
     Args:
         gate_up_weight: ``[E, C, 2H]``, gate then up along the last dim.
         down_weight: ``[E, H, C]``.
+        top_k: Routed experts per token, which a kernel must route; None checks the banks only.
         impl: The implementation; :func:`select_moe_impl` picks it by default. A kernel must
-            support the banks' device, dtype and widths.
+            support the banks' device, dtype and widths, and ``top_k``.
     """
     num_experts, dim, two_hidden = gate_up_weight.shape
     if two_hidden % 2 or tuple(down_weight.shape) != (num_experts, two_hidden // 2, dim):
@@ -102,19 +110,24 @@ def pack_routed_experts(
             f"expert banks gate_up {tuple(gate_up_weight.shape)} and down "
             f"{tuple(down_weight.shape)} are not [E, C, 2H] and [E, H, C]"
         )
-    impl = impl or select_moe_impl(gate_up_weight, down_weight)
+    impl = impl or select_moe_impl(gate_up_weight, down_weight, top_k)
     if impl == "torch":
         return RoutedExpertBanks(impl, gate_up_weight, down_weight)
     if impl == "cutlass":
         from . import moe_cutlass as kernel
+
+        # The CUTLASS op routes any number of experts per token.
+        supported = kernel.supports(gate_up_weight, down_weight)
     elif impl == "trtllm_gen":
         from . import moe_trtllm_gen as kernel
+
+        supported = kernel.supports(gate_up_weight, down_weight, top_k)
     else:
         raise ValueError(f"unknown MoE implementation {impl!r}")
-    if not kernel.supports(gate_up_weight, down_weight):
+    if not supported:
         raise ValueError(
             f"the {impl} MoE does not run {gate_up_weight.dtype} banks gate_up "
-            f"{tuple(gate_up_weight.shape)} on {gate_up_weight.device}"
+            f"{tuple(gate_up_weight.shape)} with top_k {top_k} on {gate_up_weight.device}"
         )
     return RoutedExpertBanks(impl, *kernel.pack(gate_up_weight, down_weight))
 

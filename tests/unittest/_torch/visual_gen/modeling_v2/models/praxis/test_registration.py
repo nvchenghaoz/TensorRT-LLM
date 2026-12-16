@@ -5,6 +5,7 @@
 import json
 
 import pytest
+from safetensors.torch import save_file
 
 # Registers every pipeline as loading does; Praxis-1 registers through register_pipelines().
 import tensorrt_llm._torch.visual_gen.models  # noqa: F401
@@ -26,6 +27,7 @@ from tensorrt_llm.visual_gen.args import (
     ParallelConfig,
     RuntimeLoRAConfig,
     TeaCacheConfig,
+    VAEConfig,
     VisualGenArgs,
 )
 
@@ -50,7 +52,9 @@ def test_entry_metadata():
 
 
 @pytest.mark.parametrize(
-    "config", [NATIVE, {"type": "praxis", "model_config": NATIVE}], ids=["native", "lerobot"]
+    "config",
+    [NATIVE, {"type": "praxis", "model_config": NATIVE}, {"type": {}, **NATIVE}],
+    ids=["native", "lerobot", "native_beside_an_object"],
 )
 def test_root_config_detection(tmp_path, config):
     checkpoint = _checkpoint(tmp_path, config)
@@ -64,6 +68,15 @@ def test_unregistered_root_config_is_not_detected(tmp_path):
     assert load_registered_root_config(checkpoint) is None
     with pytest.raises(ValueError, match="Cannot detect pipeline type"):
         AutoPipeline._detect_from_checkpoint(checkpoint)
+
+
+def test_list_valued_root_config_falls_back_to_embedded_metadata(tmp_path):
+    # A native LTX-2 checkpoint names its pipeline in the safetensors metadata.
+    native = {"transformer": {}, "vae": {}}
+    save_file({}, str(tmp_path / "model.safetensors"), metadata={"config": json.dumps(native)})
+    checkpoint = _checkpoint(tmp_path, {"type": ["ltx"]})
+    assert load_registered_root_config(checkpoint) is None
+    assert AutoPipeline._detect_from_checkpoint(checkpoint) == "LTX2Pipeline"
 
 
 def test_manifest_wins_over_root_config(tmp_path):
@@ -105,14 +118,14 @@ def test_route_rejects_parallel_layouts(sizes):
 
 
 # Deployment options the functional target refuses rather than ignores, with the refusal's wording.
+# The loading path below covers the other refusals.
 UNSUPPORTED = {
     "quantization": ({"quant_config": QuantConfig(quant_algo=QuantAlgo.NVFP4)}, "BF16 only"),
-    "cpu_offload": ({"cpu_offload_config": CpuOffloadConfig(enable=True)}, "CPU offload"),
-    "cuda_graphs": ({"cuda_graph": CudaGraphConfig(enable=True)}, "CUDA graphs"),
-    "step_cache": ({"cache": TeaCacheConfig()}, "step caching"),
-    "attention": ({"attention": AttentionConfig(backend="TRTLLM")}, "attention_config"),
+    "per_layer_quantization": (
+        {"quant_config_dict": {"blocks.0": QuantConfig(quant_algo=QuantAlgo.NVFP4)}},
+        "unsupported override",
+    ),
     "lora": ({"runtime_lora": RuntimeLoRAConfig(path="lora.safetensors")}, "runtime LoRA"),
-    "batching": ({"batching": BatchingConfig(max_batch_size=2)}, "max_batch_size"),
 }
 
 
@@ -123,7 +136,7 @@ def test_route_refuses_unsupported_options(option):
         pipeline_registry.route(DiffusionPipelineConfig(**fields), "")
 
 
-# The same refusals through the public loading path: VisualGenArgs -> pipeline config -> AutoPipeline.
+# Refusals through the public loading path: VisualGenArgs -> pipeline config -> AutoPipeline.
 LOADING_ARGS = {
     "cpu_offload": ({"cpu_offload_config": CpuOffloadConfig(enable=True)}, "CPU offload"),
     "cuda_graphs": ({"cuda_graph_config": CudaGraphConfig(enable=True)}, "CUDA graphs"),
@@ -150,6 +163,20 @@ def test_loading_path_refuses_unsupported_options(tmp_path, option):
     args, match = LOADING_ARGS[option]
     with pytest.raises(NotImplementedError, match=match):
         _resolve(_checkpoint(tmp_path, NATIVE), **args)
+
+
+@pytest.mark.parametrize("sm", [100, 120])
+def test_full_precision_vae_override_is_accepted(tmp_path, monkeypatch, sm):
+    monkeypatch.setattr(pipeline_registry, "_sm_version", lambda: sm)
+    checkpoint = _checkpoint(tmp_path, NATIVE)
+    full_precision = VAEConfig(quant_conv_config=QuantConfig(quant_algo=None))
+    assert _resolve(checkpoint, vae_config=full_precision) is Praxis1Pipeline
+    # NVFP4 stays refused: by the VAE check of the loading path and by the router itself.
+    nvfp4 = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    with pytest.raises(ValueError, match="NVFP4 VAE is not supported by Praxis1Pipeline"):
+        _resolve(checkpoint, vae_config=VAEConfig(quant_conv_config=nvfp4))
+    with pytest.raises(NotImplementedError, match=r"BF16 only; VAE quantization \(NVFP4\)"):
+        pipeline_registry.route(DiffusionPipelineConfig(vae_conv_quant_config=nvfp4), checkpoint)
 
 
 def test_pipeline_config_from_a_root_config(tmp_path):

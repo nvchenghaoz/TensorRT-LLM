@@ -201,11 +201,10 @@ def test_canvas_frame_counts_must_agree() -> None:
         ({"state": np.zeros((2, 7))}, "single_arm", r"rows \[T, 8\]"),
         ({"state": np.zeros((2, 8))}, "bimanual", r"rows \[T, 16\]"),
         ({"state": [["x"] * 8]}, "single_arm", "numeric"),
-        ({"robot_state.ee_pose": ["x"] * 7}, "single_arm", "numeric"),
         ({"images": {"exterior": np.full((1, 2, 2, 3), 256)}}, "single_arm", r"\[0, 255\]"),
         ({"images": {"wrist": np.array([["a"]])}}, "single_arm", "numbers"),
     ],
-    ids=["single_arm_state", "bimanual_state", "text_state", "text_pose", "int_range", "text"],
+    ids=["single_arm_state", "bimanual_state", "text_state", "int_range", "text"],
 )
 def test_request_conversion_errors(observation: dict, embodiment: str, message: str) -> None:
     with pytest.raises(ObservationError, match=message):

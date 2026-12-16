@@ -135,14 +135,17 @@ def test_published_droid_canvas_fits_its_tiles() -> None:
     rng = np.random.default_rng(0)
     # Native 16:9 views and 4:3 views (cropped to 16:9 first) resize once and trim.
     for height, width in ((720, 1280), (480, 640)):
-        views = [rng.integers(0, 256, (2, height, width, 3), dtype=np.uint8) for _ in range(2)]
+        exterior, wrist = [
+            rng.integers(0, 256, (2, height, width, 3), dtype=np.uint8) for _ in range(2)
+        ]
         clip = rig_droid.tile_clip(
-            *views, tile_h, tile_w, layout.aspect_tol, antialias=layout.antialias
+            exterior, wrist, tile_h, tile_w, layout.aspect_tol, antialias=layout.antialias
         )
         assert clip.shape == (1, 3, 2, 224, 832) and clip.dtype == torch.uint8
     # The views of a client at the fit size are only trimmed: 5 rows off the top and the bottom.
     views = [rng.integers(0, 256, (2, 234, 416, 3), dtype=np.uint8) for _ in range(2)]
-    clip = rig_droid.tile_clip(*views, tile_h, tile_w, layout.aspect_tol, antialias=True)
+    exterior, wrist = views
+    clip = rig_droid.tile_clip(exterior, wrist, tile_h, tile_w, layout.aspect_tol, antialias=True)
     for i, view in enumerate(views):
         want = torch.from_numpy(view[:, 5:229]).permute(3, 0, 1, 2)
         assert torch.equal(clip[0, :, :, :, 416 * i : 416 * (i + 1)], want)
@@ -151,6 +154,7 @@ def test_published_droid_canvas_fits_its_tiles() -> None:
 def test_published_droid_stats_drive_a_session() -> None:
     layout = PolicyLayout.from_config(_config(DROID_CHECKPOINT))
     session = _session(layout, (14, 52))
-    assert session.rig.mode == rig_droid.DROID_IMPEDANCE
+    droid = session.rig
+    assert isinstance(droid, rig_droid.DroidRig) and droid.mode == rig_droid.DROID_IMPEDANCE
     calls = _two_calls(session, rig_droid.warmup_obs, 40)
     assert calls == [(0, 21, 1), (1, 24, 2)]

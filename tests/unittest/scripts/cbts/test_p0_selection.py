@@ -673,6 +673,8 @@ def test_shared_llm_provider_adds_vg_tests_and_remains_in_coverage_residual(
         # V1 MoE modules that the trtllm-gen MoE path imports.
         "moe/fused_moe/quantization.py",
         "moe/fused_moe/routing.py",
+        # Defines the row permutations that quantization.py re-exports.
+        "moe/core/trtllm_gen/row_permutation.py",
     ],
 )
 def test_praxis_moe_provider_adds_praxis_tests_and_remains_in_coverage_residual(path):

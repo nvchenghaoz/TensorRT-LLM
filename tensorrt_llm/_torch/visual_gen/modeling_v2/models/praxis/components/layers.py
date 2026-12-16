@@ -161,6 +161,10 @@ class MoEFeedForward(nn.Module):
     :meth:`prepare_experts` must run after the weights load (see :func:`pack_routed_experts`).
     """
 
+    # The routed banks in a kernel layout: non-persistent buffers that prepare_experts() registers.
+    gate_up_packed: Tensor
+    down_packed: Tensor
+
     def __init__(
         self,
         *,
@@ -178,7 +182,7 @@ class MoEFeedForward(nn.Module):
         self.routed = RoutedExperts(num_experts, dim, hidden)
         self.shared = SharedExpert(dim, hidden)
         self.register_buffer("expert_bias", torch.zeros(num_experts, dtype=torch.float32))
-        self._experts: RoutedExpertBanks | None = None
+        self._impl: MoEImpl | None = None
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> nn.Module:
         bias = self.expert_bias
@@ -196,11 +200,13 @@ class MoEFeedForward(nn.Module):
     def prepare_experts(self) -> None:
         """Lay the routed banks out for the MoE implementation; run once after the weights load.
 
-        The packed banks are what :meth:`forward` reads. The torch reference reads the checkpoint
-        layout, so its banks are the parameters. A kernel layout is a copy on the GPU, and the
-        routed parameters are then released (left empty): the published checkpoints' routed
-        experts take about 51 GB in bf16, and two copies do not fit one 96 GB GPU. A released
-        model cannot pack or save its routed experts again; build and load it anew instead.
+        The torch reference reads the checkpoint layout, so its banks are the parameters. A kernel
+        layout is a copy on the GPU, held in the non-persistent buffers ``gate_up_packed`` and
+        ``down_packed`` that :meth:`forward` reads: ``buffers()`` counts them, and the state dict
+        keeps the checkpoint layout. The routed parameters are then released (left empty): the
+        published checkpoints' routed experts take about 51 GB in bf16, and two copies do not fit
+        one 96 GB GPU. A released model cannot pack or save its routed experts again; build and
+        load it anew instead.
         """
         gate_up, down = self.routed.gate_up_weight, self.routed.down_weight
         if gate_up.numel() == 0 or down.numel() == 0:
@@ -208,25 +214,33 @@ class MoEFeedForward(nn.Module):
                 "the routed expert banks were released by an earlier prepare_experts(); "
                 "build the model and load the checkpoint again"
             )
-        self._experts = pack_routed_experts(gate_up, down)
-        if self._experts.impl != "torch":
+        experts = pack_routed_experts(gate_up, down, top_k=self.top_k)
+        if experts.impl != "torch":
+            self.register_buffer("gate_up_packed", experts.gate_up, persistent=False)
+            self.register_buffer("down_packed", experts.down, persistent=False)
             for param in (gate_up, down):
                 param.data = param.data.new_empty(0)
+        self._impl = experts.impl
 
     @property
     def impl(self) -> MoEImpl | None:
         """The MoE implementation :meth:`forward` runs; None before :meth:`prepare_experts`."""
-        return None if self._experts is None else self._experts.impl
+        return self._impl
 
     def forward(self, x: Tensor) -> Tensor:
-        if self._experts is None:
+        impl = self._impl
+        if impl is None:
             raise RuntimeError("prepare_experts() must run after the weights load")
+        if impl == "torch":
+            experts = RoutedExpertBanks(impl, self.routed.gate_up_weight, self.routed.down_weight)
+        else:
+            experts = RoutedExpertBanks(impl, self.gate_up_packed, self.down_packed)
         shape = x.shape
         out = moe_feed_forward(
             x.reshape(-1, shape[-1]),
             router_weight=self.router.weight,
             expert_bias=self.expert_bias,
-            experts=self._experts,
+            experts=experts,
             shared_gate_up=self.shared.gate_up,
             shared_down=self.shared.down,
             top_k=self.top_k,

@@ -36,6 +36,8 @@ _BLOCK_K = 64
 _EPILOGUE_TILE_M = 128
 # The runner's routing kernels take at most this many experts.
 _MAX_EXPERTS = 2048
+# They route 1 to this many experts per token, fewer than all of them.
+_MAX_TOP_K = 32
 # With precomputed top-k the runner only permutes the tokens; the routing method selects its
 # permutation kernels and changes no weight.
 _ROUTING_METHOD = int(RoutingMethodType.Renormalize)
@@ -52,18 +54,24 @@ def _tiles_fit(gate_up_weight: Tensor) -> bool:
     )
 
 
-def supports(gate_up_weight: Tensor, down_weight: Tensor) -> bool:
-    """Whether the runner takes these checkpoint banks: bf16 on the GPU, widths of whole tiles.
+def _routes(num_experts: int, top_k: int) -> bool:
+    return 0 < top_k <= _MAX_TOP_K and top_k < num_experts
+
+
+def supports(gate_up_weight: Tensor, down_weight: Tensor, top_k: int | None = None) -> bool:
+    """Whether the runner takes these checkpoint banks and picks: bf16 on the GPU, whole tiles.
 
     Args:
         gate_up_weight: ``[E, C, 2H]``, gate then up along the last dim.
         down_weight: ``[E, H, C]``.
+        top_k: Routed experts per token, 1 to 32 and fewer than ``E``; None checks the banks only.
     """
     return (
         gate_up_weight.is_cuda
         and down_weight.is_cuda
         and gate_up_weight.dtype == down_weight.dtype == torch.bfloat16
         and _tiles_fit(gate_up_weight)
+        and (top_k is None or _routes(gate_up_weight.shape[0], top_k))
     )
 
 

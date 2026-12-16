@@ -16,8 +16,9 @@ chunks are that encode and the anchor is its first latent, which the causal vide
 first frame alone.
 """
 
+import contextlib
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, NamedTuple, Protocol
 
 import numpy as np
@@ -37,7 +38,7 @@ from .sampler import (
     seeded_normal,
 )
 from .settings import PolicyLayout
-from .stream import ContextStream, StreamWindow
+from .stream import ContextStream, StreamState, StreamWindow
 
 # Control law of the DROID commands.
 CONTROL_MODE = "droid_impedance"
@@ -117,6 +118,17 @@ class ChunkInputs(NamedTuple):
     """Pose frame of the client that the commands go to."""
 
 
+class SessionState(NamedTuple):
+    """What :meth:`PraxisSession.snapshot` keeps of a session between calls."""
+
+    prompt: str
+    chunk_index: int
+    restart_count: int
+    has_context: bool
+    poses: list[np.ndarray]
+    stream: StreamState
+
+
 class PraxisSession:
     """Observed-context state machine of one episode.
 
@@ -178,6 +190,30 @@ class PraxisSession:
         self._has_context = False
         self._poses = []
         self.stream.reset()
+
+    def snapshot(self) -> SessionState:
+        """The session's state, to :meth:`restore` when a call fails before it completes.
+
+        Buffers are shared, not copied: a call replaces the session's poses and retained frames and
+        never writes into them.
+        """
+        return SessionState(
+            prompt=self.prompt,
+            chunk_index=self.chunk_index,
+            restart_count=self.restart_count,
+            has_context=self._has_context,
+            poses=list(self._poses),
+            stream=self.stream.snapshot(),
+        )
+
+    def restore(self, state: SessionState) -> None:
+        """Return to the state of a :meth:`snapshot`."""
+        self.prompt = state.prompt
+        self.chunk_index = state.chunk_index
+        self.restart_count = state.restart_count
+        self._has_context = state.has_context
+        self._poses = list(state.poses)
+        self.stream.restore(state.stream)
 
     def prepare(self, obs: Observation) -> ChunkInputs:
         """Model inputs of the call on ``obs``.
@@ -278,6 +314,14 @@ class PraxisSession:
         return np.stack(poses[-n:], axis=0).astype(np.float32)
 
 
+class StepMarks(Protocol):
+    """Phase boundaries of one call, for a caller that times it: the denoising loop runs between them."""
+
+    def denoise_start(self) -> None: ...
+
+    def post_start(self) -> None: ...
+
+
 class Window(NamedTuple):
     """Conditioning of the window the sampler denoises, on the policy device."""
 
@@ -367,8 +411,9 @@ class StepResult(NamedTuple):
     """Robot commands of the chunk."""
     rows: np.ndarray
     """``[21 or 24, A]`` normalized action rows of the sampled chunk."""
-    video: torch.Tensor
-    """``[1, C, L, h, w]`` float32 predicted video latent of the served chunk."""
+    video: torch.Tensor | None
+    """``[1, C, L, h, w]`` float32 predicted video latent of the served chunk; None when the call did not
+    need it."""
     inputs: ChunkInputs
 
 
@@ -438,12 +483,22 @@ class PraxisPolicy:
         inputs: ChunkInputs,
         seed: int,
         settings: SamplerSettings,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        steps: Iterable[int] | None = None,
+        marks: StepMarks | None = None,
+        need_video: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Denoise the window of the chunk at depth ``inputs.depth``.
 
+        Args:
+            steps: Indices of the Euler updates as the sampler runs them (a profiler's step
+                iterator); ``range(settings.num_steps)`` by default.
+            marks: Marked right before and right after the denoising loop.
+            need_video: Return the video latent; without it the last update computes only the
+                actions, which are the same.
+
         Returns:
-            The ``[1, C, L, h, w]`` float32 video latent and the ``[1, L, A]`` float32 action tokens of the
-            served chunk, the last of the window.
+            The ``[1, C, L, h, w]`` float32 video latent (None without ``need_video``) and the
+            ``[1, L, A]`` float32 action tokens of the served chunk, the last of the window.
         """
         layout, device = self.layout, self.device
         depth = inputs.depth
@@ -465,18 +520,28 @@ class PraxisPolicy:
             seeded_normal(shape=(frames, layout.action_dim), seed=seed, salt=ACTION_SALT),
             device,
         )
+        velocity = self.velocity(
+            Window(anchor=anchor, clean=clean, proprio=proprio, num_chunks=window)
+        )
+        text = text.to(device, WINDOW_DTYPE)
+        text_uncond = None if text_uncond is None else text_uncond.to(device, WINDOW_DTYPE)
+        if marks is not None:
+            marks.denoise_start()
         video, actions = sample_window_joint(
-            velocity=self.velocity(
-                Window(anchor=anchor, clean=clean, proprio=proprio, num_chunks=window)
-            ),
+            velocity=velocity,
             noise_video=noise_video,
             noise_action=noise_action,
             settings=settings,
-            text=text.to(device, WINDOW_DTYPE),
-            text_uncond=None if text_uncond is None else text_uncond.to(device, WINDOW_DTYPE),
+            text=text,
+            text_uncond=text_uncond,
+            steps=steps,
+            need_video=need_video,
         )
+        if marks is not None:
+            marks.post_start()
         start = depth * layout.chunk_latents
-        return video[:, :, start:].contiguous(), actions[start:].contiguous()[None]
+        served_video = None if video is None else video[:, :, start:].contiguous()
+        return served_video, actions[start:].contiguous()[None]
 
 
 class PraxisEpisode:
@@ -510,28 +575,63 @@ class PraxisEpisode:
             n_chunks=layout.num_chunks,
         )
 
-    @torch.no_grad()
-    def step(self, obs: Observation, settings: SamplerSettings) -> StepResult:
-        """One policy call on ``obs``: the commands of the chunk and its predicted video latent.
+    @contextlib.contextmanager
+    def call(self) -> Iterator["PraxisEpisode"]:
+        """Hold the episode for one call: run :meth:`run`, and whatever must succeed with it, inside.
 
-        Calls of one episode run one at a time, in the order they take the episode's lock.
+        Calls of one episode run one at a time, in the order they take the episode's lock. A call
+        that raises inside leaves the episode as it was before (prompt, context, chunk index), so
+        the client can send the same observation again.
         """
         with self._lock:
-            policy, session = self._policy, self.session
-            inputs = session.prepare(obs)
-            text = policy.encode_text(inputs.prompt)
-            text_uncond = (
-                policy.encode_text(policy.layout.blank_caption) if settings.guided else None
-            )
-            video, actions = policy.sample_chunk(
-                text=text,
-                text_uncond=text_uncond,
-                inputs=inputs,
-                seed=self.seed + inputs.chunk_index,
-                settings=settings,
-            )
-            commands, rows = session.finish(inputs, actions)
+            saved = self.session.snapshot()
+            try:
+                yield self
+            except BaseException:
+                self.session.restore(saved)
+                raise
+
+    @torch.no_grad()
+    def run(
+        self,
+        obs: Observation,
+        settings: SamplerSettings,
+        *,
+        steps: Iterable[int] | None = None,
+        marks: StepMarks | None = None,
+        need_video: bool = True,
+    ) -> StepResult:
+        """One policy call on ``obs``, inside :meth:`call`: the commands of the chunk and its video latent.
+
+        Args:
+            obs: The observation of the call (see :meth:`PraxisSession.prepare`).
+            settings: The sampler recipe.
+            steps: The sampler's step iterator (see :meth:`PraxisPolicy.sample_chunk`).
+            marks: Marked around the denoising loop; observation parsing, the video and text
+                encodes and the window come before it, the action decode after it.
+            need_video: Keep the predicted video latent for :meth:`decode_video`.
+        """
+        policy, session = self._policy, self.session
+        inputs = session.prepare(obs)
+        text = policy.encode_text(inputs.prompt)
+        text_uncond = policy.encode_text(policy.layout.blank_caption) if settings.guided else None
+        video, actions = policy.sample_chunk(
+            text=text,
+            text_uncond=text_uncond,
+            inputs=inputs,
+            seed=self.seed + inputs.chunk_index,
+            settings=settings,
+            steps=steps,
+            marks=marks,
+            need_video=need_video,
+        )
+        commands, rows = session.finish(inputs, actions)
         return StepResult(commands=commands, rows=rows, video=video, inputs=inputs)
+
+    def step(self, obs: Observation, settings: SamplerSettings) -> StepResult:
+        """One policy call on ``obs`` (:meth:`run` inside :meth:`call`)."""
+        with self.call():
+            return self.run(obs, settings)
 
     @torch.no_grad()
     def decode_video(self, result: StepResult) -> torch.Tensor:
@@ -543,6 +643,8 @@ class PraxisEpisode:
         decode = self._policy.decode_video
         if decode is None:
             raise ValueError("the policy has no video decoder")
+        if result.video is None:
+            raise ValueError("the call did not keep its predicted video: run it with need_video")
         clean = result.inputs.clean
         latent = result.video
         if clean is not None:
@@ -561,6 +663,8 @@ __all__ = [
     "PraxisSession",
     "Rig",
     "RigObservation",
+    "SessionState",
+    "StepMarks",
     "StepResult",
     "VelocityFactory",
     "Window",

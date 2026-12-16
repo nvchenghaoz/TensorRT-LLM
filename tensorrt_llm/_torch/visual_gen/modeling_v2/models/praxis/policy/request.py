@@ -31,6 +31,8 @@ def to_uint8(value: Any) -> np.ndarray:
     if array.dtype == np.uint8:
         return array
     if array.dtype.kind == "f":
+        # Every float width scales in float32, as JSON frames do, so both wire forms round alike.
+        array = array.astype(np.float32, copy=False)
         return np.rint(np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)
     if array.dtype.kind in "iu":
         if array.size and (array.min() < 0 or array.max() > 255):
@@ -69,8 +71,8 @@ def observation_from_request(
 ) -> dict[str, Any]:
     """Request observation to the observation dict of a session.
 
-    Views go to ``image.<view>`` as uint8, ``state`` rows split into the pose and grip stacks of each arm
-    (pre-split state keys pass through), ``prompt`` becomes ``task``.
+    ``images`` views go to ``image.<view>`` as uint8, ``state`` rows split into the pose and grip stacks of
+    each arm, and ``prompt`` becomes ``task``. These are the only observation keys a request can carry.
 
     Raises:
         ObservationError: Frames or state rows that are not numbers of the right shape.
@@ -79,8 +81,6 @@ def observation_from_request(
     reference: dict[str, Any] = {}
     for view in RIGS[embodiment].image_keys:
         value = images.get(view)
-        if value is None:
-            value = observation.get(f"image.{view}")
         if value is not None:
             reference[f"image.{view}"] = to_uint8(value)
     state = observation.get("state")
@@ -89,13 +89,6 @@ def observation_from_request(
         rows = _state_rows(state, 2 * POSE8_DIM if bimanual else POSE8_DIM)
         convert = _bimanual_state if bimanual else _single_arm_state
         reference.update(convert(rows=rows))
-    else:
-        for key in RIGS[embodiment].state_keys:
-            if key in observation:
-                try:
-                    reference[key] = np.asarray(observation[key], dtype=np.float32)
-                except (TypeError, ValueError) as error:
-                    raise ObservationError(f"{key} must be numeric: {error}") from error
     prompt = observation.get("prompt")
     if prompt:
         reference["task"] = prompt
@@ -109,12 +102,8 @@ def missing_request_inputs(*, observation: Mapping[str, Any], embodiment: str) -
     """Inputs the embodiment needs that a request observation lacks: views, then the state."""
     rig = RIGS[embodiment]
     images = observation.get("images") or {}
-    missing = [
-        f"{view} image"
-        for view in rig.image_keys
-        if images.get(view) is None and observation.get(f"image.{view}") is None
-    ]
-    if observation.get("state") is None and rig.state_keys[0] not in observation:
+    missing = [f"{view} image" for view in rig.image_keys if images.get(view) is None]
+    if observation.get("state") is None:
         missing.append(f"state ({rig.state_name})")
     return missing
 

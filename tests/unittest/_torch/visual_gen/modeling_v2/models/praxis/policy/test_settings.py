@@ -71,6 +71,23 @@ def test_configs_the_policy_does_not_serve_are_refused() -> None:
         rig_droid.canvas_size(_droid_model(views=["top_left", "wrist_left", "wrist_right"]))
 
 
+def test_declared_tiles_and_pose_frame_must_be_the_rigs() -> None:
+    tiles = {"exterior": [0, 224, 0, 416], "wrist": [0, 224, 416, 832]}
+    layout = PolicyLayout.from_config(
+        {**_droid_model(tile_bounds_rows_cols=tiles, height=224, width=832), "pose_frame": "flange"}
+    )
+    assert layout.tile_size == (224, 416)
+    swapped = {"exterior": tiles["wrist"], "wrist": tiles["exterior"]}
+    with pytest.raises(ValueError, match="config declares"):
+        PolicyLayout.from_config(_droid_model(tile_bounds_rows_cols=swapped))
+    with pytest.raises(ValueError, match="width 832"):
+        PolicyLayout.from_config(_droid_model(width=800))
+    with pytest.raises(ValueError, match="side by side"):
+        PolicyLayout.from_config(_droid_model(layout="vstack"))
+    with pytest.raises(ValueError, match="pose_frame='flange'"):
+        PolicyLayout.from_config({**_droid_model(), "pose_frame": "rig"})
+
+
 def test_q99_dims_default_to_the_rig_of_the_config() -> None:
     droid = PolicyLayout.from_config(_droid_model())
     assert np.array_equal(droid.dims, rig_droid.Q99_DIMS)

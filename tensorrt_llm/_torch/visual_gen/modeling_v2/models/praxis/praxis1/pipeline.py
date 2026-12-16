@@ -44,7 +44,7 @@ from ..components.vae import PraxisVae
 from ..config import PraxisArchConfig
 from ..pipeline_registry import route
 from ..policy import rig_droid, rig_yam
-from ..policy.episode import PraxisPolicy, dit_velocity
+from ..policy.episode import PraxisEpisode, PraxisPolicy, dit_velocity
 from ..policy.request import (
     PASSTHROUGH_KEYS,
     ObservationError,
@@ -52,6 +52,7 @@ from ..policy.request import (
     missing_request_inputs,
     observation_from_request,
 )
+from ..policy.sampler import SamplerSettings
 from ..policy.sessions import MAX_SESSIONS, SessionExistsError, SessionTable, SessionTableFullError
 from ..policy.settings import RIGS, PolicyLayout, praxis_settings, sampler_settings
 
@@ -62,6 +63,19 @@ DEFAULT_VAE_PATH = "Wan-AI/Wan2.2-TI2V-5B-Diffusers/vae"
 
 class PraxisRequestError(ObservationError):
     """A request the policy cannot run, such as one with two prompts or no camera view."""
+
+
+class _TimerMarks:
+    """The denoising-loop boundaries of an episode call, recorded on a request's ``CudaPhaseTimer``."""
+
+    def __init__(self, timer: CudaPhaseTimer) -> None:
+        self._timer = timer
+
+    def denoise_start(self) -> None:
+        self._timer.mark_denoise_start()
+
+    def post_start(self) -> None:
+        self._timer.mark_post_start()
 
 
 @contextlib.contextmanager
@@ -239,8 +253,14 @@ class Praxis1Pipeline(BasePipeline):
         )
 
     def open_action_session(self, session_id: str, params: Any) -> ActionPolicySpec:
-        """Start the session's episode with the session's seed; every session gets the checkpoint's rig."""
+        """Start the session's episode with the session's seed; every session gets the checkpoint's rig.
+
+        The settings are checked as a step's are, before the episode exists: a recipe the sampler
+        refuses or a negative prompt is the client's error, and takes no place in the table.
+        """
         self._require_policy()
+        self._check_negative_prompt(params)
+        self._sampler(params, dict(params.extra_params or {}))
         seed = params.seed if params.seed is not None else self.settings.seed
         self.sessions.open(session_id=session_id, episode=self._new_episode(int(seed)))
         return self.action_policy_spec
@@ -264,7 +284,7 @@ class Praxis1Pipeline(BasePipeline):
         return specs
 
     def _praxis_param_specs(self) -> Dict[str, ExtraParamSchema]:
-        return {
+        specs = {
             "reset_context": ExtraParamSchema(
                 type="bool", description="Start the session's context over before this call."
             ),
@@ -273,14 +293,16 @@ class Praxis1Pipeline(BasePipeline):
                 default=self.settings.cfg_scale,
                 description="Text guidance of the actions; 1.0 turns it off.",
             ),
-            "descriptor": ExtraParamSchema(
-                type="str",
-                description="Rig descriptor naming the pose frame of the commands (DROID).",
-            ),
-            "robot_state.q": ExtraParamSchema(
-                type="array", description="Joint positions, passed through to the rig."
-            ),
         }
+        if self.embodiment != "bimanual":
+            # Inputs of the DROID rig only: the YAM rig reads poses in its own world frame.
+            specs["descriptor"] = ExtraParamSchema(
+                type="str", description="Rig descriptor naming the pose frame of the commands."
+            )
+            specs["robot_state.q"] = ExtraParamSchema(
+                type="array", description="Joint positions, checked against the pose."
+            )
+        return specs
 
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         """Observations the policy refuses and unknown or reused session ids are the client's errors.
@@ -295,26 +317,59 @@ class Praxis1Pipeline(BasePipeline):
 
     # ------------------------------------------------------------------ inference
 
-    def _new_episode(self, seed: int):
+    def _new_episode(self, seed: int) -> PraxisEpisode:
         return self.policy.episode(
             seed=seed,
             max_context_chunks=self.settings.max_context_chunks,
             exec_horizon=self.settings.chunk_size,
         )
 
+    def _check_negative_prompt(self, params: Any) -> None:
+        """Refuse a negative prompt: the unguided pass always uses the checkpoint's blank caption."""
+        negative = (params.negative_prompt or "").strip()
+        if negative and negative != self.layout.blank_caption.strip():
+            raise PraxisRequestError(
+                "Praxis-1 takes no negative_prompt: its unguided pass uses the checkpoint's blank "
+                "caption"
+            )
+
+    def _sampler(self, params: Any, extra: Mapping[str, Any]) -> SamplerSettings:
+        """The sampler recipe of a call; a recipe it refuses is the client's error."""
+        try:
+            return sampler_settings(
+                self.settings,
+                num_steps=params.num_inference_steps,
+                guidance_scale=params.guidance_scale,
+                guidance_scale_action=extra.get("guidance_scale_action"),
+            )
+        except (TypeError, ValueError) as error:
+            raise PraxisRequestError(
+                f"Praxis-1 cannot sample with these settings: {error}"
+            ) from error
+
     def _require_policy(self) -> None:
         if self.policy is None:
             raise RuntimeError("Praxis-1 needs its text encoder and VAE; they were not loaded")
 
-    def _episode(self, session_id: Optional[str], seed: int):
-        """The open session's episode, or a new episode for a call without a session."""
+    def _episode(self, session_id: Optional[str], params: Any) -> PraxisEpisode:
+        """The open session's episode, or a new episode for a call without a session.
+
+        A session's episode draws its noise from the seed it opened with: a call that sets another
+        seed explicitly is refused (a seed the SDK drew for the call is not set explicitly).
+        """
+        seed = params.seed if params.seed is not None else self.settings.seed
         if session_id is None:
-            return self._new_episode(seed)
+            return self._new_episode(int(seed))
         episode = self.sessions.get(session_id=str(session_id))
         if episode is None:
             raise PraxisRequestError(
                 f"Praxis-1 has no open session {session_id!r}: open it first "
                 "(VisualGen.open_action_session, or POST /v1/actions/sessions)"
+            )
+        if "seed" in params.model_fields_set and params.seed != episode.seed:
+            raise PraxisRequestError(
+                f"session {session_id!r} draws from the seed it opened with ({episode.seed}); "
+                "leave the seed out of its calls or repeat it, and open a new session for another"
             )
         return episode
 
@@ -344,31 +399,38 @@ class Praxis1Pipeline(BasePipeline):
             observation=request_observation, embodiment=self.embodiment
         )
 
-        seed = params.seed if params.seed is not None else self.settings.seed
-        episode = self._episode(extra.get("session_id"), int(seed))
-        sampler = sampler_settings(
-            self.settings,
-            num_steps=params.num_inference_steps,
-            guidance_scale=params.guidance_scale,
-            guidance_scale_action=extra.get("guidance_scale_action"),
-        )
+        self._check_negative_prompt(params)
+        sampler = self._sampler(params, extra)
+        episode = self._episode(extra.get("session_id"), params)
 
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
-        timer.mark_denoise_start()
-        result = episode.step(observation, sampler)
-        timer.mark_post_start()
-        video = None
-        if extra.get("return_video"):
-            frames = episode.decode_video(result)
-            video = frames.permute(0, 2, 3, 1)[None].cpu()
-        timer.mark_end()
-        actions = commands_to_actions(commands=result.commands, embodiment=self.embodiment)
-        return timer.fill(
-            PipelineOutput(
-                action=torch.from_numpy(np.ascontiguousarray(actions, dtype=np.float32))[None],
-                video=video,
-                frame_rate=self.layout.fps if video is not None else None,
-                extras={"commands": result.commands},
-            )
-        )
+        # The profiler's windows follow the sampler's Euler updates.
+        profiled = self._profile_denoise_steps(range(sampler.num_steps))
+        try:
+            # The episode moves on only if the whole call succeeds, the optional video included:
+            # a call that fails leaves it where it was, and the client can send it again.
+            with episode.call():
+                return_video = bool(extra.get("return_video"))
+                result = episode.run(
+                    observation,
+                    sampler,
+                    steps=(step for step, _ in profiled),
+                    marks=_TimerMarks(timer),
+                    need_video=return_video,
+                )
+                video = None
+                if return_video:
+                    frames = episode.decode_video(result)
+                    video = frames.permute(0, 2, 3, 1)[None].cpu()
+                actions = commands_to_actions(commands=result.commands, embodiment=self.embodiment)
+                output = PipelineOutput(
+                    action=torch.from_numpy(np.ascontiguousarray(actions, dtype=np.float32))[None],
+                    video=video,
+                    frame_rate=self.layout.fps if video is not None else None,
+                    extras={"commands": result.commands},
+                )
+                timer.mark_end()
+        finally:
+            profiled.close()
+        return timer.fill(output)

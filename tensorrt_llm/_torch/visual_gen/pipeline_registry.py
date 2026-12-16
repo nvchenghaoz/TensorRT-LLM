@@ -170,6 +170,7 @@ def load_registered_root_config(checkpoint_dir: str) -> Optional[tuple[str, dict
 
     Checkpoints without a Diffusers manifest, such as Praxis-1 checkpoints, name
     their model in the ``type`` or ``model_type`` field of a root ``config.json``.
+    Only string values name a type.
     """
     config_path = os.path.join(checkpoint_dir, "config.json")
     if not os.path.isfile(config_path):
@@ -181,7 +182,8 @@ def load_registered_root_config(checkpoint_dir: str) -> Optional[tuple[str, dict
         return None
     if not isinstance(config, dict):
         return None
-    declared = {config.get("type"), config.get("model_type")} - {None}
+    values = (config.get("type"), config.get("model_type"))
+    declared = {value for value in values if isinstance(value, str)}
     for name, entry in PIPELINE_REGISTRY.items():
         if declared & set(entry.config_types):
             return name, config

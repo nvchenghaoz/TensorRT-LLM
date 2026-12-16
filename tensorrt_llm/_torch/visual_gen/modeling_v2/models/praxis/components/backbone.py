@@ -121,7 +121,11 @@ def unpatch(x: Tensor, patch_size: tuple[int, int]) -> Tensor:
 
 
 def patch(x: Tensor, patch_size: tuple[int, int]) -> Tensor:
-    """Move ``(ph, pw)`` spatial patches of ``[B, C, T, H, W]`` into channels."""
+    """Move ``(ph, pw)`` spatial patches of ``[B, C, T, H, W]`` into channels.
+
+    Channel ``c * ph * pw + i * pw + j`` of the result holds pixel ``(y * ph + i, x * pw + j)`` of
+    channel ``c`` at ``(y, x)``.
+    """
     b, c, t, hh, ww = x.shape
     ph, pw = patch_size
     x = x.view(b, c, t, hh // ph, ph, ww // pw, pw)

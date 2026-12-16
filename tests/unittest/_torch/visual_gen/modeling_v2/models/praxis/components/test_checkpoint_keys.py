@@ -218,6 +218,10 @@ def test_yam_checkpoint_on_disk_matches_the_state_dict():
     assert index["metadata"]["total_size"] == YAM_CHECKPOINT_BYTES
     dtypes = {"BF16": torch.bfloat16, "F32": torch.float32}
     for shard in sorted(set(index["weight_map"].values())):
-        for key, info in _safetensors_header(checkpoint / shard).items():
+        header = _safetensors_header(checkpoint / shard)
+        # Each shard holds exactly the tensors the index assigns to it.
+        assigned = {key for key, name in index["weight_map"].items() if name == shard}
+        assert set(header) == assigned, shard
+        for key, info in header.items():
             assert tuple(info["shape"]) == tuple(state[key].shape), key
             assert dtypes[info["dtype"]] == state[key].dtype, key

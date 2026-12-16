@@ -43,37 +43,31 @@ def test_sessions_open_and_close_explicitly() -> None:
 
 def test_concurrent_opens_fill_the_table_exactly() -> None:
     table: SessionTable[object] = SessionTable(max_sessions=8)
-    workers = 8
-    start = threading.Barrier(workers, timeout=60)
-    opened: list[list[str]] = [[] for _ in range(workers)]
+    contenders = 32
+    start = threading.Barrier(contenders, timeout=60)
+    # Every contender tries one id once and keeps what it opens; nothing closes.
+    winners: list[str] = []
+    refused: list[str] = []
     errors: list[BaseException] = []
 
-    def work(index: int) -> None:
+    def contend(session_id: str) -> None:
         try:
             start.wait()
-            for round_ in range(50):
-                session_id = f"session-{index}-{round_}"
-                try:
-                    table.open(session_id=session_id, episode=object())
-                except SessionTableFullError:
-                    continue
-                opened[index].append(session_id)
-                assert table.get(session_id=session_id) is not None
-                if round_ % 2:
-                    assert table.close(session_id=session_id) is not None
-                    opened[index].pop()
+            table.open(session_id=session_id, episode=object())
+        except SessionTableFullError:
+            refused.append(session_id)
         except BaseException as error:  # noqa: BLE001 - reported by the main thread
             errors.append(error)
-            start.abort()
+        else:
+            winners.append(session_id)
 
-    threads = [threading.Thread(target=work, args=(k,)) for k in range(workers)]
+    threads = [threading.Thread(target=contend, args=(f"session-{k}",)) for k in range(contenders)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=120)
     assert not any(thread.is_alive() for thread in threads)
     assert not errors, errors
-    # The limit held, and every session a worker kept is in the table.
-    kept = [session_id for ids in opened for session_id in ids]
-    assert len(table) == len(kept) == 8
-    assert all(session_id in table for session_id in kept)
+    # Eight opens won, every other one hit the limit, and the table holds exactly the winners.
+    assert len(winners) == 8 and len(refused) == contenders - 8
+    assert len(table) == 8 and all(session_id in table for session_id in winners)

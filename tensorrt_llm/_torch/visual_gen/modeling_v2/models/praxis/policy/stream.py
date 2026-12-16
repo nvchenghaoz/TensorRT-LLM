@@ -33,6 +33,14 @@ class StreamWindow(NamedTuple):
     """``[depth, D]`` float32 pose rows at the chunk starts, or None when the pose stream is broken."""
 
 
+class StreamState(NamedTuple):
+    """What :meth:`ContextStream.snapshot` keeps: the counters and the retained buffers, shared."""
+
+    n_raws: int
+    frames: torch.Tensor | None
+    poses: np.ndarray | None
+
+
 class ContextStream:
     """Raw frames and poses of the context window, kept only as far as later calls read them.
 
@@ -60,6 +68,18 @@ class ContextStream:
         self.n_raws = 0
         self._frames = None
         self._poses = None
+
+    def snapshot(self) -> StreamState:
+        """The stream's state, to :meth:`restore` after a failed call.
+
+        The retained buffers are shared, not copied: :meth:`append` and :meth:`reset` replace them
+        and never write into them.
+        """
+        return StreamState(self.n_raws, self._frames, self._poses)
+
+    def restore(self, state: StreamState) -> None:
+        """Return to the state of a :meth:`snapshot`."""
+        self.n_raws, self._frames, self._poses = state
 
     @property
     def depth(self) -> int:
@@ -139,4 +159,4 @@ class ContextStream:
         return np.stack([rows[o] for o in offsets], axis=0)
 
 
-__all__ = ["ContextStream", "StreamWindow"]
+__all__ = ["ContextStream", "StreamState", "StreamWindow"]

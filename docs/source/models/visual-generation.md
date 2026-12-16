@@ -285,6 +285,16 @@ YAM checkpoints two; the checkpoint sets the cameras and the layouts of the stat
   layouts of its state and action rows in `action_policy_spec`. Read them from
   `VisualGen.extra_param_specs` and `VisualGen.action_policy_spec`, or from
   `GET /v1/actions/metadata`. `VisualGen.default_params` holds the sampler defaults of the checkpoint.
+  The DROID cameras are `exterior` and `wrist`, as in the [Action Policies](#action-policies)
+  example; the YAM cameras are `top_left`, `wrist_left` and `wrist_right`. `descriptor` and
+  `robot_state.q` are DROID inputs only.
+- The checkpoint fixes the size of a camera tile. DROID crops each view to its 16:9 tile. YAM fits
+  each view to a 256x416 tile, so it needs 16:10 views, such as 1920x1200, 960x600 or the examples'
+  260x416 (`--frame-size`); a 16:9 view such as 1920x1080 fits to 224x416 and is refused.
+- A session's steps draw their noise from the seed it opened with; a step that sets another seed is
+  refused. Praxis-1 takes no `negative_prompt`: its unguided pass uses the checkpoint's blank
+  caption. A step that fails, the optional video decode included, leaves the episode as it was, so
+  the client can send it again.
 - Praxis-1 runs in BF16 on one GPU with SM100 or SM120. Loading refuses quantization, any
   parallel layout, CPU offloading, CUDA graphs, step caching, runtime LoRA, request batching and an
   `attention_config` other than the default: the attention and MoE layers choose their kernels for

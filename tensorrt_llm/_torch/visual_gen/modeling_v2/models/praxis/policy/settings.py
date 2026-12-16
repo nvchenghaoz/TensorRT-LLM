@@ -27,8 +27,6 @@ class PraxisRig:
 
     image_keys: tuple[str, ...]
     """Camera views of a request."""
-    state_keys: tuple[str, ...]
-    """Pre-split state entries a client may send instead of ``state``."""
     command_dim: int
     """Values of one command row: per arm the target position (3), row-major rotation (9) and grip (1)."""
     command_layout: str
@@ -45,7 +43,6 @@ class PraxisRig:
 RIGS: dict[str, PraxisRig] = {
     "single_arm": PraxisRig(
         image_keys=("exterior", "wrist"),
-        state_keys=("robot_state.ee_pose", "grip"),
         command_dim=rig_droid.COMMAND_DIM,
         command_layout="[x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22, grip]",
         state_dim=8,
@@ -58,12 +55,6 @@ RIGS: dict[str, PraxisRig] = {
     ),
     "bimanual": PraxisRig(
         image_keys=("exterior", "wrist_left", "wrist_right"),
-        state_keys=(
-            "robot_state.left.ee_pose",
-            "grip.left",
-            "robot_state.right.ee_pose",
-            "grip.right",
-        ),
         command_dim=rig_yam.COMMAND_DIM,
         command_layout=(
             "[L: x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22, grip | R: same]"
@@ -189,8 +180,9 @@ class PolicyLayout:
     def from_model_config(cls, config: Config) -> "PolicyLayout":
         """Layout of a model config (the native layout, or ``model_config`` of the LeRobot layout).
 
-        Raises ``ValueError`` for a canvas its rig cannot build: other views, or tiles that the native view
-        of an antialiased single-arm canvas cannot fill.
+        Raises ``ValueError`` for a canvas its rig cannot build (other views, tile rectangles other than
+        the rig's side-by-side tiles, or tiles that the native view of an antialiased single-arm canvas
+        cannot fill) and for a ``pose_frame`` other than the rig's.
         """
         video = config["video"]
         bimanual = config["embodiment"] == "bimanual"
@@ -202,6 +194,13 @@ class PolicyLayout:
             rig_droid.canvas_size(config)
             rig_droid.check_tile(
                 int(video["tile_height"]), int(video["tile_width"]), bool(video["antialias"])
+            )
+        _check_tile_rectangles(video, rig_yam.VIEWS if bimanual else rig_droid.VIEWS)
+        pose_frame = config.get("pose_frame", RIG_POSE_FRAMES[str(config["embodiment"])])
+        if pose_frame != RIG_POSE_FRAMES[str(config["embodiment"])]:
+            raise ValueError(
+                f"The {config['embodiment']} rig takes pose_frame="
+                f"{RIG_POSE_FRAMES[str(config['embodiment'])]!r}, the config has {pose_frame!r}"
             )
         return cls(
             embodiment=str(config["embodiment"]),
@@ -223,8 +222,30 @@ class PolicyLayout:
         return cls.from_model_config(model_config(config))
 
 
+# The pose frame of each rig's model: the Franka flange (DROID), or the rig's own world frame (YAM).
+RIG_POSE_FRAMES: dict[str, str] = {"single_arm": "flange", "bimanual": "rig"}
+
+
+def _check_tile_rectangles(video: Config, views: tuple[str, ...]) -> None:
+    """Refuse a declared canvas other than the rig's: the views' tiles side by side, in view order."""
+    tile_h, tile_w = int(video["tile_height"]), int(video["tile_width"])
+    if video.get("layout", "hstack") != "hstack":
+        raise ValueError(
+            f"The rig lays its tiles out side by side (hstack), the config has {video['layout']!r}"
+        )
+    expected = {view: [0, tile_h, i * tile_w, (i + 1) * tile_w] for i, view in enumerate(views)}
+    declared = video.get("tile_bounds_rows_cols")
+    if declared is not None and {k: list(v) for k, v in declared.items()} != expected:
+        raise ValueError(f"The rig's tiles are {expected}, the config declares {declared}")
+    size = {"height": tile_h, "width": len(views) * tile_w}
+    for key, value in size.items():
+        if key in video and int(video[key]) != value:
+            raise ValueError(f"The rig's canvas has {key} {value}, the config has {video[key]}")
+
+
 __all__ = [
     "RIGS",
+    "RIG_POSE_FRAMES",
     "PolicyLayout",
     "PraxisRig",
     "PraxisSettings",

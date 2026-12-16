@@ -12,6 +12,7 @@ and ``timestamp``. The first chunk of a context window gives 21 rows, every late
 """
 
 import copy
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -77,6 +78,8 @@ RIG_FRAMES: dict[str, RigFrame] = {
         tool_offset=0.155, turn=_rows(NO_TURN), base_offset=(0.0, 0.0, 0.58)
     ),
     "praxis.sim": TURNED_FLANGE,
+    # A client that reports the pose of the model frame itself: the flange, with no turn.
+    "flange": RigFrame(tool_offset=0.0, turn=_rows(NO_TURN)),
 }
 # A converted pose must be this close to the flange forward kinematics (m).
 FK_TOLERANCE = 0.005
@@ -506,15 +509,9 @@ def proprio_tensors(
     """Proprio of the ``K`` boundary poses (current last): the current one ``[1, 1, 10]`` and all ``[1, K, 10]``."""
     p = proprio_rows(poses, stats)
     p = np.asarray(p).reshape(-1, p.shape[-1])
-    last = (
-        torch.from_numpy(np.ascontiguousarray(p[-1:])).reshape(1, 1, -1).to(device, torch.float32)
-    )
-    every = (
-        torch.from_numpy(np.ascontiguousarray(p))
-        .reshape(1, p.shape[0], -1)
-        .to(device, torch.float32)
-    )
-    return last, every
+    every = torch.from_numpy(np.ascontiguousarray(p)).reshape(1, p.shape[0], -1)
+    every = every.to(device, torch.float32)
+    return every[:, -1:], every
 
 
 def rel10_to_wire(
@@ -577,8 +574,21 @@ class DroidObservation:
         """``(8,)`` float32 current pose8 in the flange frame of the model."""
         self.frame = frame
         """Pose frame of the client; the commands of the call go to it."""
-        self.current = current_clip(obs, rig.tile_size, rig.aspect_tol, rig.antialias)
+        # Checked now, as current_clip checks them, and tiled on first use: a call that
+        # continues its context encodes the executed frames only.
+        latest_frame(obs, "exterior")
+        try:
+            latest_frame(obs, "wrist")
+        except KeyError:
+            raise ObservationError(
+                "The tile canvas needs the exterior and the wrist view."
+            ) from None
+
+    @functools.cached_property
+    def current(self) -> torch.Tensor:
         """``[1, 3, 1, H, W]`` uint8 CPU canvas of the current frames."""
+        rig = self._rig
+        return current_clip(self._obs, rig.tile_size, rig.aspect_tol, rig.antialias)
 
     def executed(self, need: int) -> tuple[torch.Tensor, np.ndarray | None] | None:
         """Canvas ``[1, 3, need, H, W]`` (uint8, CPU) and model-frame pose8 rows of the executed raws.

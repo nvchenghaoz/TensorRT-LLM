@@ -64,8 +64,9 @@ def weight_files(checkpoint_dir: str | Path) -> list[Path]:
 class LazyWeights(Mapping):
     """The DiT weights as a mapping that reads each tensor from its shard when it is accessed.
 
-    ``module.load_state_dict(LazyWeights(dir))`` then holds one tensor in host memory at a time
-    instead of the whole 54 GB state dict.
+    The pipeline's loader reads and copies one tensor at a time, so host memory holds one tensor
+    rather than the whole 54 GB state dict. ``module.load_state_dict`` does not: it copies the
+    mapping into a dict first, reading every tensor.
     """
 
     def __init__(self, checkpoint_dir: str | Path) -> None:

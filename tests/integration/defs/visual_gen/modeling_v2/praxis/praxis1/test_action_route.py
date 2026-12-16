@@ -74,7 +74,8 @@ def _action_server(llm_root: str, rig: Rig, tmp_path: Path) -> Iterator[str]:
                 try:
                     if requests.get(f"{url}/health", timeout=5).status_code == 200:
                         break
-                except requests.ConnectionError:
+                # Not listening yet, or listening but not answering within the probe's timeout.
+                except (requests.ConnectionError, requests.exceptions.ReadTimeout):
                     pass
                 time.sleep(1)
             else:

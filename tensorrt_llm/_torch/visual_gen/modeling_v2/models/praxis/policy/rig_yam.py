@@ -14,6 +14,7 @@ Commands: one dict per row at 15 Hz with ``robot_command.{left,right}`` (``pose`
 chunk 24. The poses stay in the world frame of the rig, so the commands need no frame conversion.
 """
 
+import functools
 from collections.abc import Mapping
 from typing import Any
 
@@ -344,8 +345,14 @@ class YamObservation:
         self.pose = extract_pose16(obs)
         """``(16,)`` float32 current pose16."""
         self._stacks = view_stacks(obs)
-        self.current = canvas_clip({v: s[-1:] for v, s in self._stacks.items()}, *rig.tile_size)
-        """``[1, 3, 1, H, W]`` uint8 CPU canvas of the current frames."""
+
+    @functools.cached_property
+    def current(self) -> torch.Tensor:
+        """``[1, 3, 1, H, W]`` uint8 CPU canvas of the current frames.
+
+        Built on first use: a call that continues its context encodes the executed frames only.
+        """
+        return canvas_clip({v: s[-1:] for v, s in self._stacks.items()}, *self._rig.tile_size)
 
     def executed(self, need: int) -> tuple[torch.Tensor, np.ndarray | None] | None:
         """Canvas ``[1, 3, need, H, W]`` (uint8, CPU) and pose16 rows of the executed raws.

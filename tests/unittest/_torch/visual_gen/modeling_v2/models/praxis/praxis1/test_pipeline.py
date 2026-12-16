@@ -41,7 +41,58 @@ from tensorrt_llm.visual_gen.params import VisualGenParams
 pytestmark = pytest.mark.cpu_only
 
 CHECKPOINTS = {"bimanual": "praxis-1/praxis-1-yam", "single_arm": "praxis-1/praxis-1-droid"}
-PRAXIS_PARAMS = {"reset_context", "guidance_scale_action", "descriptor", "robot_state.q"}
+PRAXIS_PARAMS = {"reset_context", "guidance_scale_action"}
+# Inputs of the DROID rig only.
+DROID_PARAMS = {"descriptor", "robot_state.q"}
+
+
+class _Episode:
+    """Stands in for PraxisEpisode: returns fixed commands and records its calls and scopes.
+
+    ``events`` records each call scope's outcome ("commit" or "rollback"); ``tuned`` records,
+    for each warmup step, whether it ran inside the recording autotune context of a test.
+    """
+
+    def __init__(self, *, seed: int, exec_horizon: int, commands: list[dict], tuning) -> None:
+        self.seed = seed
+        self.exec_horizon = exec_horizon
+        self.commands = commands
+        self.calls: list = []
+        self.events: list[str] = []
+        self.steps_seen: list[list[int]] = []
+        self.need_video: list[bool] = []
+        self.tuned: list[bool] = []
+        self._tuning = tuning
+        self.decode_error: Exception | None = None
+
+    @contextlib.contextmanager
+    def call(self):
+        try:
+            yield self
+        except BaseException:
+            self.events.append("rollback")
+            raise
+        self.events.append("commit")
+
+    def run(self, obs, sampler, *, steps=None, marks=None, need_video=True):
+        self.calls.append((obs, sampler))
+        self.need_video.append(need_video)
+        if marks is not None:
+            marks.denoise_start()
+        self.steps_seen.append([] if steps is None else list(steps))
+        if marks is not None:
+            marks.post_start()
+        return SimpleNamespace(commands=self.commands)
+
+    def step(self, obs, sampler):
+        self.tuned.append(self._tuning())
+        with self.call():
+            return self.run(obs, sampler)
+
+    def decode_video(self, result):
+        if self.decode_error is not None:
+            raise self.decode_error
+        return torch.zeros(len(result.commands), 3, 4, 4, dtype=torch.uint8)
 
 
 class _Policy:
@@ -49,20 +100,33 @@ class _Policy:
 
     def __init__(self, commands: list[dict]):
         self.commands = commands
-        self.episodes: list[SimpleNamespace] = []
+        self.episodes: list[_Episode] = []
+        # Whether a test's recording autotune context is active.
+        self.tuning = [False]
 
-    def episode(self, *, seed: int, max_context_chunks: int, exec_horizon: int):
-        calls: list = []
-        episode = SimpleNamespace(
+    def episode(self, *, seed: int, max_context_chunks: int, exec_horizon: int) -> _Episode:
+        episode = _Episode(
             seed=seed,
             exec_horizon=exec_horizon,
-            calls=calls,
-            step=lambda obs, sampler: (
-                calls.append((obs, sampler)) or SimpleNamespace(commands=self.commands)
-            ),
+            commands=self.commands,
+            tuning=lambda: self.tuning[0],
         )
         self.episodes.append(episode)
         return episode
+
+
+class _Profiler:
+    """Records the denoise loops the pipeline enumerates through ``_profile_denoise_steps``."""
+
+    def __init__(self) -> None:
+        self.loops: list[list[int]] = []
+
+    def steps(self, timesteps):
+        loop: list[int] = []
+        self.loops.append(loop)
+        for index, value in enumerate(timesteps):
+            loop.append(index)
+            yield index, value
 
 
 def _commands(embodiment: str, rows: int = 3) -> list[dict]:
@@ -97,6 +161,9 @@ def _pipeline(embodiment: str, policy: _Policy | None = None) -> Praxis1Pipeline
     pipeline.layout = PolicyLayout.from_config(pipeline.praxis_config)
     pipeline.sessions = SessionTable(max_sessions=4)
     pipeline.policy = policy if policy is not None else _Policy(_commands(embodiment))
+    # What BasePipeline.__init__ sets for the profiler's step iterator.
+    pipeline._is_warmup = False
+    pipeline._profiler = _Profiler()
     return pipeline
 
 
@@ -115,8 +182,10 @@ def _request_inputs(embodiment: str, *, step: int, stack: int) -> tuple[dict, np
     return images, state.astype(np.float32)
 
 
-def _request(prompts: list[str], **extra_params) -> SimpleNamespace:
-    return SimpleNamespace(prompt=prompts, params=VisualGenParams(extra_params=extra_params))
+def _request(prompts: list[str], params: VisualGenParams | None = None, **extra_params):
+    params = params if params is not None else VisualGenParams()
+    params.extra_params = extra_params
+    return SimpleNamespace(prompt=prompts, params=params)
 
 
 @pytest.mark.parametrize("embodiment", ["bimanual", "single_arm"])
@@ -141,7 +210,10 @@ def test_action_policy_spec(embodiment):
 def test_extra_param_specs(embodiment):
     pipeline = _pipeline(embodiment)
     specs = pipeline.extra_param_specs
-    assert set(specs) == {"images", "state", "session_id", "return_video"} | PRAXIS_PARAMS
+    rig_params = DROID_PARAMS if embodiment == "single_arm" else set()
+    assert (
+        set(specs) == {"images", "state", "session_id", "return_video"} | PRAXIS_PARAMS | rig_params
+    )
     # Specs reach the coordinator pickled in the READY handshake.
     assert set(pickle.loads(pickle.dumps(specs))) == set(specs)
 
@@ -195,7 +267,8 @@ def test_session_continues_one_episode():
 
 
 def test_session_table_limits_are_classified():
-    pipeline = _pipeline("bimanual")
+    policy = _Policy(_commands("bimanual"))
+    pipeline = _pipeline("bimanual", policy)
     for name in "abcd":
         pipeline.open_action_session(name, VisualGenParams())
     with pytest.raises(SessionExistsError) as reused:
@@ -205,7 +278,7 @@ def test_session_table_limits_are_classified():
         pipeline.open_action_session("e", VisualGenParams())
     assert pipeline.classify_request_failure(full.value) == "capacity"
     # A session without a seed starts from the checkpoint's.
-    assert pipeline.policy.episodes[0].seed == pipeline.settings.seed
+    assert policy.episodes[0].seed == pipeline.settings.seed
 
 
 def test_infer_rejects_two_prompts():
@@ -242,14 +315,18 @@ def test_warmup_runs_both_windows_and_tunes_when_asked(monkeypatch, enable_autot
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.praxis1 import pipeline as module
 
     tuned = []
+    policy = _Policy(_commands("bimanual"))
 
     @contextlib.contextmanager
     def record_autotune(**kwargs):
         tuned.append(kwargs)
-        yield
+        policy.tuning[0] = True
+        try:
+            yield
+        finally:
+            policy.tuning[0] = False
 
     monkeypatch.setattr(module, "autotune", record_autotune)
-    policy = _Policy(_commands("bimanual"))
     pipeline = _pipeline("bimanual", policy)
     pipeline.pipeline_config = SimpleNamespace(
         torch_compile=SimpleNamespace(enable_autotune=enable_autotune)
@@ -264,3 +341,118 @@ def test_warmup_runs_both_windows_and_tunes_when_asked(monkeypatch, enable_autot
     assert [kwargs["skip_dynamic_tuning_buckets"] for kwargs in tuned] == (
         [True] if enable_autotune else []
     )
+    # Both windows run inside the tuning context, so both get tuned tactics.
+    assert policy.episodes[0].tuned == [enable_autotune, enable_autotune]
+
+
+def _session_request(embodiment: str, session_id: str, params: VisualGenParams | None = None):
+    images, state = _request_inputs(embodiment, step=0, stack=1)
+    return _request(["pick"], params, images=images, state=state, session_id=session_id)
+
+
+def test_a_call_commits_only_when_its_output_is_built():
+    """A failed video decode rolls the episode back, so the client can send the step again."""
+    policy = _Policy(_commands("bimanual"))
+    pipeline = _pipeline("bimanual", policy)
+    pipeline.open_action_session("a", VisualGenParams(seed=1))
+    pipeline.infer(_session_request("bimanual", "a"))
+    (episode,) = policy.episodes
+    episode.decode_error = RuntimeError("decode failed")
+    images, state = _request_inputs("bimanual", step=0, stack=1)
+    request = _request(["pick"], images=images, state=state, session_id="a", return_video=True)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        pipeline.infer(request)
+    episode.decode_error = None
+    output = pipeline.infer(request)
+    assert output.video is not None and output.video.shape[0] == 1
+    assert episode.events == ["commit", "rollback", "commit"]
+    # Only a call that returns the video keeps it.
+    assert episode.need_video == [False, True, True]
+
+
+def test_the_profiler_follows_the_euler_updates():
+    policy = _Policy(_commands("bimanual"))
+    pipeline = _pipeline("bimanual", policy)
+    params = VisualGenParams(num_inference_steps=3)
+    images, state = _request_inputs("bimanual", step=0, stack=1)
+    pipeline.infer(_request(["pick"], params, images=images, state=state))
+    assert pipeline._profiler.loops == [[0, 1, 2]]
+    assert policy.episodes[0].steps_seen == [[0, 1, 2]]
+
+
+@pytest.mark.parametrize("negative_prompt", ["blurry", "a different caption"])
+def test_a_negative_prompt_is_refused(negative_prompt):
+    """The unguided pass always uses the blank caption, so a negative prompt would be ignored."""
+    policy = _Policy(_commands("bimanual"))
+    pipeline = _pipeline("bimanual", policy)
+    params = VisualGenParams(negative_prompt=negative_prompt)
+    with pytest.raises(PraxisRequestError, match="no negative_prompt") as error:
+        pipeline.open_action_session("a", params.model_copy())
+    assert pipeline.classify_request_failure(error.value) == "client"
+    assert "a" not in pipeline.sessions and policy.episodes == []
+    images, state = _request_inputs("bimanual", step=0, stack=1)
+    with pytest.raises(PraxisRequestError, match="no negative_prompt"):
+        pipeline.infer(_request(["pick"], params.model_copy(), images=images, state=state))
+    assert policy.episodes == []
+
+
+@pytest.mark.parametrize("negative_prompt", [None, "", "  "])
+def test_no_negative_prompt_or_the_blank_caption_is_fine(negative_prompt):
+    pipeline = _pipeline("bimanual")
+    for value in (negative_prompt, pipeline.layout.blank_caption):
+        params = VisualGenParams(negative_prompt=value)
+        images, state = _request_inputs("bimanual", step=0, stack=1)
+        pipeline.infer(_request(["pick"], params, images=images, state=state))
+
+
+def _drawn(params: VisualGenParams) -> VisualGenParams:
+    """``params`` with the seed VisualGen.generate_async draws when it is None."""
+    explicit = "seed" in params.model_fields_set
+    params.seed = 12345
+    if not explicit:
+        params.model_fields_set.discard("seed")
+    return params
+
+
+def test_a_session_keeps_the_seed_it_opened_with():
+    policy = _Policy(_commands("bimanual"))
+    pipeline = _pipeline("bimanual", policy)
+    pipeline.open_action_session("a", VisualGenParams(seed=5))
+    (episode,) = policy.episodes
+    # Left out (the SDK draws one without marking it set), or repeated: the session's seed.
+    pipeline.infer(_session_request("bimanual", "a", _drawn(VisualGenParams())))
+    pipeline.infer(_session_request("bimanual", "a", VisualGenParams(seed=5)))
+    assert len(episode.calls) == 2
+    # Another integer, or an explicit null that asks for a fresh draw: refused, the step not run.
+    for params in (VisualGenParams(seed=6), _drawn(VisualGenParams(seed=None))):
+        with pytest.raises(PraxisRequestError, match="seed it opened with") as error:
+            pipeline.infer(_session_request("bimanual", "a", params))
+        assert pipeline.classify_request_failure(error.value) == "client"
+    assert len(episode.calls) == 2 and episode.events == ["commit", "commit"]
+    # A call without a session takes its own seed.
+    pipeline.infer(_session_request("bimanual", None, VisualGenParams(seed=9)))
+    assert policy.episodes[-1].seed == 9
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        VisualGenParams(guidance_scale=-1.0),
+        VisualGenParams(num_inference_steps=-2),
+        VisualGenParams(extra_params={"guidance_scale_action": float("nan")}),
+    ],
+    ids=["negative-video-guidance", "negative-steps", "nan-action-guidance"],
+)
+def test_a_recipe_the_sampler_refuses_is_a_client_error(params):
+    """Refused when the session opens, before it takes a place, and when a step sets it."""
+    policy = _Policy(_commands("bimanual"))
+    pipeline = _pipeline("bimanual", policy)
+    with pytest.raises(PraxisRequestError, match="cannot sample") as error:
+        pipeline.open_action_session("a", params.model_copy(deep=True))
+    assert pipeline.classify_request_failure(error.value) == "client"
+    assert len(pipeline.sessions) == 0 and policy.episodes == []
+    extra = dict(params.extra_params or {})
+    step = params.model_copy(deep=True)
+    images, state = _request_inputs("bimanual", step=0, stack=1)
+    with pytest.raises(PraxisRequestError, match="cannot sample"):
+        pipeline.infer(_request(["pick"], step, images=images, state=state, **extra))

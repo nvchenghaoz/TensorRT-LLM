@@ -136,7 +136,9 @@ def _native_ops(tree: ast.AST) -> dict[str, int]:
     """Native ops and classes a file references, by name, with the line of the first reference."""
     found: dict[str, int] = {}
     for node in ast.walk(tree):
-        parts = (_dotted(node) or "").split(".") if isinstance(node, ast.Attribute) else []
+        if not isinstance(node, ast.Attribute):
+            continue
+        parts = (_dotted(node) or "").split(".")
         if len(parts) >= 4 and parts[0] == "torch" and parts[1] in ("ops", "classes"):
             name = ".".join(parts[:4])
             found[name] = min(found.get(name, node.lineno), node.lineno)

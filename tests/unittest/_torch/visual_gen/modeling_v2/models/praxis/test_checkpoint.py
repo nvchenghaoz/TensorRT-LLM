@@ -86,8 +86,18 @@ def test_praxis_config_normalizes_a_loaded_dict():
         praxis_config({"model_type": "wan"})
 
 
-def test_lazy_weights_load_a_module_one_tensor_at_a_time(tmp_path):
+def test_the_loader_copies_each_tensor_before_it_reads_the_next(tmp_path, monkeypatch):
+    """The production load reads each tensor from its shard when it copies it, one at a time.
+
+    This pins the on-demand read and copy order of the Praxis-1 loader, not a peak-memory
+    guarantee: what PyTorch keeps allocated is outside the test.
+    """
+    import safetensors
     from safetensors.torch import save_file
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.praxis1.pipeline import (
+        Praxis1Pipeline,
+    )
 
     module = torch.nn.Sequential(torch.nn.Linear(3, 2), torch.nn.Linear(2, 1, bias=False))
     reference = {k: torch.randn_like(v) for k, v in module.state_dict().items()}
@@ -99,11 +109,35 @@ def test_lazy_weights_load_a_module_one_tensor_at_a_time(tmp_path):
         str(tmp_path / "model-00002-of-00002.safetensors"),
     )
     weights = LazyWeights(tmp_path)
-    assert sorted(weights) == ["0.bias", "0.weight", "1.weight"]
-    assert len(weights) == 3
-    module.load_state_dict(weights, strict=True)
+    assert sorted(weights) == ["0.bias", "0.weight", "1.weight"] and len(weights) == 3
+    for param in module.parameters():
+        torch.nn.init.zeros_(param)
+    destinations = module.state_dict()
+    # Per read of a tensor from a shard: its key and the destinations that hold their weight.
+    reads: list[tuple[str, list[str]]] = []
+    open_shard = safetensors.safe_open
+
+    class _RecordingShard:
+        def __init__(self, *args, **kwargs) -> None:
+            self._handle = open_shard(*args, **kwargs)
+
+        def keys(self) -> list[str]:
+            return self._handle.keys()
+
+        def get_tensor(self, key: str) -> torch.Tensor:
+            filled = [k for k, v in destinations.items() if torch.equal(v, reference[k])]
+            reads.append((key, filled))
+            return self._handle.get_tensor(key)
+
+    monkeypatch.setattr(safetensors, "safe_open", _RecordingShard)
+    pipeline = Praxis1Pipeline.__new__(Praxis1Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = module
+    pipeline.load_transformer_quant_weights(pipeline.load_transformer_weights(str(tmp_path)))
+    order = list(destinations)
+    assert reads == [(key, order[:i]) for i, key in enumerate(order)]
     for key, value in module.state_dict().items():
-        assert torch.equal(value, reference[key])
+        assert torch.equal(value, reference[key]), key
 
 
 def test_lazy_weights_reject_a_key_in_two_shards(tmp_path):

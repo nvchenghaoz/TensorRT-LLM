@@ -192,6 +192,8 @@ def _with(path: str, value):
         ("backbone.moe.routed_weight_layout", "hidden_first"),
         ("backbone.decoder.unpatch_factor", [2, 2, 2]),
         ("action_expert.tap_norm", False),
+        ("action_expert.future_chunk_offset", "serve"),
+        ("action_expert.future_chunk_offset", KeyError),
     ],
 )
 def test_refuses_variants_it_does_not_implement(path, value):
@@ -199,7 +201,10 @@ def test_refuses_variants_it_does_not_implement(path, value):
         PraxisArchConfig.from_model_config(_with(path, value))
 
 
-@pytest.mark.parametrize("path", ["backbone.moe.num_experts", "fp32_tensors", "backbone.rope.dim"])
+@pytest.mark.parametrize(
+    "path",
+    ["backbone.moe.num_experts", "fp32_tensors", "backbone.rope.dim", "action_expert.tap_norm"],
+)
 def test_optional_keys_may_be_missing(path):
     assert PraxisArchConfig.from_model_config(_with(path, KeyError)) == YAM_ARCH
 

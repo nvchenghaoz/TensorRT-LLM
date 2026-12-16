@@ -6,6 +6,9 @@
 The time grid values were computed with the sglang PR 49872 implementation of the reference.
 """
 
+import math
+from collections.abc import Iterator
+
 import pytest
 import torch
 
@@ -26,6 +29,24 @@ def test_time_grid_is_the_shifted_float64_grid() -> None:
     assert sampler.window_time_grid(num_steps=2, shift=1.0) == [1.0, 0.5, 0.0]
     with pytest.raises(ValueError, match="num_steps"):
         sampler.window_time_grid(num_steps=0)
+
+
+@pytest.mark.parametrize("shift", [0.0, -1.0, float("nan"), float("inf")])
+def test_a_time_shift_must_be_finite_and_positive(shift: float) -> None:
+    with pytest.raises(ValueError, match="t_shift"):
+        sampler.SamplerSettings(t_shift=shift)
+    with pytest.raises(ValueError, match="t_shift"):
+        sampler.window_time_grid(num_steps=2, shift=shift)
+
+
+@pytest.mark.parametrize("shift", [2.0**-60, 1.0, 12.5, 2.0**53 + 2])
+def test_the_time_grid_stays_finite_and_non_increasing(shift: float) -> None:
+    """Also at extreme shifts, where ``s * u / (1 + (s - 1) * u)`` gives inf or a knot above 1."""
+    assert sampler.SamplerSettings(t_shift=shift).t_shift == shift
+    grid = sampler.window_time_grid(num_steps=8, shift=shift)
+    assert len(grid) == 9 and grid[0] == 1.0 and grid[-1] == 0.0
+    assert all(math.isfinite(t) for t in grid)
+    assert all(earlier >= later for earlier, later in zip(grid, grid[1:])), grid
 
 
 @pytest.mark.parametrize(
@@ -138,6 +159,73 @@ def test_euler_loop_and_the_unguided_pass(cfg_scale: float, cfg_video_scale: flo
         assert unguided == [(cfg_video_scale != 1.0, cfg_scale != 1.0)] * 3
     else:
         assert unguided == []
+
+
+@pytest.mark.parametrize("shift", [2.0**-20, 0.1, 12.5, 333.0, 2.0**20])
+@pytest.mark.parametrize("num_steps", [2, 3, 5, 7, 16, 64])
+def test_the_time_grid_is_the_reference_formula_in_its_range(shift: float, num_steps: int) -> None:
+    """Inside [2**-20, 2**20] the interior knots are ``s * u / (1 + (s - 1) * u)`` bit for bit."""
+    u = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float64)
+    reference = [float(t) for t in shift * u / (1.0 + (shift - 1.0) * u)]
+    grid = sampler.window_time_grid(num_steps=num_steps, shift=shift)
+    assert grid[1:-1] == reference[1:-1]
+    assert grid[0] == 1.0 and grid[-1] == 0.0
+    assert all(earlier >= later for earlier, later in zip(grid, grid[1:])), grid
+
+
+def test_trace_tensors_are_built_only_while_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a trace the loop builds no marker or grid tensors; with one, their order is kept."""
+    built: list = []
+    make_tensor = torch.tensor
+
+    def recording_tensor(data, *args, **kwargs) -> torch.Tensor:
+        built.append(data)
+        return make_tensor(data, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", recording_tensor)
+    settings = sampler.SamplerSettings(num_steps=2, t_shift=1.0, cfg_scale=2.0, cfg_video_scale=4.0)
+    sampler.sample_window_joint(velocity=_Velocity(), settings=settings, **_inputs())
+    assert built == []
+    names: list[str] = []
+    sampler.sample_window_joint(
+        velocity=_Velocity(),
+        settings=settings,
+        trace=lambda name, tensor: names.append(name),
+        **_inputs(),
+    )
+    step = ["pass.marker", "pass.marker"] + [
+        f"cfg_combine.{kind}.{part}"
+        for kind in ("video", "action")
+        for part in ("cond", "uncond", "out")
+    ]
+    assert names == ["sampler.time_grid", *step, *step]
+    assert built == [[1.0, 0.5, 0.0], [0, 0], [0, 1], [1, 0], [1, 1]]
+
+
+def test_a_step_iterator_paces_the_euler_updates() -> None:
+    """The iterator yields each update before its passes and ends after the last one."""
+    settings = sampler.SamplerSettings(num_steps=3)
+    velocity = _Velocity()
+    events: list[tuple] = []
+
+    def steps() -> Iterator[int]:
+        for step in range(settings.num_steps):
+            events.append(("step", step, len(velocity.calls)))
+            yield step
+        events.append(("end", len(velocity.calls)))
+
+    video, action = sampler.sample_window_joint(
+        velocity=velocity, settings=settings, steps=steps(), **_inputs()
+    )
+    plain = sampler.sample_window_joint(velocity=_Velocity(), settings=settings, **_inputs())
+    assert torch.equal(video, plain[0]) and torch.equal(action, plain[1])
+    # A guided step makes two passes; the iterator enumerates updates, not passes or grid points.
+    assert events == [("step", 0, 0), ("step", 1, 2), ("step", 2, 4), ("end", 6)]
+    for wrong in (range(2), range(4), [0, 2, 1]):
+        with pytest.raises(ValueError, match="steps"):
+            sampler.sample_window_joint(
+                velocity=_Velocity(), settings=settings, steps=iter(wrong), **_inputs()
+            )
 
 
 def test_trace_sees_both_parts_of_the_unguided_pass() -> None:

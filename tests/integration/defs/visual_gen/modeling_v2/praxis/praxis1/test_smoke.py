@@ -97,9 +97,11 @@ def test_policy_session(llm_root: str, embodiment: str) -> None:
             executed = output.action.shape[1]
             current += executed
 
-        # A session with the same seed and observations replays the same actions.
+        # A session with the same seed and observations replays the same actions, also on the
+        # third call, which skips the video work of its last update (the first session's third
+        # call returned the video).
         current = executed = 0
-        for call in range(2):
+        for call in range(3):
             replay, _ = _call(
                 visual_gen,
                 rig,

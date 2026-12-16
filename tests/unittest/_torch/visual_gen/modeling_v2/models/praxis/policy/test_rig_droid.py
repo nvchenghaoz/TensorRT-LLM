@@ -146,9 +146,21 @@ def test_client_poses_convert_to_the_flange_frame(descriptor: str, golden: list[
 
 def test_rig_frames_by_descriptor() -> None:
     assert rig.rig_frame({}) is rig.FR3_HAND
+    assert rig.rig_frame({"descriptor": ""}) is rig.FR3_HAND
     assert rig.rig_frame({"descriptor": b"praxis.sim"}) is rig.TURNED_FLANGE
     with pytest.raises(ValueError, match="unknown frame"):
         rig.rig_frame({"descriptor": "other.robot"})
+
+
+def test_flange_clients_report_the_model_frame() -> None:
+    """The ``flange`` descriptor leaves the position and the rotation unchanged both ways."""
+    frame = rig.rig_frame({"descriptor": "flange"})
+    rot = rig.quat_xyzw_to_matrix(POSE8[[4, 5, 6, 3]])
+    model = rig.pose8_to_model(POSE8, frame)
+    assert np.array_equal(model[:3], POSE8[:3])
+    assert np.allclose(rig.quat_xyzw_to_matrix(model[[4, 5, 6, 3]]), rot, atol=1e-6)
+    xyz, back = rig.pose_to_rig(POSE8[:3].astype(np.float64), rot, frame)
+    assert np.array_equal(xyz, POSE8[:3]) and np.array_equal(back, rot)
 
 
 def _fr3_client_pose(q: np.ndarray) -> np.ndarray:
@@ -230,6 +242,18 @@ def test_decode_actions_clips_and_unpacks() -> None:
     assert np.all(rel[:, 9] <= 1.0) and np.all(rel[:, 3:9] == 3.0)
     rows, _ = rig.decode_actions(torch.full((1, 6, 40), 3.0), stats, depth=1)
     assert rows.shape == (24, 10)
+
+
+def test_proprio_of_the_window_and_its_current_pose() -> None:
+    stats = _stats()
+    poses = np.stack([POSE8 * 0.5, POSE8 * 0.75, POSE8])
+    current, every = rig.proprio_tensors(poses, stats, "cpu")
+    want = torch.from_numpy(rig.proprio_rows(poses, stats))
+    assert current.shape == (1, 1, 10) and every.shape == (1, 3, 10)
+    assert current.dtype == every.dtype == torch.float32
+    assert torch.equal(every[0], want) and torch.equal(current[0], want[-1:])
+    # The current pose is a view of the window rows: the poses go to the device once.
+    assert current.untyped_storage().data_ptr() == every.untyped_storage().data_ptr()
 
 
 def test_pose_stacks() -> None:

@@ -45,19 +45,45 @@ GPU_KERNEL = _gpu_kernel()
 
 
 def test_a_kernel_pack_releases_the_checkpoint_banks(monkeypatch):
-    """After a kernel pack the module keeps one copy of the routed experts: the packed one."""
+    """After a kernel pack the module keeps one copy of the routed experts: the packed one.
+
+    The packed banks are non-persistent buffers, so ``buffers()`` (which the memory monitor walks)
+    counts them and the state dict keeps the checkpoint layout; forward reads them.
+    """
     layer = MoEFeedForward(dim=16, hidden=8, num_experts=4, top_k=2, routed_scaling_factor=2.5)
     for param in layer.parameters():
         nn.init.normal_(param)
+    packed: list[RoutedExpertBanks] = []
+    top_ks: list[int] = []
 
-    def kernel_pack(gate_up, down):
-        return RoutedExpertBanks("cutlass", gate_up.detach().clone(), down.detach().clone())
+    def kernel_pack(gate_up, down, *, top_k):
+        top_ks.append(top_k)
+        packed.append(RoutedExpertBanks("cutlass", gate_up.detach().clone(), down.detach().clone()))
+        return packed[-1]
+
+    read: list[RoutedExpertBanks] = []
+
+    def moe_feed_forward(tokens, *, experts, **kwargs):
+        read.append(experts)
+        return tokens
 
     monkeypatch.setattr(layers, "pack_routed_experts", kernel_pack)
+    monkeypatch.setattr(layers, "moe_feed_forward", moe_feed_forward)
+    keys = set(layer.state_dict())
     assert layer.impl is None
     layer.prepare_experts()
-    assert layer.impl == "cutlass"
+    assert layer.impl == "cutlass" and top_ks == [2]
     assert layer.routed.gate_up_weight.numel() == layer.routed.down_weight.numel() == 0
+    buffers = dict(layer.named_buffers())
+    assert buffers["gate_up_packed"] is packed[0].gate_up
+    assert buffers["down_packed"] is packed[0].down
+    assert set(layer.state_dict()) == keys
+    # A module cast replaces the buffers; forward reads the buffers the module holds then.
+    layer.double()
+    layer(torch.zeros(3, 16, dtype=torch.float64))
+    assert read[-1].impl == "cutlass"
+    assert read[-1].gate_up is layer.gate_up_packed and read[-1].down is layer.down_packed
+    assert layer.gate_up_packed.dtype == torch.float64
     with pytest.raises(RuntimeError, match="released"):
         layer.prepare_experts()
 
@@ -152,6 +178,7 @@ def test_gpu_kernel_paths_match_the_reference_path(grid, chunks):
     moe_layers = [m for m in model_gpu.modules() if isinstance(m, MoEFeedForward)]
     assert len(moe_layers) == 3 and all(m.impl == GPU_KERNEL for m in moe_layers)
     assert all(m.routed.gate_up_weight.numel() == 0 for m in moe_layers)
+    assert all(m.gate_up_packed.is_cuda and m.down_packed.is_cuda for m in moe_layers)
     gpu = model_gpu(**_cast(inputs, "cuda", torch.bfloat16))
     for name, ref, ref_bf16, out in zip(("video", "action"), reference, reference_bf16, gpu):
         assert out.dtype == torch.bfloat16 and out.shape == ref.shape and out.isfinite().all()

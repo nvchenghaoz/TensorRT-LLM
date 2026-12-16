@@ -18,25 +18,15 @@ from pathlib import Path
 import torch
 from torch import Tensor, nn
 
+from .backbone import patch, unpatch
+
 WAN22_LATENT_CHANNELS = 48
+# The policy latent has each 2 x 2 spatial patch of the VAE latent in channels.
+POLICY_PATCH = (2, 2)
 _WEIGHTS_FILE = "diffusion_pytorch_model.safetensors"
 
 
-def to_policy_latent(z: Tensor) -> Tensor:
-    """``(B, C, T, h, w)`` to ``(B, 4 * C, T, h / 2, w / 2)``: each 2 x 2 patch into channels."""
-    b, c, t, h, w = z.shape
-    z = z.view(b, c, t, h // 2, 2, w // 2, 2)
-    return z.permute(0, 1, 4, 6, 2, 3, 5).reshape(b, c * 4, t, h // 2, w // 2)
-
-
-def from_policy_latent(z: Tensor) -> Tensor:
-    """Inverse of :func:`to_policy_latent`."""
-    b, c4, t, h, w = z.shape
-    z = z.view(b, c4 // 4, 2, 2, t, h, w)
-    return z.permute(0, 1, 4, 5, 2, 6, 3).reshape(b, c4 // 4, t, h * 2, w * 2)
-
-
-def _fp16_autocast(device: torch.device):
+def _fp16_autocast(device: torch.device) -> torch.autocast:
     return torch.autocast(
         device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"
     )
@@ -75,15 +65,14 @@ class PraxisVae(nn.Module):
                 f"{path} has z_dim={config.get('z_dim')}"
             )
         model = AutoencoderKLWan.from_config(config)
+        if isinstance(model, tuple):
+            raise TypeError("AutoencoderKLWan.from_config returned a tuple instead of the model")
         weights = load_file(str(path / _WEIGHTS_FILE))
         model.load_state_dict(
             {k: v.to(torch.float16).to(torch.bfloat16) for k, v in weights.items()}, strict=True
         )
-        vae = cls(
-            model.to(device=device, dtype=torch.bfloat16),
-            config["latents_mean"],
-            config["latents_std"],
-        )
+        vae = cls(model, config["latents_mean"], config["latents_std"])
+        vae.model.to(device=device, dtype=torch.bfloat16)
         vae._mean = vae._mean.to(device)
         vae._inv_std = vae._inv_std.to(device)
         return vae
@@ -102,12 +91,12 @@ class PraxisVae(nn.Module):
             mu = self.model.encode(unit).latent_dist.mode()
         mean, inv_std = self._stats(mu.device)
         z = (mu.float() - mean) * inv_std
-        return to_policy_latent(z.to(torch.bfloat16))
+        return patch(z.to(torch.bfloat16), POLICY_PATCH)
 
     @torch.no_grad()
     def decode(self, latent: Tensor) -> Tensor:
         """uint8 frames ``(T', 3, H, W)`` of a policy latent ``(1, 192, T, h, w)``."""
-        z = from_policy_latent(latent.to(torch.bfloat16))
+        z = unpatch(latent.to(torch.bfloat16), POLICY_PATCH)
         mean, inv_std = self._stats(z.device)
         z = z / inv_std + mean
         with _fp16_autocast(z.device):

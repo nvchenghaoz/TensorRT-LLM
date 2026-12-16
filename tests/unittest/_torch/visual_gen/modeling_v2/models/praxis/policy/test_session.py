@@ -158,6 +158,9 @@ class _RefSession:
         self._boundary_poses = []
         self.stream.reset()
 
+    def _append_executed(self, obs, **append):
+        raise NotImplementedError("each rig's session appends its own executed frames")
+
     def _override(self, obs):
         if bool(obs.get("reset_context") or obs.get("__reset_context__")):
             self.restart()
@@ -491,20 +494,6 @@ def test_depth_three_keeps_the_raws_of_later_windows_as_uint8() -> None:
         (torch.uint8, 45),
         (torch.uint8, 45),
     ]
-
-
-@pytest.mark.parametrize("raws", [21, 45, 69])
-def test_one_encode_gives_the_anchor_and_cleans_of_separate_encodes(raws: int) -> None:
-    """The causal encoder makes the first latent of a window encode the encode of its first frame."""
-    clip = torch.from_numpy(np.random.default_rng(raws).integers(0, 256, (1, 3, raws, 32, 64)))
-    clip = clip.float()
-    encoder = _CausalEncoder()
-    reference = _RefStream(24, 3)
-    reference._clip = clip
-    cleans = reference.cleans(encoder)
-    latents = encoder(clip)
-    assert torch.equal(latents[:, :, :1], encoder(reference.anchor_frame()))
-    assert torch.equal(latents, torch.cat(cleans, dim=2))
 
 
 @pytest.mark.parametrize("max_context_chunks", [1, 2, 3])

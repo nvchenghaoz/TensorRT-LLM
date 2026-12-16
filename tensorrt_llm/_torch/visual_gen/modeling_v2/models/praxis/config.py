@@ -63,7 +63,6 @@ class PraxisArchConfig:
         expert_rope_effective_dim: Rotating channels of an expert head.
         expert_rope_base: Expert rotary base.
         expert_rope_table_size: Split point of the expert's two-part rotary angle.
-        expert_tap_norm: RMS-normalize the taps before the expert projects them.
         clean_only_conditioning: The expert's cross-attention skips the noised frames.
         head_plus_zero: Add ``+ 0.0`` to the action head output.
     """
@@ -106,7 +105,6 @@ class PraxisArchConfig:
     expert_rope_effective_dim: int = 64
     expert_rope_base: int = 26_000_000
     expert_rope_table_size: int = 1_000_000
-    expert_tap_norm: bool = True
     clean_only_conditioning: bool = False
     head_plus_zero: bool = True
 
@@ -216,7 +214,6 @@ class PraxisArchConfig:
             expert_rope_effective_dim=expert["rope"]["effective_dim"],
             expert_rope_base=expert["rope"]["base"],
             expert_rope_table_size=expert["rope"]["table_size"],
-            expert_tap_norm=expert["tap_norm"],
             clean_only_conditioning=expert["clean_only_conditioning"],
             head_plus_zero=expert["head_plus_zero"],
         )
@@ -249,6 +246,8 @@ def _require_supported(config: Mapping[str, Any]) -> None:
         ("action_expert.rope.kind", "trunk"),
         ("action_expert.rope.order", "before_norm"),
         ("action_expert.global_order", list(GLOBAL_ORDER)),
+        # Runway's loader refuses a config without it (the serving offset is another variant).
+        ("action_expert.future_chunk_offset", "zero"),
     )
     if_present: Sequence[tuple[str, Any]] = (
         ("fp32_tensors", list(FP32_TENSORS)),
@@ -276,7 +275,6 @@ def _require_supported(config: Mapping[str, Any]) -> None:
         ("backbone.decoder.input_projections.VideoTensor.timestep_modulated", True),
         ("backbone.decoder.output_projections.VideoTensor.c_out", decoder_channels),
         ("action_expert.tap_norm", True),
-        ("action_expert.future_chunk_offset", "zero"),
     )
     unsupported = [
         f"{path}={value!r}" if value is not _MISSING else f"{path} is missing"
