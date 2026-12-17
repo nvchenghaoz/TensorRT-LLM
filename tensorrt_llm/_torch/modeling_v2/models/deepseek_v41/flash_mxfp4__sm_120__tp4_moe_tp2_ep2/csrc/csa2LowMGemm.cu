@@ -26,7 +26,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-// The SM120 port (csa2_mxfp8_low_m_gemm_kernel below) only uses sm_90-level cluster / bulk-copy / st.async features
+// The SM120 kernel (csa2_mxfp8_low_m_gemm_kernel below) only uses sm_90-level cluster / bulk-copy / st.async features
 // and the sm_89 m16n8k32 e4m3 mma.sync, so any sm_120 target (120, 120a, 120f) builds it.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200)
 #define CSA2_SM120_LOW_M_GEMM_ENABLED 1
@@ -39,7 +39,7 @@ TRTLLM_MV2_NAMESPACE_BEGIN
 namespace kernels
 {
 
-// Device helpers shared with the MiniMax-M3 SM100 kernel this code was ported from (minimaxM3/mxfp8LowMGemm.cu).
+// Device helpers: copies of those in minimax_m3/csrc/m3/mxfp8LowMGemm.cu.
 namespace cg = cooperative_groups;
 
 namespace
@@ -101,9 +101,10 @@ __device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t parity)
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
-// SM120 port for the CSA2 decode input projections (DeepSeek-V4.1 wq_a+wkv, wq_b, index_wq_b).
+// SM120 low-M MXFP8 GEMM for the CSA2 decode projections (DeepSeek-V4.1 wq_a+wkv, wq_b, index_wq_b, and the
+// output projection's O-B).
 //
-// Same structure and math as mxfp8_low_m_gemm_tma_kernel (AR=false, NT=1): warp 0 bulk-copies the CTA's
+// Same structure and math as minimax_m3's mxfp8_low_m_gemm_tma_kernel (AR=false, NT=1): warp 0 bulk-copies the CTA's
 // 16*RT weight rows x K/CLUSTER_K columns plus their UE8M0 scale chunks into shared memory BEFORE
 // griddepcontrol.wait, the CTA then quantizes its activation K slice, the warps
 // run m16n8k32 e4m3 MMAs with C zeroed per 32-k block and pow2 scales accumulated in FP32, and the warp + cluster
@@ -708,11 +709,6 @@ bool isCsa2Mxfp8LowMGemmSupported(int32_t warps, int32_t clusterK, int32_t rowTi
     }
 #undef CSA2_IS_BUILT
     return built && m >= 1 && m <= 8;
-}
-
-size_t csa2Mxfp8LowMGemmSmemBytes(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, int32_t k)
-{
-    return csa2SmemBytes(warps, clusterK, rowTiles, m, k);
 }
 
 void invokeCsa2Mxfp8LowMGemm(__nv_bfloat16 const* x, int32_t ldx, int32_t m, int32_t n, int32_t k, uint8_t const* w,

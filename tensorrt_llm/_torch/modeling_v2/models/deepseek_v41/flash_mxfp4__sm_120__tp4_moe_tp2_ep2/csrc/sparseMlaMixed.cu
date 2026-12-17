@@ -48,9 +48,9 @@ namespace
 {
 
 // clang-format off
-// --- fp32 split partials (TRT-LLM CSA2 overlay) ---------------------------------------------------------------
+// --- fp32 split merge ----------------------------------------------------------------------------------------
 // The h16 `default` decode bodies can write their normalized split partials in fp32 (DecodeArgs::mid_out_f32), so
-// the only BF16 rounding left is the output's. This merge is the stock `merge_default` body on fp32 partials: the
+// the only BF16 rounding left is the output's. This merge is FlashInfer's `merge_default` body on fp32 partials: the
 // same base-2 split weights (ex2.approx of lse - max), the same sink fold and LSE (lg2.approx), fp32 accumulation in
 // split order, one BF16 rounding. Splits with an empty LSE sentinel are skipped instead of weighted by zero.
 __device__ __forceinline__ float MixedF32ApproxExp2(float x) {
@@ -67,8 +67,8 @@ __device__ __forceinline__ float MixedF32ApproxLog2(float x) {
 
 // The partials are written by the decode grid this merge is a programmatic dependent of: they must be
 // plain (coherent) loads issued after griddepcontrol.wait, so they are deliberately not `const __restrict__`
-// (that lets nvcc emit non-coherent loads and hoist them above the wait), exactly like the stock merge.
-// kTriggerFirst (TRT-LLM CSA2 overlay): call griddepcontrol.launch_dependents on entry, before the wait, so the
+// (that lets nvcc emit non-coherent loads and hoist them above the wait), exactly like FlashInfer's merge.
+// kTriggerFirst: call griddepcontrol.launch_dependents on entry, before the wait, so the
 // next PDL kernel (csa2_lowm_wo_a, which stages only its weights/scales before its own griddepcontrol.wait) can
 // launch while this merge waits for the decode grid. Every partial load and every store stays after the wait; the
 // dependent's wait still covers this whole grid's completion. The <false> instance is the unchanged merge.
@@ -86,9 +86,9 @@ __global__ __launch_bounds__(64, 1) void MixedMergeF32Kernel(float* mid_out,
   const int row = token * heads + h;
   const int lse_base = row * scratch_split_stride;
   asm volatile("griddepcontrol.wait;" ::: "memory");
-  // Up to kMaxChunksPerBlock (16) splits: all LSEs, then all partial loads in flight, then the
-  // split-order accumulation (the stock merge's schedule, so no dependent load chain per split).
-  constexpr int kMaxSplits = 16;
+  // Up to kMixedMaxSplits (16) splits, checked by the op: all LSEs, then all partial loads in flight, then the
+  // split-order accumulation (FlashInfer's merge schedule, so no dependent load chain per split).
+  constexpr int kMaxSplits = kMixedMaxSplits;
   float lse[kMaxSplits];
 #pragma unroll
   for (int s = 0; s < kMaxSplits; ++s) {

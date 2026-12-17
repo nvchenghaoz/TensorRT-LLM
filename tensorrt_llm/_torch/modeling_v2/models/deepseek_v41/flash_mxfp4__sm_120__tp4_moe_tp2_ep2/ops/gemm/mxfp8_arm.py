@@ -16,11 +16,14 @@ from typing import Tuple
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
+    csa2_q_norm,
+)
 
 from ...kernels.linear import mm_arms as _arms
 from ...kernels.linear.quant import quant_act
 from ...kernels.linear.rmsnorm import rmsnorm_fp8_swz
-from .fp8_splitk import act_qdq
+from .fp8_splitk import act_quant_ref
 from .mxfp8_linear import unswizzle_sf
 
 
@@ -36,11 +39,7 @@ def _codes_ref(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """`act_quant`'s codes (E4M3 `[M, K]`) and its scale bytes swizzled, zero-padded (uint8 `[MP * KBP]`)."""
     m, k = x.shape
     kb = k // 32
-    deq = act_qdq(x).view(m, kb, 32)
-    amax = x.float().view(m, kb, 32).abs().amax(-1).clamp_min(1e-4)
-    bits = (amax * (1.0 / 448.0)).view(torch.int32)
-    e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    codes = (deq / torch.exp2(e.float() - 127.0).unsqueeze(-1)).view(m, k).to(torch.float8_e4m3fn)
+    codes, e = act_quant_ref(x)
     mp, kbp = -(-m // 128) * 128, -(-kb // 4) * 4
     scales = torch.zeros(mp * kbp, dtype=torch.uint8, device=x.device)
     scales[_swizzle_offsets(m, kb, x.device).reshape(-1)] = e.to(torch.uint8).reshape(-1)
@@ -66,7 +65,7 @@ class Mxfp8ActQuant(OpWrapper):
         return quant_act(x, swizzle=True)
 
     def reference(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """`act_qdq`'s codes and scale bytes, the bytes scattered into the swizzled layout."""
+        """`act_quant_ref`'s codes and scale bytes, the bytes scattered into the swizzled layout."""
         return _codes_ref(x)
 
     def is_valid(self, x: torch.Tensor) -> None:
@@ -86,7 +85,8 @@ class Mxfp8RmsnormQuant(OpWrapper):
     )
     note = """
     The kernel's rsqrt is libdevice's and its row sum a tree; the reference's exact, so `qr` can sit one bf16 step
-    apart in a few elements; the codes are then compared through their dequantized values within the same band.
+    apart in a few elements. The codes and scales are bit for bit `mxfp8_act_quant.reference` of the kernel's own
+    `qr`.
     """
 
     def __call__(
@@ -97,11 +97,8 @@ class Mxfp8RmsnormQuant(OpWrapper):
     def reference(
         self, x: torch.Tensor, norm_weight: torch.Tensor, eps: float
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """FP32 RMSNorm rounded to bf16, then `mxfp8_act_quant.reference` of it."""
-        xf = x.float()
-        qr = (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * norm_weight.float()).to(
-            torch.bfloat16
-        )
+        """FP32 RMSNorm rounded to bf16 (`csa2_q_norm.reference`), then `mxfp8_act_quant.reference` of it."""
+        qr = csa2_q_norm.reference(x, norm_weight, eps)
         return (qr, *_codes_ref(qr))
 
     def is_valid(self, x: torch.Tensor, norm_weight: torch.Tensor, eps: float) -> None:
@@ -115,9 +112,10 @@ class Mxfp8RmsnormQuant(OpWrapper):
 
 class Mxfp8ArmGemm(OpWrapper):
     """`y = dequant(xq, xs) @ dequant(W).T`, bf16 `[M, N]`, M 33..128: FlashInfer's `mm_mxfp8` runner at the fixed
-    backend and tactic of `mm_arms.midm_arm(M, N, K)` (cuDNN or CUTLASS; resolved on the shape's first eager call, the
-    engine's warmup), or `trtllm::flashinfer_mm_mxfp8` on the same operands while that resolution cannot run (a
-    capture or a FlashInfer tuning pass of a shape no eager call resolved).
+    backend and tactic of `mm_arms.midm_arm(M, N, K)` (cuDNN or CUTLASS), resolved on the shape's first call, which is
+    eager (the engine's warmup runs every decode batch size before it captures graphs); `trtllm::flashinfer_mm_mxfp8`
+    on the same operands for a shape no arm can run with the installed FlashInfer (decided on that same first call, so
+    a captured graph runs what the eager calls run).
 
     `xq` E4M3 `[M, K]` with its swizzled UE8M0 scales `xs` (`mxfp8_act_quant`); `weight` the checkpoint's E4M3
     `[N, K]` (contiguous) with its swizzled scales `weight_scale` (`mxfp8_weight_scales`).

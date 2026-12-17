@@ -19,10 +19,12 @@ __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, gen_for  # noqa: E402
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_lowm_wo_a import (  # noqa: E501
+    MAX_ROWS as LOWM_WO_A_MAX_ROWS,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_mixed_decode import (  # noqa: E501
     csa2_main_slots,
     csa2_mixed_decode,
-    csa2_mixed_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (  # noqa: E501
     csa2_pack_rows,
@@ -91,17 +93,20 @@ def test_decode_cells(cell, certifying):  # noqa: F811
     q = torch.randn(n, H, D, generator=gen, device=DEV).bfloat16()
     sink = torch.randn(H, generator=gen, device=DEV)
     scale = D**-0.5
-    plan = csa2_mixed_plan(n, WIN, k, DEV)
-    for merge_trigger_first in (False, True):  # launch timing only
-        got = csa2_mixed_decode(
-            q, sink, swa_pool, swa_slots, main_pool, main_slots, scale, plan, merge_trigger_first
-        )
-        ref = csa2_mixed_decode.reference(
-            q, sink, swa_pool, swa_slots, main_pool, main_slots, scale, plan, merge_trigger_first
-        )
-        assert got.dtype == torch.bfloat16 and got.shape == q.shape
-        assert_within_ulp(got, ref, element_ulp=12, rms_ulp=3)
-        if holes:
-            assert not bool(got[-1].any()), (
-                "a query that reads no row returns the sink's zero value"
-            )
+    # the flag the Target passes: at 1..8 rows the next launch is `csa2_lowm_wo_a`
+    merge_trigger_first = n <= LOWM_WO_A_MAX_ROWS
+    got = csa2_mixed_decode(
+        q,
+        sink,
+        swa_pool,
+        swa_slots,
+        main_pool,
+        main_slots,
+        scale,
+        merge_trigger_first=merge_trigger_first,
+    )
+    ref = csa2_mixed_decode.reference(q, sink, swa_pool, swa_slots, main_pool, main_slots, scale)
+    assert got.dtype == torch.bfloat16 and got.shape == q.shape
+    assert_within_ulp(got, ref, element_ulp=12, rms_ulp=3)
+    if holes:
+        assert not bool(got[-1].any()), "a query that reads no row returns the sink's zero value"

@@ -30,13 +30,11 @@ TRTLLM_MV2_NAMESPACE_BEGIN
 namespace kernels
 {
 
-//! SM120 port of the MiniMax-M3 low-M MXFP8 GEMM (minimaxM3/mxfp8LowMGemm.h) for the CSA2 decode projections.
+//! SM120 low-M MXFP8 GEMM for the CSA2 decode projections (Q-A || KV, Q-B, index Q-B and O-B), in the structure of
+//! the MiniMax-M3 kernel in minimax_m3/csrc/m3/mxfp8LowMGemm.h.
 //! Built configurations (warps, clusterK, rowTiles): CSA2_LOW_M_CONFIGS in csa2LowMGemm.cu, and
 //! CSA2_LOW_M_PF_CONFIGS for the instances with the L2 prefetch (`prefetch`), each for 1 <= M <= 8.
 bool isCsa2Mxfp8LowMGemmSupported(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, bool prefetch);
-
-//! Dynamic shared memory one CTA of `invokeCsa2Mxfp8LowMGemm` requests.
-size_t csa2Mxfp8LowMGemmSmemBytes(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, int32_t k);
 
 //! `out[M, N] = mxfp8(x)[M, K] @ w[N, K]^T` in BF16 (SM120), with mxfp8(x) byte-equal to `mxfp8_quantize(x, True)`.
 //! Each CTA bulk-copies its weight rows and their swizzled UE8M0 scale chunks before griddepcontrol.wait.

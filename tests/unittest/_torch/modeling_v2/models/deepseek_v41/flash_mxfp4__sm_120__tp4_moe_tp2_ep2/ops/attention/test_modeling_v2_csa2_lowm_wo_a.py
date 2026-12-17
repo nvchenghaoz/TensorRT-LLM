@@ -16,11 +16,17 @@ import pytest
 import torch
 
 __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
-from _v41_util import DEV, gen_for  # noqa: E402
+from _v41_util import DEV, e4m3_weight, gen_for  # noqa: E402
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_lowm_wo_a import (  # noqa: E501
     csa2_lowm_wo_a,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
+    csa2_rope_table,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+    csa2_stock_rope_table,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -30,14 +36,6 @@ pytestmark = pytest.mark.skipif(
 HEADS, HD, RD, GROUPS, RANK, POSITIONS = 16, 512, 64, 2, 1024, 8192
 
 
-def _rope_table():
-    """The engine's `[P, 64]` fp32 layout (32 cos, then 32 sin) of a geometric-frequency rotary table."""
-    angles = torch.arange(POSITIONS, device=DEV).float()[:, None] * torch.exp2(
-        -torch.arange(RD // 2, device=DEV).float() / 2
-    )
-    return torch.cat([angles.cos(), angles.sin()], dim=1).contiguous()
-
-
 @pytest.mark.parametrize(
     "cell", csa2_lowm_wo_a.CELLS, ids=[c.why[:40] for c in csa2_lowm_wo_a.CELLS]
 )
@@ -45,15 +43,14 @@ def test_lowm_wo_a_cells(cell, certifying):  # noqa: F811
     certifying(csa2_lowm_wo_a)
     m, gen = cell.spec["m"], gen_for(cell)
     width = HEADS * HD // GROUPS
-    w = (torch.randn(GROUPS * RANK, width, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)
-    blocks = torch.randint(
-        121, 127, (GROUPS * RANK // 32, width // 32), generator=gen, device=DEV, dtype=torch.uint8
-    )
-    scale = blocks.repeat_interleave(32, 0).contiguous()  # the loader's per-row expansion
+    w, scale = e4m3_weight(GROUPS * RANK, width, gen)
     rms = torch.logspace(-1, 1, m, device=DEV)
     o = (torch.randn(m, HEADS * HD, generator=gen, device=DEV) * rms[:, None]).bfloat16()
     pos = torch.randint(0, POSITIONS, (m,), generator=gen, device=DEV, dtype=torch.int32)
-    cos_sin = _rope_table()
+    # a compressed layer's YaRN table in the engine's layout, as the Target builds it
+    cos_sin = csa2_stock_rope_table(
+        csa2_rope_table(RD, POSITIONS, 65536, 160000.0, 16.0, 32, 1, DEV)
+    )
     before = o.clone()
     got = csa2_lowm_wo_a(o, pos, cos_sin, w, scale, GROUPS, HD, RD)
     ref = csa2_lowm_wo_a.reference(o, pos, cos_sin, w, scale, GROUPS, HD, RD)

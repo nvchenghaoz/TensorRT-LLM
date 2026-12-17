@@ -47,6 +47,8 @@ constexpr int32_t kMixedMainBytesPerToken = 528;
 constexpr int32_t kMixedExtraBytesPerToken = 288;
 constexpr int32_t kMixedCandidatesPerChunk = 64;
 constexpr int32_t kMixedMaxChunksPerBlock = 16;
+//! Most splits per token the fp32 merge combines (it holds one LSE and one partial per split in registers).
+constexpr int32_t kMixedMaxSplits = 16;
 
 //! One decode call. Both pools have one row per page (page_size 1): row r of the main pool starts at
 //! kvCache + r * kvStrideBytes (512 E4M3 bytes then 16 UE8M0 group-32 scale bytes), row r of the compressed pool at
@@ -70,7 +72,7 @@ struct SparseMlaMixedParams
     int32_t scratchSplits;       //!< size(2) of midOut / midLse
     int32_t tokens;
     MixedDecodeBody body;
-    int32_t chunksPerBlock; //!< numSplits = ceil(chunks / chunksPerBlock) CTAs per token along gridDim.z
+    int32_t chunksPerBlock; //!< numSplits = ceil(chunks / chunksPerBlock) <= kMixedMaxSplits CTAs per token (gridDim.z)
     float smScale;
     bool pdl;               //!< launch the split merge with the PDL attribute
     bool mergeTriggerFirst; //!< the merge triggers its dependents before its griddepcontrol.wait

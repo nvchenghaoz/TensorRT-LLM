@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Native block-scaled MMA k-step helpers (sm_120 mma.sync kind::mxf8f6f4.block_scale, E4M3 x E4M3, UE8M0 per
-1x32 block) for the decode split-K FP8 GEMMs, via tl.dot_scaled (port of the engine's kernels/mx_kstep.py, through
-the DeepSeek-V4.1-Flash-1017 SM120 ModelCore).
+1x32 block) for the decode split-K FP8 GEMMs, via tl.dot_scaled.
 
   _mx_quant_tile(x) -> (q8, e)
       x FP32 [BM, BK] (BK a multiple of 32, masked rows loaded as 0) -> E4M3 codes [BM, BK] and int32 biased UE8M0

@@ -19,7 +19,7 @@ import pytest
 import torch
 
 __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
-from _v41_util import DEV, gen_for  # noqa: E402
+from _v41_util import DEV, e4m3_weight, gen_for, spread_rows  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.csa2_lowm_gemm import (  # noqa: E501
@@ -37,17 +37,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def _weight(n, k, gen):
-    """E4M3 `[n, k]` and its swizzled scales (32x32 UE8M0 blocks expanded per row)."""
-    w = (torch.randn(n, k, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)
-    blocks = torch.randint(
-        121, 127, (n // 32, k // 32), generator=gen, device=DEV, dtype=torch.uint8
-    )
-    return w, mxfp8_weight_scales(blocks.repeat_interleave(32, 0).contiguous())
-
-
-def _rows(m, k, gen):
-    rms = torch.logspace(-1.5, 1.5, m, device=DEV)[torch.randperm(m, generator=gen, device=DEV)]
-    return (torch.randn(m, k, generator=gen, device=DEV) * rms[:, None]).bfloat16()
+    """E4M3 `[n, k]` and its swizzled scales."""
+    w, row_scales = e4m3_weight(n, k, gen)
+    return w, mxfp8_weight_scales(row_scales)
 
 
 @pytest.mark.parametrize(
@@ -57,7 +49,7 @@ def test_lowm_gemm_cells(cell, certifying):  # noqa: F811
     certifying(csa2_lowm_gemm)
     s, gen = cell.spec, gen_for(cell)
     w, sw = _weight(s["n"], s["k"], gen)
-    x = _rows(s["m"], s["k"], gen)
+    x = spread_rows(s["m"], s["k"], gen)
     chain = (
         _weight(12288, 1280, gen) if s["chain"] else None
     )  # the next launch's weights (prefetched only)
@@ -76,7 +68,7 @@ def test_lowm_qnorm_gemm_cells(cell, certifying):  # noqa: F811
     m, n, n_split = s["m"], s["n"], s["n_split"]
     w, sw = _weight(n, 1280, gen)
     # the raw latent is a column slice of the Q-A || KV output, read in place as the chain reads it
-    latent = _rows(m, 1792, gen)[:, :1280]
+    latent = spread_rows(m, 1792, gen)[:, :1280]
     norm = (1 + 0.1 * torch.randn(1280, generator=gen, device=DEV)).bfloat16()
     got = csa2_lowm_qnorm_gemm(latent, norm, 1e-6, w, sw, n_split)
     ref = csa2_lowm_qnorm_gemm.reference(latent, norm, 1e-6, w, sw, n_split)
@@ -94,4 +86,4 @@ def test_lowm_gemm_rejects_row_scales():
     w, _ = _weight(5120, 2048, gen)
     rows = torch.full((5120, 64), 127, dtype=torch.uint8, device=DEV)
     with validating(csa2_lowm_gemm), pytest.raises(AssertionError, match="swizzled"):
-        csa2_lowm_gemm(_rows(2, 2048, gen), w, rows)
+        csa2_lowm_gemm(spread_rows(2, 2048, gen), w, rows)

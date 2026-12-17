@@ -10,13 +10,17 @@ The CSA2 pools are byte-identical to the DeepSeek-V4.1 ``fp8_dsv41_fp4_ca`` foot
 
 So the decode reads both pools in place and dequantizes on chip (exact: E4M3 x 2^e and E2M1 x E4M3 are representable
 in BF16), with BF16 QK / PV, fp32 softmax and accumulation, and the attention-sink epilogue (``out *= sigmoid(lse -
-sink)``). Split partials are fp32, merged by one fp32 merge launch, one BF16 output rounding. No staging of the
-selected rows into a BF16 bank (the FA2 path's ``gather_dequant_rows``), no host sync: CUDA-graph safe once a shape's
-scratch exists (`csa2_mixed_plan`, built by an eager step).
+sink)``). A split call writes fp32 partials, merged by one fp32 merge launch, one BF16 output rounding. No staging of
+the selected rows into a BF16 bank, no host sync: CUDA-graph safe once the call's shape has run eagerly (the op makes
+its launch plan and scratch on a shape's first call).
 
 Two ops: `csa2_main_slots` turns one layer group's index selections into the int32 main-pool rows the decode
 takes (one launch per group of a step); `csa2_mixed_decode` runs the decode (and its merge). The window's SWA rows
 come from the step's `csa2_swa_slots` reads of every layer, converted to int32 once per step by the Target.
+
+Naming: in these ops "main" (`main_pool`, `main_slots`, `main_width`) is the compressed rows, the KV owner's GLOBAL
+pool. FlashInfer's planner and the native op call the SWA cache the main cache and the compressed cache the extra one
+(`mixed_plan` documents the mapping).
 """
 
 from __future__ import annotations
@@ -27,15 +31,12 @@ from typing import Optional
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (
-    csa2_unpack_rows,
-)
 
 from ... import native_ops
 from ...kernels.attention import mixed_plan as _cp
 from ...kernels.attention.mixed_slots import mixed_main_slots
+from .csa2_fa2_attention import HEAD_DIM, main_pool_rows, sink_attention_reference
 
-HEAD_DIM, SWA_ROW, MAIN_ROW, WINDOW = 512, 528, 288, 128
 # Decode counts whose decode body fires its PDL trigger on entry, so the merge and the O-A behind it launch while the
 # body runs. Launch timing only (every dependent waits for the whole body grid before it reads or writes global
 # memory). On only at the counts with a measured same-slot win (cold-L2 40-layer chain).
@@ -43,54 +44,52 @@ _BODY_TRIGGER_ENTRY_ROWS = frozenset((1, 2, 3, 4))
 
 
 @dataclass
-class MixedScratch:
-    """One decode shape's launch plan (`mixed_plan.plan`) and its scratch: the base-2 LSE and the fp32 split partials,
-    shared by every layer of a step (the calls run one after another on one stream; nothing outlives a call)."""
+class _MixedScratch:
+    """One decode shape's launch plan (`mixed_plan.plan`) and its scratch: the base-2 LSE and, when the call splits,
+    the fp32 split partials."""
 
     plan: _cp.MixedPlan
-    rows: int
-    swa_width: int
-    main_width: int
     lse: torch.Tensor
-    mid_out: torch.Tensor
-    mid_lse: torch.Tensor
+    mid_out: Optional[torch.Tensor]
+    mid_lse: Optional[torch.Tensor]
 
 
-def csa2_mixed_plan(rows: int, swa_width: int, main_width: int, device) -> MixedScratch:
-    """The plan and scratch of `rows` 16-head queries over `swa_width` window rows and `main_width` (0: none)
-    compressed rows each (a setup helper: host planning and allocation, eager)."""
-    device = torch.device(device)
+# The decode's plan and scratch, one set per GPU and decode shape (rows, window width, compressed width), made on the
+# shape's first call and kept here: a CUDA graph replays the addresses its capture saw, and the engine runs every
+# decode batch size eagerly before it captures graphs, so the set exists before any capture reads it. Every layer of a
+# step shares its shape's set (the calls run one after another on one stream). A set is never freed: the split merge
+# still reads the partials after the op returns (it runs under PDL), so memory freed at the return could be handed to
+# a later kernel and overwritten while it is being read.
+_SCRATCH: dict = {}
+
+
+def _scratch(device: torch.device, rows: int, swa_width: int, main_width: int) -> _MixedScratch:
     index = device.index if device.index is not None else torch.cuda.current_device()
-    plan = _cp.plan(rows, swa_width, main_width, _cp.num_sms(index))
-    splits = plan.num_splits  # the partials are passed only when the call splits
-    heads = _cp.HEADS
-    f32 = dict(dtype=torch.float32, device=device)
-    return MixedScratch(
-        plan,
-        rows,
-        swa_width,
-        main_width,
-        torch.empty((rows, heads), **f32),
-        torch.empty((rows, heads, splits, HEAD_DIM), **f32),
-        torch.empty((rows, heads, splits), **f32),
-    )
-
-
-def _main_rows_ref(topk, table, rid, visible, rows_per_page, capacity):
-    p = topk.long()
-    blk = torch.div(p.clamp_min(0), rows_per_page, rounding_mode="floor")
-    inside = (p >= 0) & (p < visible.long().unsqueeze(-1)) & (blk < table.shape[1])
-    page = table.long()[rid.long().unsqueeze(-1).expand_as(p), blk.clamp(0, table.shape[1] - 1)]
-    slot = page * rows_per_page + p.clamp_min(0) % rows_per_page
-    return torch.where(inside & (page >= 0) & (slot < capacity), slot, -1).int()
+    key = (index, rows, swa_width, main_width)
+    scratch = _SCRATCH.get(key)
+    if scratch is None:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "the mixed decode makes a shape's plan and scratch on its first (eager) call, before any CUDA graph capture"
+        )
+        plan = _cp.plan(rows, swa_width, main_width, _cp.num_sms(index))
+        splits, heads = plan.num_splits, _cp.HEADS
+        f32 = dict(dtype=torch.float32, device=device)
+        split = splits > 1
+        scratch = _SCRATCH[key] = _MixedScratch(
+            plan,
+            torch.empty((rows, heads), **f32),
+            torch.empty((rows, heads, splits, HEAD_DIM), **f32) if split else None,
+            torch.empty((rows, heads, splits), **f32) if split else None,
+        )
+    return scratch
 
 
 class Csa2MainSlots(OpWrapper):
     """int32 `[n, k]`: the selections `topk` int32 `[n, k]` (compressed positions, -1 none, contiguous) mapped through
     the KV owner's GLOBAL page table `table` (int32 `[requests, pages]`, `rows_per_page = 128 // ratio` rows a page)
-    into flat rows of its packed main pool of `capacity` rows: `table[rid, p // rpp] * rpp + p % rpp`, -1 for a -1
-    selection, at or past the query's `visible` compressed length, past the table, on an unmapped page or past the
-    pool (stock's `_map_global_slots`, plus the index prep's pool bound)."""
+    into flat rows of its packed compressed ("main") pool of `capacity` rows: `table[rid, p // rpp] * rpp + p % rpp`,
+    -1 for a -1 selection, at or past the query's `visible` compressed length, past the table, on an unmapped page or
+    past the pool (stock's `_map_global_slots`, plus the pool bound)."""
 
     ARCHS = frozenset({Arch.SM_120})
     CELLS = (
@@ -133,8 +132,9 @@ class Csa2MainSlots(OpWrapper):
         rows_per_page: int,
         capacity: int,
     ) -> torch.Tensor:
-        """The mapping in plain torch."""
-        return _main_rows_ref(topk, table, rid, visible, rows_per_page, capacity)
+        """The page-table mapping of the FA2 context op (`main_pool_rows`) with the pool bound."""
+        rows = main_pool_rows(topk, table, rid, visible, rows_per_page)
+        return torch.where(rows < capacity, rows, -1).int()
 
     def is_valid(
         self,
@@ -160,17 +160,19 @@ class Csa2MixedDecode(OpWrapper):
     compressed layer, its compressed rows.
 
     `q` bf16 `[n, 16, 512]` contiguous (RoPE applied), `sink` fp32 `[16]`, `swa_pool` the layer's packed SWA rows
-    (uint8 `[rows, 528]`, 16-byte aligned rows) with `swa_slots` int32 `[n, 128]` (contiguous, flat rows, -1 none);
+    (uint8 `[rows, 528]`, 16-byte aligned rows) with `swa_slots` int32 `[n, w]` (contiguous, flat rows, -1 none);
     on a compressed layer `main_pool` the owner's packed GLOBAL rows (`[rows, 288]`) with `main_slots` int32 `[n, k]`
-    (`csa2_main_slots`), else None. `plan` is `csa2_mixed_plan(n, 128, k or 0, ...)`. `merge_trigger_first`: the
-    next launch is a PDL kernel that reads the output only after its griddepcontrol.wait (`csa2_lowm_wo_a`), so the
-    split merge may trigger its dependents first (launch timing only). Returns bf16 `[n, 16, 512]`.
+    (`csa2_main_slots`), else None. The op picks the decode body and the split count from `(n, w, k)`
+    (`mixed_plan.plan`). `merge_trigger_first`: the caller's next launch is a PDL kernel that reads the output only
+    after its griddepcontrol.wait (`csa2_lowm_wo_a`), so the split merge may trigger its dependents first (launch
+    timing only). Returns bf16 `[n, 16, 512]`.
     """
 
     ARCHS = frozenset({Arch.SM_120})
     CELLS = (
         Cell(
-            why="tp4 decode c1, a window-only layer (0, 1): main-only body", spec=dict(n=1, main=0)
+            why="tp4 decode c1, a window-only layer (0, 1): the SWA-only body",
+            spec=dict(n=1, main=0),
         ),
         Cell(
             why="tp4 decode c1, a compressed layer: 512 selections (fold body, 10 splits)",
@@ -190,7 +192,8 @@ class Csa2MixedDecode(OpWrapper):
         ),
     )
     note = """
-    The kernel rounds the probabilities to bf16 for PV and accumulates in its own order with fp32 split partials;
+    The kernel rounds the probabilities to bf16 for PV and accumulates in its own order (with fp32 split partials
+    when the call splits);
     the dequantized rows are exact in bf16, so the agreement with the fp32 reference is bf16-level (the test states
     the band). A query that reads no row returns zero (the sink's value).
     """
@@ -204,11 +207,14 @@ class Csa2MixedDecode(OpWrapper):
         main_pool: Optional[torch.Tensor],
         main_slots: Optional[torch.Tensor],
         scale: float,
-        plan: MixedScratch,
         merge_trigger_first: bool = False,
     ) -> torch.Tensor:
         out = torch.empty_like(q)
-        split = plan.plan.num_splits > 1
+        n = q.shape[0]
+        if n == 0:
+            return out
+        main_width = 0 if main_slots is None else main_slots.shape[1]
+        scratch = _scratch(q.device, n, swa_slots.shape[1], main_width)
         native_ops.sparse_mla_mixed_decode(
             q,
             swa_pool,
@@ -217,14 +223,14 @@ class Csa2MixedDecode(OpWrapper):
             main_slots,
             sink,
             out,
-            plan.lse,
-            plan.mid_out if split else None,
-            plan.mid_lse if split else None,
-            plan.plan.decode_body,
-            plan.plan.chunks_per_block,
+            scratch.lse,
+            scratch.mid_out,
+            scratch.mid_lse,
+            scratch.plan.decode_body,
+            scratch.plan.chunks_per_block,
             float(scale),
             bool(merge_trigger_first),
-            q.shape[0] in _BODY_TRIGGER_ENTRY_ROWS,
+            n in _BODY_TRIGGER_ENTRY_ROWS,
         )
         return out
 
@@ -237,38 +243,11 @@ class Csa2MixedDecode(OpWrapper):
         main_pool: Optional[torch.Tensor],
         main_slots: Optional[torch.Tensor],
         scale: float,
-        plan: MixedScratch,
         merge_trigger_first: bool = False,
     ) -> torch.Tensor:
-        """fp32 softmax attention over the dequantized rows (`csa2_unpack_rows.reference`), the sink in the
-        denominator (a zero value), in blocks of 128 queries; `plan` and `merge_trigger_first` are ignored."""
-        n, heads, _ = q.shape
-        out = torch.zeros(n, heads, HEAD_DIM, dtype=torch.bfloat16, device=q.device)
-        s32 = sink.float()
-        for lo in range(0, n, 128):
-            hi = min(lo + 128, n)
-            r = swa_slots[lo:hi].long()
-            kv = csa2_unpack_rows.reference(swa_pool[r.clamp_min(0)], "swa", torch.float32)
-            valid = r >= 0
-            if main_slots is not None:
-                mr = main_slots[lo:hi].long()
-                kv = torch.cat(
-                    [
-                        kv,
-                        csa2_unpack_rows.reference(
-                            main_pool[mr.clamp_min(0)], "main", torch.float32
-                        ),
-                    ],
-                    1,
-                )
-                valid = torch.cat([valid, mr >= 0], 1)
-            s = torch.einsum("nhd,nkd->nhk", q[lo:hi].float(), kv) * scale
-            s = s.masked_fill(~valid[:, None, :], float("-inf"))
-            mx = torch.maximum(s.amax(-1, keepdim=True), s32[None, :, None])
-            p = (s - mx).exp()
-            den = p.sum(-1, keepdim=True) + (s32[None, :, None] - mx).exp()
-            out[lo:hi] = (torch.einsum("nhk,nkd->nhd", p, kv) / den).to(torch.bfloat16)
-        return out
+        """The FA2 context op's fp32 sink attention over the dequantized rows (`sink_attention_reference`);
+        `merge_trigger_first` is ignored."""
+        return sink_attention_reference(q, sink, swa_pool, swa_slots, main_pool, main_slots, scale)
 
     def is_valid(
         self,
@@ -279,24 +258,17 @@ class Csa2MixedDecode(OpWrapper):
         main_pool: Optional[torch.Tensor],
         main_slots: Optional[torch.Tensor],
         scale: float,
-        plan: MixedScratch,
         merge_trigger_first: bool = False,
     ) -> None:
         # The decode reads the rows the slots name without a bound check: a slot past its pool reads other memory.
-        assert int(swa_slots.max()) < swa_pool.shape[0], (
-            "every SWA slot is a row of the pool (or -1)"
-        )
-        if main_slots is not None:
+        if swa_slots.numel():
+            assert int(swa_slots.max()) < swa_pool.shape[0], (
+                "every SWA slot is a row of the pool (or -1)"
+            )
+        if main_slots is not None and main_slots.numel():
             assert main_pool is not None and int(main_slots.max()) < main_pool.shape[0], (
                 "every compressed slot is a row of the main pool (or -1)"
             )
-        else:
-            assert main_pool is None, "main rows without slots are silently ignored"
-        assert (plan.rows, plan.swa_width, plan.main_width) == (
-            q.shape[0],
-            swa_slots.shape[1],
-            0 if main_slots is None else main_slots.shape[1],
-        ), "the plan's geometry is the call's (the body and its splits follow it)"
 
 
 csa2_main_slots = Csa2MainSlots()

@@ -6,12 +6,10 @@ At decode M = 2..8 on SM120, cuBLAS runs a BF16 ``[M, K] x [N, K]^T`` with small
 one-warp-per-16-columns WMMA kernel that walks K serially (about 27-32 us at K = 5120 whatever N
 is), and at M = 1 as a dot + reduce pair (about 5.5 us). This Triton kernel streams the weight once
 with all M rows per program, accumulates in FP32 and rounds once to BF16: cuBLAS's math in another
-summation order. It serves the indexer's head-weight projection (N = 32, K = 5120); measured 2.1%
-of a c2 decode step.
+summation order. It serves the indexer's head-weight projection (N = 32, K = 5120).
 
-Ported from the DeepSeek-V4.1-Flash-1017 SM120 ModelCore's ``ops/small_n_gemv.py``. Triton compiles a
-kernel per specialization on its first launch: the engine's warmup runs every captured row count
-eagerly before its graph is captured.
+Triton compiles a kernel per specialization on its first launch: the engine's warmup runs every
+captured row count eagerly before its graph is captured.
 """
 
 from __future__ import annotations
@@ -56,25 +54,18 @@ def _small_n_gemv_kernel(
     tl.store(y_ptrs, out.to(y_ptr.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
 
 
-def default_config(m: int, n: int, k: int) -> tuple[int, int, int]:
-    """(BLOCK_N, BLOCK_K, num_warps) of an ``[m, k] x [n, k]^T`` GEMV, from a cold-L2 CUDA-graph
-    sweep on RTX PRO 6000 at N = 32 / K = 5120 and N = 128 / K = 512, M = 1..8."""
-    if k >= 4096:
-        if m == 1:
-            return 1, 256, 8
-        if k % 1024 == 0:
-            return 1, 1024, 4
-    if k % 512 == 0:
-        return 1, 512, 4
-    return 1, 256, 4
+def default_config(m: int) -> tuple[int, int, int]:
+    """(BLOCK_N, BLOCK_K, num_warps) of an ``[m, k] x [n, k]^T`` GEMV with K a multiple of 1024, from a cold-L2
+    CUDA-graph sweep on RTX PRO 6000 at N = 32 / K = 5120, M = 1..8."""
+    return (1, 256, 8) if m == 1 else (1, 1024, 4)
 
 
 def small_n_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ weight.T`` in ``x``'s dtype for ``x`` [M, K] (unit column stride) and a contiguous
-    ``weight`` [N, K]."""
+    """``x @ weight.T`` in ``x``'s dtype for ``x`` [M, K] (unit column stride, K a multiple of 1024: the
+    kernel does not mask K) and a contiguous ``weight`` [N, K]."""
     m, k = x.shape
     n = weight.shape[0]
-    block_n, block_k, warps = default_config(m, n, k)
+    block_n, block_k, warps = default_config(m)
     y = torch.empty((m, n), dtype=x.dtype, device=x.device)
     _small_n_gemv_kernel[(triton.cdiv(n, block_n),)](
         x,

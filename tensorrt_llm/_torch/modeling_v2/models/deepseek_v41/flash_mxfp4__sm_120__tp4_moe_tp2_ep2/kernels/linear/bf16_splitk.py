@@ -1,18 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Small-M (decode) BF16 linear: BF16 x [M, K] @ BF16 W [N, K]^T -> BF16 [M, N], 0 < M <= MAX_M (16), at the tuned
-(N, K) of TUNED_K (the indexer's head-weight projection). Ported from the earlier sm_120 code through the
-DeepSeek-V4.1-Flash-1017 SM120 ModelCore's ``ops/linear/linear_bf16_smallm.py``.
+(N, K) of TUNED_K (the indexer's head-weight projection).
 
 One Triton split-K GEMM (grid (N/BN, SPLIT, cdiv(M, BM)), tl.dot BF16 x BF16 with FP32 accumulation over each CTA's
 K slice, FP32 partials [S, M, N]); the split-K reduce sums the S partials in index order and rounds to BF16 once,
-folded into the GEMM launch (last split CTA of a tile, on a self-resetting counter row of the ModelCore's pool under
-this module's own tag; ``counters``) or as a second launch where no counter row is left. No float atomics.
-SPLIT and BK are fixed per (N, K) for every M, so each output row's FP32 chain is the same whatever the bucket.
+folded into the GEMM launch: the last split CTA of a tile (found on a self-resetting counter, ``counters``) sums
+them. No float atomics.
+SPLIT and BK are fixed per (N, K) for every M, so each output row's FP32 chain is the same whatever M is.
 
 Numerics: F.linear's math (FP32 accumulation, one BF16 rounding), summed in another order -> class 'reordered'.
-small_n_gemv.py serves M <= 8; this covers M 9..16 at this shape (engine graph replay: weights_proj M = 12
-4.01 vs cuBLAS 33.0 us, M = 16 4.31 vs 4.69).
+small_n_gemv.py serves M <= 8; this covers M 9..16 at this shape (graph replay: weights_proj M = 12 4.01 vs cuBLAS
+33.0 us, M = 16 4.31 vs 4.69).
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ import triton.language as tl
 from . import counters as _counters
 
 MAX_M = 16  # BM = 16 tiles only: at 16 < M <= 32 cuBLAS ties or wins
-_TAG = "lin_bf16"
 
 
 @triton.jit
@@ -85,26 +83,14 @@ def _lin_bf16_splitk_kernel(
                 tl.store(c_ptr + tile, 0)
 
 
-@triton.jit
-def _reduce_kernel(p_ptr, o_ptr, MN, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
-    """out = bf16(sum_{s=0..S-1} p[s]) in index order (fixed, scheduling-independent)."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = offs < MN
-    acc = tl.load(p_ptr + offs, mask=m, other=0.0)
-    for i in tl.static_range(1, SPLIT):
-        acc += tl.load(p_ptr + i * MN + offs, mask=m, other=0.0)
-    tl.store(o_ptr + offs, acc.to(tl.bfloat16), mask=m)
-
-
 # (N, K) -> (BK, SPLIT) fixed for every M; (N, K, BM) -> (BN, warps, stages). Only these shapes are served.
-# From the engine's sweep (graph replay of 8 real layers, L2 flushed).
+# From a graph-replay sweep of 8 layers with L2 flushed.
 TUNED_K: dict[tuple, tuple] = {
     (32, 5120): (256, 20),  # indexer weights_proj (all 32 index heads)
 }
 TUNED_T: dict[tuple, tuple] = {
     (32, 5120, 16): (16, 4, 3),
 }
-_RED_BLOCK = 512
 _CFG: dict[tuple, tuple] = {}
 
 
@@ -113,7 +99,7 @@ def served(m: int, n: int, k: int) -> bool:
 
 
 def pick(m: int, n: int, k: int) -> tuple:
-    """(bm, bn, bk, split, kps, warps, stages, grid, red) of a served call."""
+    """(bm, bn, bk, split, kps, warps, stages, grid) of a served call."""
     bm = 16
     bk, split = TUNED_K[(n, k)]
     bn, warps, stages = TUNED_T[(n, k, bm)]
@@ -123,8 +109,7 @@ def pick(m: int, n: int, k: int) -> tuple:
     kps = triton.cdiv(nk, split) * bk
     split = triton.cdiv(k, kps)
     grid = (n // bn, split, triton.cdiv(m, bm))
-    red = (triton.cdiv(m * n, _RED_BLOCK),)
-    return bm, bn, bk, split, kps, warps, stages, grid, red
+    return bm, bn, bk, split, kps, warps, stages, grid
 
 
 def linear_bf16_smallm(x2: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -135,19 +120,17 @@ def linear_bf16_smallm(x2: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     c = _CFG.get(key)
     if c is None:
         c = _CFG[key] = pick(m, n, k)
-    bm, bn, bk, split, kps, warps, stages, grid, red = c
+    bm, bn, bk, split, kps, warps, stages, grid = c
     out = torch.empty((m, n), device=x2.device, dtype=torch.bfloat16)
-    part = torch.empty((split, m, n), device=x2.device, dtype=torch.float32) if split > 1 else out
-    cnt = None
-    if split > 1 and grid[0] * grid[2] <= _counters._TILES:
-        cnt = _counters.counters(x2.device, grid[0] * grid[2], tag=_TAG)
-    folded = cnt is not None
+    folded = split > 1
+    part = torch.empty((split, m, n), device=x2.device, dtype=torch.float32) if folded else out
+    cnt = _counters.counters(x2.device, grid[0] * grid[2]) if folded else out
     _lin_bf16_splitk_kernel[grid](
         x2,
         w,
         part,
         out,
-        cnt if folded else out,
+        cnt,
         m,
         n,
         k,
@@ -162,6 +145,4 @@ def linear_bf16_smallm(x2: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         num_warps=warps,
         num_stages=stages,
     )
-    if split > 1 and not folded:
-        _reduce_kernel[red](part, out, m * n, SPLIT=split, BLOCK=_RED_BLOCK, num_warps=4)
     return out

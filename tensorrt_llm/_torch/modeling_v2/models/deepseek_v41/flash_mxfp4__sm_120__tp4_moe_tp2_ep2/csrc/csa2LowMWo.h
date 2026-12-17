@@ -30,12 +30,10 @@ TRTLLM_MV2_NAMESPACE_BEGIN
 namespace kernels
 {
 
-//! Whether `invokeCsa2LowMWoA` is built for (warps, clusterK, rowTiles) at M rows and supports the shape.
+//! Whether `invokeCsa2LowMWoA` is built for (warps, clusterK, rowTiles) at M rows and supports the shape. The launch
+//! checks the shared-memory request against the device limit.
 bool isCsa2LowMWoASupported(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, int32_t groups,
     int32_t rank, int32_t groupWidth, int32_t headDim, int32_t nopeDim);
-
-//! Dynamic shared memory one CTA of `invokeCsa2LowMWoA` requests.
-size_t csa2LowMWoASmemBytes(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, int32_t groupWidth);
 
 //! SM120 decode wo_a of the CSA2 (DeepSeek-V4.1-Flash) output projection in one launch:
 //!   out[m, g * rank + r] = sum_k q(m, g, k) * w[g * rank + r, k], q = the MXFP8 quantization (one UE8M0 scale per 32

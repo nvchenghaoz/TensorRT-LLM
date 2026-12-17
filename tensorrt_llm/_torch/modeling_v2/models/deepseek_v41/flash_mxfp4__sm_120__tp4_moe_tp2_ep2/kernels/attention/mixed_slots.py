@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The mixed decode's compressed-row slots: every query's index selections (compressed positions) mapped through the
-KV owner's GLOBAL page table into flat rows of its packed main pool, as int32 (``-1`` masks a slot).
+KV owner's GLOBAL page table into flat rows of its packed compressed pool (the op's "main" pool), as int32 (``-1``
+masks a slot: a selection past the query's visible rows, an unmapped page or a row outside the pool).
 
-The main half of the DeepSeek-V4.1-Flash-1017 SM120 ModelCore's ``index-prep kernel`` (``map_logical_slot``
-with the visibility applied, the out-of-pool rows masked): one program per query, one launch per layer group of a
-generation step (the layers sharing a KV owner and its selections read the same slots).
+One program per query, one launch per layer group of a generation step (the layers sharing a KV owner and its
+selections read the same slots).
 """
 
 from __future__ import annotations

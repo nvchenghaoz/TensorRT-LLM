@@ -4,24 +4,23 @@
 then FlashInfer's FA2 batch prefill over one-row pages, with the attention sink folded in from the returned LSE.
 (Generation steps read the packed pools in place with the mixed decode, `csa2_mixed_decode`.)
 
-This is the path the V1 code runs on SM120 (`CSA2FlashInfer` in `attention/backends/sparse/csa2/backend.py`, the
-compute backend `select_csa2_backend` picks for SM120): selected rows staged to BF16, FA2 prefill (`backend="fa2"`,
-a custom mask, split-KV disabled, the non-graph scheduler) over them, and the sink restored by
-`out * sigmoid(lse * ln 2 - sink)` (FA2's LSE is base 2; a sink adds `exp(sink)` to the softmax denominator and a
-zero value). Every query reads its own rows: the SWA window (`swa_rows`, flat rows of the layer's packed SWA pool,
--1 none) and, on a compressed layer, the index top-k selections (`topk`, compressed positions, -1 none) mapped
-through the owner's GLOBAL page table into its packed main pool (as stock's `_map_global_slots`: -1 at or past the
-row's visible length or on an unmapped page).
+This is the path the V1 code runs on SM120 (`CSA2FlashInfer` in `attention/backends/sparse/csa2/backend.py`, the compute
+backend `select_csa2_backend` picks for SM120): selected rows staged to BF16, FA2 prefill (`backend="fa2"`, a custom
+mask, split-KV disabled, the non-graph scheduler) over them, and the sink restored by `out * sigmoid(lse * ln 2 - sink)`
+(FA2's LSE is base 2; a sink adds `exp(sink)` to the softmax denominator and a zero value). Every query reads its own
+rows: the SWA window (`swa_rows`, flat rows of the layer's packed SWA pool, -1 none) and, on a compressed layer, the
+index top-k selections (`topk`, compressed positions, -1 none) mapped through the owner's GLOBAL page table into its
+packed compressed ("main") pool (as stock's `_map_global_slots`: -1 at or past the row's visible length or on an
+unmapped page).
 
 `csa2_fa2_context` (context chunks, eager): consecutive queries read largely the same rows (overlapping windows, one
-request's compressed prefix), so the bank is the step's distinct rows (`torch.unique`, a host sync) and the page
-indices point into it; a ~8k-row chunk then stages tens of MB instead of `n * 640` KB.
+request's compressed prefix), so the bank is the step's distinct rows (`torch.unique`, a host sync), each staged once,
+and the page indices point into it.
 
-`csa2_fa2_plan` (a setup helper, not an entry) builds the FlashInfer plan of one step geometry `(rows, heads,
-width, scale)` eagerly; the caller keeps it (a captured graph replays its buffers) and passes it to every call of
-that geometry. The FA2 plan's geometry is fixed (one query per batch entry, `width` one-row pages each); the op
-writes each call's page indices into the plan's index buffer and its validity into the plan's packed mask buffer,
-in place.
+`csa2_fa2_plan` (a setup helper, not an entry) builds the FlashInfer plan of one context geometry `(rows, heads, width,
+scale)` eagerly; the caller keeps it and passes it to every (eager) call of that geometry. The FA2 plan's geometry is
+fixed (one query per batch entry, `width` one-row pages each); the op writes each call's page indices into the plan's
+index buffer and its validity into the plan's packed mask buffer, in place.
 """
 
 from __future__ import annotations
@@ -65,8 +64,8 @@ def csa2_fa2_plan(
 ) -> Csa2Fa2Plan:
     """Plan FA2 for `rows` queries of `heads` heads over `width` one-row pages each (a setup helper: host planning,
     eager only). As stock's `CSA2FlashInfer.run_shared`: `backend="fa2"`, no CUDA-graph scheduler (FA2's graph-mode
-    scheduler pads CTAs that `disable_split_kv` leaves unmasked), split-KV disabled; the plan's buffers never resize,
-    so `run` replays under capture."""
+    scheduler pads CTAs that `disable_split_kv` leaves unmasked), split-KV disabled; every call of the geometry
+    rewrites the plan's index and mask buffers in place."""
     from flashinfer.prefill import BatchPrefillWithPagedKVCacheWrapper
 
     assert rows > 0 and width > 0 and width % 8 == 0, (
@@ -120,13 +119,18 @@ def _pack_mask(valid: torch.Tensor) -> torch.Tensor:
     return (bits << shifts).sum(-1).to(torch.uint8).flatten()
 
 
-def _main_rows(
-    topk: torch.Tensor, table: torch.Tensor, rid: torch.Tensor, visible: torch.Tensor, ratio: int
+def main_pool_rows(
+    topk: torch.Tensor,
+    table: torch.Tensor,
+    rid: torch.Tensor,
+    visible: torch.Tensor,
+    rows_per_page: int,
 ) -> torch.Tensor:
-    """Flat main-pool rows of the selections `topk [n, k]` (compressed positions): `table[rid, p // rpp] * rpp +
-    p % rpp` with `rpp = 128 // ratio`; -1 for a -1 selection, at or past the row's visible length, past the table or
-    on an unmapped page (stock's `_map_global_slots`)."""
-    rpp = WINDOW // ratio
+    """int64 flat main-pool rows of the selections `topk [n, k]` (compressed positions): `table[rid, p // rpp] * rpp +
+    p % rpp` with `rpp = rows_per_page` (`128 // ratio`); -1 for a -1 selection, at or past the row's visible length,
+    past the table or on an unmapped page (stock's `_map_global_slots`). The mixed decode's slot reference adds its pool
+    bound to it."""
+    rpp = rows_per_page
     p = topk.long()
     blk = torch.div(p, rpp, rounding_mode="floor")
     inside = (p >= 0) & (p < visible.long().unsqueeze(-1)) & (blk < table.shape[1])
@@ -147,36 +151,28 @@ def _attend(q, sink, bank, indices, valid, plan: Csa2Fa2Plan) -> torch.Tensor:
     return torch.where(valid.any(-1)[:, None, None], out, 0.0).to(torch.bfloat16)
 
 
-def _reference(
-    q, sink, swa_pool, swa_rows, main_pool, main_table, topk, visible, rid, ratio, scale
-):
-    """fp32 softmax attention over the dequantized rows, the sink in the denominator (a zero value), in row blocks."""
+def sink_attention_reference(
+    q, sink, swa_flat, swa_rows, main_flat, main_rows, scale
+) -> torch.Tensor:
+    """bf16 `[n, heads, 512]`: fp32 softmax attention of each query `q [n, heads, 512]` over its dequantized rows
+    (`csa2_unpack_rows.reference`), the sink in the denominator (a zero value), in blocks of 128 queries. A query reads
+    the rows `swa_rows [n, w]` of the packed SWA rows `swa_flat [rows, 528]` and, unless `main_rows` is None, the rows
+    `main_rows [n, k]` of the packed compressed rows `main_flat [rows, 288]`; -1 reads nothing. The reference of both
+    the FA2 context op and the mixed decode."""
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (
         csa2_unpack_rows,
     )
 
     n, heads, _ = q.shape
     out = torch.zeros(n, heads, HEAD_DIM, dtype=torch.bfloat16, device=q.device)
-    rows_main = None
-    if topk is not None:
-        rpp = WINDOW // ratio
-        p = topk.long()
-        blk = p // rpp
-        ok = (p >= 0) & (p < visible.long()[:, None]) & (blk < main_table.shape[1])
-        page = main_table.long()[
-            rid.long()[:, None].expand_as(p), blk.clamp(0, main_table.shape[1] - 1)
-        ]
-        rows_main = torch.where(ok & (page >= 0), page * rpp + p % rpp, -1)
-    swa_flat = swa_pool.reshape(-1, SWA_ROW)
-    main_flat = None if main_pool is None else main_pool.reshape(-1, MAIN_ROW)
     s32 = sink.float()
     for lo in range(0, n, 128):
         hi = min(lo + 128, n)
-        r = swa_rows[lo:hi]
+        r = swa_rows[lo:hi].long()
         kv = csa2_unpack_rows.reference(swa_flat[r.clamp_min(0)], "swa", torch.float32)
         valid = r >= 0
-        if rows_main is not None:
-            m = rows_main[lo:hi]
+        if main_rows is not None:
+            m = main_rows[lo:hi].long()
             kv = torch.cat(
                 [kv, csa2_unpack_rows.reference(main_flat[m.clamp_min(0)], "main", torch.float32)],
                 1,
@@ -299,7 +295,7 @@ class Csa2Fa2Context(OpWrapper):
         uniq, pages = torch.unique(rows, return_inverse=True)
         bank = gather_dequant_rows(swa_pool.view(-1, SWA_ROW), uniq, HEAD_DIM, "swa")
         if topk is not None:
-            main = _main_rows(topk, main_table, rid, visible, ratio)
+            main = main_pool_rows(topk, main_table, rid, visible, WINDOW // ratio)
             uniq_m, pages_m = torch.unique(main, return_inverse=True)
             bank_m = gather_dequant_rows(main_pool.view(-1, MAIN_ROW), uniq_m, HEAD_DIM, "main")
             pages = torch.cat([pages, pages_m + bank.shape[0]], 1)
@@ -324,8 +320,14 @@ class Csa2Fa2Context(OpWrapper):
     ) -> torch.Tensor:
         """fp32 softmax attention (sink in the denominator) over the dequantized rows of each query; `plan` is
         ignored."""
-        return _reference(
-            q, sink, swa_pool, swa_rows, main_pool, main_table, topk, visible, rid, ratio, scale
+        main_rows = (
+            None
+            if topk is None
+            else main_pool_rows(topk, main_table, rid, visible, WINDOW // ratio)
+        )
+        main_flat = None if main_pool is None else main_pool.reshape(-1, MAIN_ROW)
+        return sink_attention_reference(
+            q, sink, swa_pool.reshape(-1, SWA_ROW), swa_rows, main_flat, main_rows, scale
         )
 
     def is_valid(

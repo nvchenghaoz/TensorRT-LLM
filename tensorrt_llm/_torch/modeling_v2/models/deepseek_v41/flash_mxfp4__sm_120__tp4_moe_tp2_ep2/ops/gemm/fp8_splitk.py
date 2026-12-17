@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The attention's dense projections at 9..32 rows (and the grouped O-A at 9..128) on the Triton split-K FP8 GEMMs
+"""The attention's dense projections at 9..32 rows, the index-Q projection at 5..8 rows (behind the low-M q_norm + Q-B)
+and the grouped O-A at 9..128 rows, on the Triton split-K FP8 GEMMs
 (``kernels/linear/splitk.py``, ``wo_a_splitk.py``): the activation quantized per 1x32 block in the GEMM's prologue,
 the native block-scaled MMA over the checkpoint's E4M3 weight and its 32x32 UE8M0 block scales, a fixed-order split-K
 reduce (folded into the GEMM launch at <= 16 rows).
@@ -18,6 +19,9 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
+    csa2_q_norm,
+)
 
 from ...kernels.linear import splitk as _sk
 from ...kernels.linear import wo_a_splitk as _woa
@@ -31,18 +35,26 @@ def raw_block_scales(row_scales: torch.Tensor) -> torch.Tensor:
     return row_scales[::32].contiguous()
 
 
-def act_qdq(x: torch.Tensor) -> torch.Tensor:
-    """FP32 `[M, K]`: `x` quantized per 1x32 block with `act_quant`'s rule (amax clamped to 1e-4, scale
-    `2**ceil(log2(amax * fp32(1/448)))` from the exponent bits, clamp +-448, E4M3 round-to-nearest-even) and
-    dequantized, as the kernels quantize their activations (bit for bit)."""
+def act_quant_ref(x: torch.Tensor) -> tuple:
+    """`x` `[M, K]` quantized per 1x32 block with `act_quant`'s rule (amax clamped to 1e-4, scale
+    `2**ceil(log2(amax * fp32(1/448)))` from the exponent bits, clamp +-448, E4M3 round-to-nearest-even), as the
+    kernels quantize their activations (bit for bit): `(codes E4M3 [M, K], biased scale exponents int32 [M, K/32])`."""
     m, k = x.shape
     xf = x.float().reshape(m, k // 32, 32)
     amax = xf.abs().amax(-1).clamp_min(1e-4)
     bits = (amax * _INV_FP8_MAX).view(torch.int32)
     e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
     s = torch.exp2(e.float() - 127.0).unsqueeze(-1)
-    q = (xf / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return (q.float() * s).reshape(m, k)
+    codes = (xf / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return codes.reshape(m, k), e
+
+
+def act_qdq(x: torch.Tensor) -> torch.Tensor:
+    """FP32 `[M, K]`: `act_quant_ref(x)` dequantized."""
+    m, k = x.shape
+    codes, e = act_quant_ref(x)
+    s = torch.exp2(e.float() - 127.0).unsqueeze(-1)
+    return (codes.float().reshape(m, k // 32, 32) * s).reshape(m, k)
 
 
 def block_dequant(weight: torch.Tensor, scale32: torch.Tensor) -> torch.Tensor:
@@ -56,8 +68,12 @@ def _matmul(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return a @ w.t()
 
 
-def _assert_weight(weight: torch.Tensor, scale32: torch.Tensor) -> None:
+def _assert_weight(weight: torch.Tensor, scale32: torch.Tensor, k_in: int) -> None:
+    """`k_in`: the activation's K (columns of a row of x, or of one group of o)."""
     n, k = weight.shape
+    assert k == k_in, (
+        "the activation and the weight share K: the kernel takes K from the activation and walks the weight rows"
+    )
     assert weight.dtype == torch.float8_e4m3fn and weight.is_contiguous(), (
         "weight is a contiguous E4M3 [N, K]: the kernel reads it as dense rows"
     )
@@ -72,7 +88,7 @@ def _assert_weight(weight: torch.Tensor, scale32: torch.Tensor) -> None:
 
 
 class Fp8SplitkLinear(OpWrapper):
-    """`y = act_qdq(x) @ dequant(W).T`, bf16 `[M, N]`, M 9..32 (and any M <= 32 the Target sends).
+    """`y = act_qdq(x) @ dequant(W).T`, bf16 `[M, N]`, M 1..32 (the Target sends 9..32, and 5..8 for index-Q).
 
     `x` bf16 `[M, K]` contiguous; `weight` the checkpoint's E4M3 `[N, K]` (contiguous) with its raw 32x32 UE8M0 block
     scales `scale` uint8 `[N/32, K/32]`.
@@ -120,7 +136,7 @@ class Fp8SplitkLinear(OpWrapper):
             "x is a contiguous bf16 [M, K]: the kernel reads it with row stride K"
         )
         assert 0 < x.shape[0] <= _sk.MAX_M, "at most 32 rows (BM 16 / 32 tiles)"
-        _assert_weight(weight, scale)
+        _assert_weight(weight, scale, x.shape[1])
 
 
 class Fp8SplitkLinearRmsnorm(OpWrapper):
@@ -158,11 +174,9 @@ class Fp8SplitkLinearRmsnorm(OpWrapper):
         norm_weight: torch.Tensor,
         eps: float,
     ) -> torch.Tensor:
-        """The projection rounded to bf16, then an FP32 RMSNorm rounded to bf16."""
-        y = _matmul(act_qdq(x), block_dequant(weight, scale)).to(torch.bfloat16).float()
-        return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_weight.float()).to(
-            torch.bfloat16
-        )
+        """The projection rounded to bf16, then an FP32 RMSNorm rounded to bf16 (`csa2_q_norm.reference`)."""
+        y = _matmul(act_qdq(x), block_dequant(weight, scale)).to(torch.bfloat16)
+        return csa2_q_norm.reference(y, norm_weight, eps)
 
     def is_valid(
         self,
@@ -228,7 +242,7 @@ class Fp8SplitkWoA(OpWrapper):
         ), (
             "o is a contiguous bf16 [T, G, W]: the kernel reads group g at column g * W of a row of G * W"
         )
-        _assert_weight(weight, scale)
+        _assert_weight(weight, scale, o.shape[2])
         assert _woa.supported(o.shape[0], weight.shape[0], o.shape[2], groups), (
             "a grouped layout and row count the kernel tiles (tiles must not straddle groups)"
         )

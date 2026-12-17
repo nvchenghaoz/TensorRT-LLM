@@ -5,10 +5,8 @@ inverse RoPE, its MXFP8 quantization and the grouped E4M3 GEMM.
 
 The kernel stages its weight rows and their 1x32 scales before ``griddepcontrol.wait`` and triggers its dependents
 at its start, so the O-B launch behind it (``csa2_lowm_gemm``) stages its own weights meanwhile, and the mixed decode's
-split merge ahead of it may trigger it first. Per layer at the TP4 shapes on RTX PRO 6000 (O-A + O-B): 35.4 ->
-17.0 us, measured with the DeepSeek-V4.1-Flash-1017 checkpoint's 128x128-block O-A (this ModelCore reads the native
-release's block-32 weight as stored: the same kernel structure with per-row 1x32 weight scales and the MXFP8
-activation quantization of every other projection here).
+split merge ahead of it may trigger it first. The weight is read as the checkpoint stores it (E4M3 with per-row 1x32
+UE8M0 scales), and the activation is quantized to MXFP8 as for every other projection here.
 """
 
 from __future__ import annotations

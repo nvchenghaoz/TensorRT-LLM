@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MXFP8 activation quantization with DeepSeek's act_quant semantics (ported from the earlier sm_120 code's
-quant_kernels.py through the DeepSeek-V4.1-Flash-1017 SM120 ModelCore).
+"""MXFP8 activation quantization with DeepSeek's act_quant semantics.
 
   quant_act(x)            [M, K] BF16 -> (E4M3 [M, K], UE8M0 bytes [M, K/32])
   quant_act(x, swizzle)   same codes, scales written straight in the padded 128x4 interleaved layout of

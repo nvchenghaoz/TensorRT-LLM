@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Self-resetting int32 arrival counters for last-CTA-finishes kernels (CUDA-graph safe).
-
-Ported from the earlier sm_120 code, ``recipes/deepseek_v41/kernels/linear_fp8_smallm.py``
-(``_counters``, ``counters_all_zero``), through the DeepSeek-V4.1-Flash-1017 SM120 ModelCore. The folded
-split-K linears of this ModelCore (``splitk``, ``wo_a_splitk``, ``bf16_splitk`` under its own tag) take their
-counters from this module, so one device keeps one pool.
+"""Self-resetting int32 arrival counters of the folded split-K GEMMs (``splitk``, ``wo_a_splitk``, ``bf16_splitk``),
+CUDA-graph safe.
 
 Protocol (every user follows it):
   * a kernel gets ``n`` int32 counters that are 0 between calls;
@@ -15,72 +11,58 @@ Protocol (every user follows it):
     finishes, and stores 0 back. No CTA ever spins, so any launch order / residency completes;
   * so a region is 0 after every launch and at every graph replay: no memset node.
 
-Pool: one zeroed ``[_SLOTS, _TILES]`` int32 tensor per device, allocated and synchronized once by
-:func:`ensure_pool`, which the ModelCore calls at load.
-Rows are handed out per key ``(device, capturing, current stream, tag)``: calls on one stream are
-stream-ordered and share their row; two streams never share one; a captured graph bakes a row
-that no eager call uses. A tagged key gets ``_MAX_TILES // _TILES`` consecutive rows (one flat view).
-:func:`counters` returns None when no pool exists yet during a capture, the pool is full, or the
-request exceeds the region: the caller then takes its counter-free fallback.
+Pool: one zeroed ``[_SLOTS, ROW_COUNTERS]`` int32 tensor per GPU, made (and synchronized, so every stream sees the
+zeros) by the first :func:`counters` call on that GPU. That call is eager: the engine runs every decode batch size
+eagerly (its warmup) before it captures graphs, and the creation asserts that no capture is running.
+Rows are handed out per key ``(GPU, capturing, current stream)``: calls on one stream are stream-ordered and share
+their row (a folded kernel touches its counters only after its PDL wait, or launches without PDL); two streams never
+share one; a captured graph bakes a row that no eager call uses. A row is a view of the pool, so handing one out
+during a capture allocates nothing.
 
 Caveat: two graphs that share a capture stream share rows, which is safe only because graph
 replays on one stream never overlap (true for TensorRT-LLM's CUDA-graph runner).
 """
 
-from typing import Optional
-
 import torch
 
 _SLOTS = 256
-_TILES = 2048
-_MAX_TILES = 8 * _TILES
+ROW_COUNTERS = 2048  # counters in one row: the most tiles one folded launch may count
 
-_POOL: dict = {}  # device index -> [_SLOTS, _TILES] int32
-_ROWS: dict = {}  # key -> flat int32 view
-_USED: dict = {}  # device index -> rows handed out
+_POOL: dict = {}  # GPU index -> [_SLOTS, ROW_COUNTERS] int32
+_ROWS: dict = {}  # key -> row
+_USED: dict = {}  # GPU index -> rows handed out
 
 
-def _index(device) -> int:
+def _pool(idx: int) -> torch.Tensor:
+    """The GPU's pool, made on its first (eager) use."""
+    pool = _POOL.get(idx)
+    if pool is None:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "the split-K counters are made on their first (eager) call, before any CUDA graph capture"
+        )
+        pool = torch.zeros(
+            (_SLOTS, ROW_COUNTERS), device=torch.device("cuda", idx), dtype=torch.int32
+        )
+        torch.cuda.synchronize(idx)  # once per GPU: the zeros are visible to every stream
+        _POOL[idx] = pool
+    return pool
+
+
+def counters(device, n: int) -> torch.Tensor:
+    """``n`` (at most ROW_COUNTERS) zeroed int32 counters for the current stream: its row of the GPU's pool."""
+    assert n <= ROW_COUNTERS, f"a folded launch counts at most {ROW_COUNTERS} tiles, got {n}"
     device = torch.device(device)
-    return device.index if device.index is not None else torch.cuda.current_device()
-
-
-def ensure_pool(device) -> bool:
-    """Allocate (zeroed, synchronized) the device's pool if it does not exist. Eager only."""
-    idx = _index(device)
-    if idx in _POOL:
-        return True
-    if torch.cuda.is_current_stream_capturing():
-        return False
-    pool = torch.zeros((_SLOTS, _TILES), device=torch.device("cuda", idx), dtype=torch.int32)
-    torch.cuda.synchronize(idx)  # once per device: the zeros are visible to every stream
-    _POOL[idx] = pool
-    return True
-
-
-def counters(device, n: int = _TILES, tag: Optional[str] = None) -> Optional[torch.Tensor]:
-    """``>= n`` zeroed int32 counters for the current stream (and tag), or None (take the fallback)."""
-    idx = _index(device)
-    capturing = torch.cuda.is_current_stream_capturing()
-    key = (idx, capturing, torch.cuda.current_stream(idx).cuda_stream, tag)
-    if tag is not None and n > _MAX_TILES:
-        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (
+        idx,
+        torch.cuda.is_current_stream_capturing(),
+        torch.cuda.current_stream(idx).cuda_stream,
+    )
     row = _ROWS.get(key)
-    if row is not None:
-        return row if row.numel() >= n else None
-    if idx not in _POOL and not ensure_pool(idx):
-        return None
-    nrows = 1 if tag is None else _MAX_TILES // _TILES
-    used = _USED.get(idx, 0)
-    if used + nrows > _SLOTS:
-        return None
-    pool = _POOL[idx]
-    row = pool[used : used + nrows].reshape(-1) if tag is not None else pool[used]
-    _ROWS[key] = row
-    _USED[idx] = used + nrows
-    return row if row.numel() >= n else None
-
-
-def counters_all_zero() -> bool:
-    """Every counter of every pool is 0 (a check helper: synchronizes)."""
-    return all(int(p.abs().max()) == 0 for p in _POOL.values())
+    if row is None:
+        pool = _pool(idx)
+        used = _USED.get(idx, 0)
+        assert used < _SLOTS, f"more than {_SLOTS} streams took split-K counter rows on GPU {idx}"
+        row = _ROWS[key] = pool[used]
+        _USED[idx] = used + 1
+    return row

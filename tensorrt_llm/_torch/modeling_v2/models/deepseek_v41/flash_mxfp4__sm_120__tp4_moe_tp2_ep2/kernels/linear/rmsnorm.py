@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""RMSNorm in one Triton launch, optionally with the next GEMM's MXFP8 activation written from the same registers.
+"""RMSNorm with the next GEMM's MXFP8 activation written from the same registers, in one Triton launch, and the
+per-row RMSNorm (`_norm_row`) that splitk's reduce + norm epilogue shares.
 
-Ported from the earlier sm_120 code's kernels/stream.py (rmsnorm "triton", rmsnorm_fp8_swz) through the
-DeepSeek-V4.1-Flash-1017 SM120 ModelCore (its ``ops/linear/elementwise.py``, the RMSNorm half).
-
-rmsnorm (one program per row, FP32 math, enable_fp_fusion=False):
+The norm (one program per row, FP32 math, enable_fp_fusion=False):
   ss = sum(x*x) (tl.sum tree over the row; fixed by D alone, so a row's result does not depend on M),
   r = libdevice.rsqrt(ss * fp32(1/D) + fp32(eps)), y = bf16(w * (x * r)).
-rmsnorm_fp8_swz: the same launch also writes quant.quant_act(y, swizzle=True)'s codes / scales from y's registers
-  (bitwise rmsnorm then quant_act): the next GEMM's activation without a quantize launch.
+rmsnorm_fp8_swz: the norm's launch also writes quant.quant_act(y, swizzle=True)'s codes / scales from y's registers
+  (bitwise the norm then quant_act): the next GEMM's activation without a quantize launch.
 No host syncs; allocations from shapes only (CUDA-graph safe).
 """
 
@@ -19,11 +17,7 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from triton.language.extra import libdevice
-except ImportError:  # pragma: no cover - older layout
-    from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 from .quant import _INV_FP8_MAX, _pow2_ceil_exp
 
@@ -83,7 +77,7 @@ def _norm_row(
 
 
 @triton.jit
-def _rmsnorm_kernel(
+def _rmsnorm_fp8_swz_kernel(
     x_ptr,
     w_ptr,
     out_ptr,
@@ -92,43 +86,38 @@ def _rmsnorm_kernel(
     so,
     inv_d,
     eps,
+    q_ptr,
+    e_ptr,
+    M,
+    KBP,
     BLOCK: tl.constexpr,
-    q_ptr=None,
-    e_ptr=None,
-    M=0,
-    KBP=0,
-    SWZ: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     m = offs < D
-    if SWZ:
-        # grid = the scale layout's padded rows MP: rows >= M only write their zero scale entries
-        if row < M:
-            xf = tl.load(x_ptr + row * sx + offs, mask=m, other=0.0).to(tl.float32)
-            _norm_row(
-                xf,
-                w_ptr,
-                out_ptr + row * so,
-                offs,
-                m,
-                inv_d,
-                eps,
-                row,
-                q_ptr + row * D,
-                e_ptr,
-                D // 32,
-                True,
-                KBP,
-            )
-        else:
-            kb = tl.arange(0, BLOCK // 32)
-            tl.store(
-                e_ptr + _swz_scale_offs(row, kb, KBP), tl.zeros_like(kb).to(tl.uint8), mask=kb < KBP
-            )
-    else:
+    # grid = the scale layout's padded rows MP: rows >= M only write their zero scale entries
+    if row < M:
         xf = tl.load(x_ptr + row * sx + offs, mask=m, other=0.0).to(tl.float32)
-        _norm_row(xf, w_ptr, out_ptr + row * so, offs, m, inv_d, eps, row)
+        _norm_row(
+            xf,
+            w_ptr,
+            out_ptr + row * so,
+            offs,
+            m,
+            inv_d,
+            eps,
+            row,
+            q_ptr + row * D,
+            e_ptr,
+            D // 32,
+            True,
+            KBP,
+        )
+    else:
+        kb = tl.arange(0, BLOCK // 32)
+        tl.store(
+            e_ptr + _swz_scale_offs(row, kb, KBP), tl.zeros_like(kb).to(tl.uint8), mask=kb < KBP
+        )
 
 
 def _inv(d: int) -> float:
@@ -144,29 +133,6 @@ def _warps(block: int) -> int:
     return 4 if block <= 1024 else (8 if block <= 4096 else 16)
 
 
-def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """[M, D] BF16 (unit last stride, any row stride) -> rmsnorm(x) [M, D] BF16 contiguous."""
-    t, d = x.shape
-    out = torch.empty((t, d), dtype=x.dtype, device=x.device)
-    if t == 0:
-        return out
-    block = triton.next_power_of_2(d)
-    _rmsnorm_kernel[(t,)](
-        x,
-        weight,
-        out,
-        d,
-        x.stride(0),
-        d,
-        _inv(d),
-        _eps(eps),
-        BLOCK=block,
-        num_warps=_warps(block),
-        enable_fp_fusion=False,
-    )
-    return out
-
-
 def rmsnorm_fp8_swz(x: torch.Tensor, weight: torch.Tensor, eps: float):
     """rmsnorm(x) plus quant_act(y, swizzle=True) from the same registers -> (y BF16 [M, D], codes E4M3 [M, D],
     scales uint8 [MP * KBP] zero-padded), bitwise rmsnorm then quant_act. ``x`` BF16 [M, D] contiguous, D % 32 == 0,
@@ -178,7 +144,7 @@ def rmsnorm_fp8_swz(x: torch.Tensor, weight: torch.Tensor, eps: float):
     out = torch.empty(t, d, dtype=x.dtype, device=x.device)
     q = torch.empty(t, d, dtype=torch.float8_e4m3fn, device=x.device)
     e = torch.empty(mp * kbp, dtype=torch.uint8, device=x.device)
-    _rmsnorm_kernel[(mp,)](
+    _rmsnorm_fp8_swz_kernel[(mp,)](
         x,
         weight,
         out,
@@ -187,12 +153,11 @@ def rmsnorm_fp8_swz(x: torch.Tensor, weight: torch.Tensor, eps: float):
         d,
         _inv(d),
         _eps(eps),
+        q,
+        e,
+        t,
+        kbp,
         BLOCK=block,
-        q_ptr=q,
-        e_ptr=e,
-        M=t,
-        KBP=kbp,
-        SWZ=True,
         num_warps=_warps(block),
         enable_fp_fusion=False,
     )

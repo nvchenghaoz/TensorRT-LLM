@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Grouped wo_a with o's FP8 quantization in its prologue (ported from the earlier sm_120 code through the
-DeepSeek-V4.1-Flash-1017 SM120 ModelCore's ``ops/linear/wo_a_smallm.py``; the debug dumps and the mid-T fold, off
-there, are not here).
+"""Grouped wo_a with o's FP8 quantization in its prologue.
 
   o [T, G, Din] BF16 (the attention output AFTER the inverse RoPE), wo_a W [G*R, Din] E4M3 with RAW 32x32 UE8M0
   block scales [G*R/32, Din/32], block-diagonal over the G groups -> [T, G*R] BF16 CONTIGUOUS (wo_b's input as is).
@@ -11,7 +9,7 @@ T <= MAX_M (32): one Triton split-K GEMM over all G*R output rows in ONE launch:
 g = n0 // R and reads o[:, g, :] (row stride G*Din, column offset g*Din), K = Din; o is quantized per 1x32 block in
 the prologue. The split-K partials are summed in fixed index order: at BM = 16 (T <= 16) by the last CTA of each tile
 in the same launch (splitk's fold and counters); at BM = 32 by splitk._splitk_reduce_kernel.
-MAX_M < T < MID_MAX_T: quant.quant_act(o) once, then the same kernel on the native block-scaled MMA reading those
+MAX_M < T <= MID_MAX_T: quant.quant_act(o) once, then the same kernel on the native block-scaled MMA reading those
 codes (QIN), + the reduce launch at SPLIT > 1 (MID_TUNED).
 No float atomics: the result does not depend on CTA scheduling or concurrent streams.
 
@@ -32,7 +30,7 @@ from .quant import _INV_FP8_MAX, _pow2_ceil_exp, quant_act
 from .splitk import _pf_weights, _splitk_reduce_kernel, _wsub
 
 MAX_M = 32
-MID_MAX_T = 1024
+MID_MAX_T = 128  # the largest decode graph: above it the attention runs its O-A on mxfp8_linear
 
 
 @triton.jit
@@ -193,23 +191,21 @@ def _wo_a_splitk_kernel(
 
 
 # (N, K, BM) -> (BN, BK, SPLIT, warps, stages, MX): one TP4 rank's wo_a (G_local = 2, R = 1024, Din = 4096), from
-# the engine's graph-replay sweep with L2 flushed (MX mainloop): T = 1/8/16 8.37/8.66/9.05 us, T = 32 9.64 us.
+# a graph-replay sweep with L2 flushed (MX mainloop): T = 1/8/16 8.37/8.66/9.05 us, T = 32 9.64 us.
 # SPLIT stays 8 (SPLIT 4 doubles the FP32 chain and the error against an FP64 reference).
 TUNED: dict[tuple, tuple] = {
     (2048, 4096, 16): (32, 64, 8, 4, 4, 1),  # T <= 16: 512 CTAs, folded reduce (one launch)
     (2048, 4096, 32): (64, 64, 8, 4, 3, 1),  # 16 < T <= 32: GEMM + reduce
 }
-# ---- mid T (MAX_M < T < MID_MAX_T): o quantized once by quant_act, the GEMM reads the codes (QIN) through
+# ---- mid T (MAX_M < T <= MID_MAX_T): o quantized once by quant_act, the GEMM reads the codes (QIN) through
 # mx_kstep's k-loop, partials summed in index order by the reduce launch (the in-launch fold was slower at every
-# BM 64/128 config). Engine us/call vs a quantize -> dequant + cuBLAS bmm chain: T=33 11.05 vs 22.5 | 64 11.86 vs
-# 24.2 | 128 13.47 vs 27.1. Against an FP64 reference: SPLIT 8 at T <= 64, 4 at T <= 128, 2 at T <= 512.
+# BM 64/128 config). us/call vs a quantize -> dequant + cuBLAS bmm chain: T=33 11.05 vs 22.5 | 64 11.86 vs 24.2 |
+# 128 13.47 vs 27.1. Against an FP64 reference: SPLIT 8 at T <= 64, 4 at T <= 128.
 # (n, k) -> [(T_max, (BM, BN, BK, SPLIT, warps, stages))]
 MID_TUNED: dict[tuple, list] = {
     (2048, 4096): [
         (64, (64, 32, 128, 8, 4, 3)),
-        (128, (64, 64, 128, 4, 4, 3)),
-        (512, (64, 64, 128, 2, 4, 3)),
-        (MID_MAX_T - 1, (64, 64, 128, 1, 4, 3)),
+        (MID_MAX_T, (64, 64, 128, 4, 4, 3)),
     ],
 }
 _CFG: dict[tuple, tuple] = {}
@@ -218,7 +214,7 @@ _CFG: dict[tuple, tuple] = {}
 def supported(t: int, n: int, din: int, groups: int) -> bool:
     """The grouped layout and a tiling for T rows: an untuned (N, Din) takes splitk's default tile at T <= 32 only."""
     r = n // groups
-    if not (n % groups == 0 and r % 32 == 0 and din % 128 == 0 and 0 < t < MID_MAX_T):
+    if not (n % groups == 0 and r % 32 == 0 and din % 128 == 0 and 0 < t <= MID_MAX_T):
         return False
     return t <= MAX_M or ((n, din) in MID_TUNED and r % 128 == 0)
 
@@ -251,7 +247,7 @@ def pick(m: int, n: int, k: int, r: int, dev) -> tuple:
 
 
 def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) -> torch.Tensor:
-    """o [T, G, Din] BF16 contiguous (0 < T < MID_MAX_T), w [G*R, Din] E4M3, s [G*R/32, Din/32] raw UE8M0 ->
+    """o [T, G, Din] BF16 contiguous (0 < T <= MID_MAX_T), w [G*R, Din] E4M3, s [G*R/32, Din/32] raw UE8M0 ->
     [T, G*R] BF16 contiguous."""
     t, g, din = o.shape
     n = w.shape[0]
@@ -266,10 +262,8 @@ def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) 
     x, qs = o, out
     if qin:
         x, qs = quant_act(o.view(t, g * din))  # [T, G*Din] E4M3, [T, G*Din/32] uint8
-    cnt = None
-    if split > 1 and t <= MAX_M and bm <= _sk.FOLD_MAX_BM and grid[0] * grid[2] <= _counters._TILES:
-        cnt = _counters.counters(o.device)
-    folded = cnt is not None
+    folded = split > 1 and t <= MAX_M and bm <= _sk.FOLD_MAX_BM
+    cnt = _counters.counters(o.device, grid[0] * grid[2]) if folded else out
     _wo_a_splitk_kernel[grid](
         x,
         w,
@@ -277,7 +271,7 @@ def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) 
         part,
         out,
         qs,
-        cnt if folded else out,
+        cnt,
         t,
         n,
         din,

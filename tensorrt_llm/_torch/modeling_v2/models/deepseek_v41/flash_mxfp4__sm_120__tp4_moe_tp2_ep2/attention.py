@@ -13,11 +13,13 @@ Every step is graph-safe: shapes are static, positions are device data, page tab
 device tables (rewritten before each replay).
 
 The dense projections run one of four op sequences, chosen by the step's token count against the boundaries below
-(module constants): 1..8 rows the low-M chain (`csa2_lowm_gemm` Q-A || KV, then `csa2_lowm_qnorm_gemm` q_norm + Q-B
-[|| index-Q], `csa2_lowm_wo_a` + `csa2_lowm_gemm` O-A / O-B), 9..32 the Triton split-K GEMMs (`fp8_splitk_*`),
+(module constants): 1..8 rows the low-M chain (`csa2_lowm_gemm` Q-A || KV, then `csa2_lowm_qnorm_gemm` q_norm + Q-B,
+which on an index source of 1..`QB_INDEX_MAX_ROWS` (4) rows also projects index-Q in the same launch, while at 5..8 rows
+index-Q is a `fp8_splitk_linear`; `csa2_lowm_wo_a` + `csa2_lowm_gemm` O-A / O-B), 9..32 the Triton split-K GEMMs
+(`fp8_splitk_*`),
 33..128 one MXFP8 quantization and FlashInfer's MXFP8 runners at fixed tactics (`mxfp8_*`, with the split-K grouped
 O-A), above (and an empty step) the quantize + FlashInfer MXFP8 GEMM pair (`mxfp8_linear`). The index head weights:
-`bf16_small_n_gemv` at 1..8 rows, `bf16_splitk_linear` at 9..16, `F.linear` above. Attention: a generation step reads
+`bf16_small_n_linear`, which picks its kernel by row count. Attention: a generation step reads
 the packed pools in place with the mixed decode (`csa2_mixed_decode`); a context chunk stages its rows for FlashInfer's
 FA2 (`csa2_fa2_context`).
 """
@@ -54,12 +56,11 @@ from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._utils import maybe_pin_memory
 
 from ..swa_tables import swa_table_static
-from .kernels.linear import counters as _split_counters
 from .ops.attention.csa2_fa2_attention import csa2_fa2_context, csa2_fa2_plan, csa2_fa2_workspace
 from .ops.attention.csa2_indexer_sm120 import csa2_indexer_decode_plan, csa2_indexer_sm120
 from .ops.attention.csa2_lowm_wo_a import csa2_lowm_wo_a
-from .ops.attention.csa2_mixed_decode import csa2_main_slots, csa2_mixed_decode, csa2_mixed_plan
-from .ops.gemm.bf16_small import bf16_small_n_gemv, bf16_splitk_linear
+from .ops.attention.csa2_mixed_decode import csa2_main_slots, csa2_mixed_decode
+from .ops.gemm.bf16_small import bf16_small_n_linear
 from .ops.gemm.csa2_lowm_gemm import QB_INDEX_MAX_ROWS, csa2_lowm_gemm, csa2_lowm_qnorm_gemm
 from .ops.gemm.fp8_splitk import (
     fp8_splitk_linear,
@@ -68,7 +69,7 @@ from .ops.gemm.fp8_splitk import (
     raw_block_scales,
 )
 from .ops.gemm.mxfp8_arm import mxfp8_act_quant, mxfp8_arm_gemm, mxfp8_rmsnorm_quant
-from .ops.gemm.mxfp8_linear import mxfp8_linear, mxfp8_weight_scales
+from .ops.gemm.mxfp8_linear import mxfp8_linear, mxfp8_weight_scales, split_weight_scales
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
 SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
@@ -81,8 +82,7 @@ SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
 
 _WINDOW_ROWS = 128
 # Token-count boundaries of the projections' op sequences (see the module docstring), fixed for the ModelCore.
-_LOWM_MAX_ROWS = 8  # the low-M chain (and the index head weights' GEMV)
-_INDEX_SPLITK_MAX_ROWS = 16  # the index head weights' split-K GEMM
+_LOWM_MAX_ROWS = 8  # the low-M chain
 _SPLITK_MAX_ROWS = 32  # the split-K FP8 GEMMs
 _ARM_MAX_ROWS = 128  # the FlashInfer MXFP8 runners at fixed tactics (the largest decode graph)
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
@@ -436,16 +436,17 @@ def _chunk_visible(ctx: StepCtx, ratio: int) -> torch.Tensor:
     )
 
 
-# The attention plans (FlashInfer FA2, one per step geometry) and the generation steps' indexer plans live on the
-# engine's cache manager (`_SM120_PLANS` names the attribute), released with it as the owners' plans are. A uniform
-# generation step's plans (what the CUDA graphs capture) are kept at the addresses their graphs read, one per step
-# shape; a context chunk's or a mixed-length step's are among the `_EAGER_PLANS` latest, the least recently used out.
+# The context chunks' FA2 plans (one per step geometry) and the generation steps' indexer plans live on the engine's
+# cache manager (`_SM120_PLANS` names the attribute) with the FA2 workspace the FA2 plans share, released with it as
+# the owners' plans are. A uniform generation step's indexer plans (what the CUDA graphs capture) are kept at the
+# addresses their graphs read, one per step shape; a context chunk's FA2 plans and a mixed-length generation step's
+# indexer plans are among the `_EAGER_PLANS` latest, the least recently used out.
 _SM120_PLANS = "_modeling_v2_v41_sm120_plans"
 _EAGER_PLANS = 4
 
 
 def _kept_plan(ctx: StepCtx, key, make):
-    """The plan of `key` (built by `make(workspace)` on first use, an eager step), kept as above."""
+    """The plan of `key`, built by `make(workspace)` (the FA2 workspace) on first use, an eager step; kept as above."""
     kvm = getattr(ctx.kvm, "kvm", ctx.kvm)
     store = getattr(kvm, _SM120_PLANS, None)
     if store is None:
@@ -489,10 +490,10 @@ def _mixed_swa_slots(ctx: StepCtx, ratios) -> torch.Tensor:
     return slots
 
 
-def _mixed_main_slots(ctx: StepCtx, owner: int, ratio: int, main_flat, visible) -> torch.Tensor:
-    """Generation steps: the int32 main-pool rows of the step's current selections (`ctx.topk`) in `owner`'s GLOBAL
-    pool, once per layer group (the layers reading one owner's pool with the same selections; a new index source's
-    selections start a new group)."""
+def _mixed_main_slots(ctx: StepCtx, owner: int, ratio: int, capacity: int, visible) -> torch.Tensor:
+    """Generation steps: the int32 rows of the step's current selections (`ctx.topk`) in `owner`'s GLOBAL pool of
+    `capacity` rows (the compressed rows the mixed decode calls "main"), once per layer group (the layers reading one
+    owner's pool with the same selections; a new index source's selections start a new group)."""
     key = ("mixed_main", owner)
     hit = ctx.cache.get(key)
     if hit is None or hit[0] is not ctx.topk:
@@ -502,22 +503,10 @@ def _mixed_main_slots(ctx: StepCtx, owner: int, ratio: int, main_flat, visible) 
             ctx.rid,
             visible,
             _WINDOW_ROWS // ratio,
-            main_flat.shape[0],
+            capacity,
         )
         hit = ctx.cache[key] = (ctx.topk, slots)
     return hit[1]
-
-
-def _mixed_plan(ctx: StepCtx, rows: int, main_width: int):
-    """The mixed decode's plan and scratch of `rows` queries over 128 window rows and `main_width` compressed rows,
-    once per step and width (kept as the FA2 plans are)."""
-    key = ("mixed", ctx.pos.device.index, rows, _WINDOW_ROWS, main_width)
-    plan = ctx.cache.get(key)
-    if plan is None:
-        plan = ctx.cache[key] = _kept_plan(
-            ctx, key, lambda _: csa2_mixed_plan(rows, _WINDOW_ROWS, main_width, ctx.pos.device)
-        )
-    return plan
 
 
 def _table(ctx: StepCtx, layer: int, role: str) -> torch.Tensor:
@@ -596,8 +585,8 @@ class _Attention(nn.Module):
             buf(self.hd, self.dim // 32, dtype=torch.uint8),
         )
         self.w_qkv = None  # wq_a | wkv as one weight (and scale), built by `post_load`
-        # grouped o_a: the checkpoint's E4M3 with per-row 1x32 UE8M0 scales, as every other projection (one MXFP8 GEMM
-        # per group, `mxfp8_linear` over `[groups, o_rank, od]`)
+        # grouped o_a: the checkpoint's E4M3 [groups * o_rank, od] with per-row 1x32 UE8M0 scales, as every other
+        # projection; `_project_output` names the op of each token-count range
         od = self.n_heads * self.hd // self.o_groups
         self.wo_a, self.wo_a_s = (
             buf(self.gl * self.o_rank, od, dtype=fp8),
@@ -627,22 +616,18 @@ class _Attention(nn.Module):
 
     def post_load(self) -> None:
         """After the weights are loaded: the fused q_a | kv weight (and, on index sources, the fused Q-B | index Q-B),
-        the scales the quantized GEMMs read, the split-K GEMMs' counter pool, and (ratio-2 owners) the bf16 value |
-        gate weight of the compressor (no fp32 concat is kept)."""
-        self._prep_projections(self.wq_a.device)
-        _split_counters.ensure_pool(self.wq_a.device)
+        the scales the quantized GEMMs read, and (ratio-2 owners) the bf16 value | gate weight of the compressor (no
+        fp32 concat is kept)."""
+        self._prep_projections()
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
 
     # ---- helpers -----------------------------------------------------------------
-    def _prep_projections(self, dev):
+    def _prep_projections(self):
         """`post_load`: the fused q_a | kv weight and, on an index source, the fused Q-B | index Q-B (the low-M chain
         projects both from one launch; the parts stay views of it), the grouped view of o_a, the 128x4-swizzled
-        scales the MXFP8 GEMMs read (a part's are a slice of its fused weight's: every split falls on a 128-row tile)
-        and the raw 32x32 block scales the split-K GEMMs read (`raw_block_scales`)."""
-        assert self.q_rank % 128 == 0 and (self.hl * self.hd) % 128 == 0, (
-            "the fused weights split on 128-row scale tiles"
-        )
+        scales the MXFP8 GEMMs read (a part's are a slice of its fused weight's, `split_weight_scales`) and the raw
+        32x32 block scales the split-K GEMMs read (`raw_block_scales`)."""
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -650,11 +635,11 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w = self.wo_a.view(self.gl, self.o_rank, od)
         qkv_sw = mxfp8_weight_scales(self.w_qkv_s)
-        cut = self.q_rank * (-(-(self.dim // 32) // 4) * 4)  # swizzled bytes of the Q-A rows
+        q_a_sw, kv_sw = split_weight_scales(qkv_sw, self.q_rank, self.dim)
         self.sw = {
             "qkv": qkv_sw,
-            "q_a": qkv_sw[:cut],
-            "kv": qkv_sw[cut:],
+            "q_a": q_a_sw,
+            "kv": kv_sw,
             "o_a": mxfp8_weight_scales(self.wo_a_s.view(self.gl, self.o_rank, od // 32)),
             "o_b": mxfp8_weight_scales(self.wo_b_s),
         }
@@ -666,8 +651,8 @@ class _Attention(nn.Module):
             self.wq_b.data, self.i_wq_b.data = self.w_qb_i[:nq], self.w_qb_i[nq:]
             self.wq_b_s.data, self.i_wq_b_s.data = qb_i_s[:nq], qb_i_s[nq:]
             qb_i_sw = mxfp8_weight_scales(qb_i_s)
-            cut = nq * (-(-(self.q_rank // 32) // 4) * 4)  # swizzled bytes of the Q-B rows
-            self.sw.update({"q_b_i": qb_i_sw, "q_b": qb_i_sw[:cut], "i_q_b": qb_i_sw[cut:]})
+            q_b_sw, i_q_b_sw = split_weight_scales(qb_i_sw, nq, self.q_rank)
+            self.sw.update({"q_b_i": qb_i_sw, "q_b": q_b_sw, "i_q_b": i_q_b_sw})
         else:
             self.sw["q_b"] = mxfp8_weight_scales(self.wq_b_s)
         self.s32 = {
@@ -682,16 +667,8 @@ class _Attention(nn.Module):
 
     def _index_weights(self, x):
         # the engine's index weights: the bf16 projection, then `(proj * scale)` into fp32 in a second launch (the
-        # dense FP4 MQA logits read fp32 head weights, candidate consumers included). The projection by token count:
-        # the CUDA-core GEMV at 1..8 rows, the split-K tensor-core GEMM at 9..16 (cuBLAS's small-N kernels are slow
-        # there on SM120), `F.linear` (cuBLAS) above.
-        n = x.shape[0]
-        if 0 < n <= _LOWM_MAX_ROWS:
-            y = bf16_small_n_gemv(x, self.i_wproj)
-        elif _LOWM_MAX_ROWS < n <= _INDEX_SPLITK_MAX_ROWS:
-            y = bf16_splitk_linear(x, self.i_wproj)
-        else:
-            y = F.linear(x, self.i_wproj)
+        # dense FP4 MQA logits read fp32 head weights, candidate consumers included)
+        y = bf16_small_n_linear(x, self.i_wproj)
         return torch.mul(
             y,
             self.index_hd**-0.5 * self.index_heads**-0.5,
@@ -854,7 +831,7 @@ class _Attention(nn.Module):
             if indexed and n <= QB_INDEX_MAX_ROWS:
                 chain = (self.w_qb_i, self.sw["q_b_i"])
                 qkv = csa2_lowm_gemm(x, self.w_qkv, self.sw["qkv"], chain)
-                qr, q, index_q = csa2_lowm_qnorm_gemm(
+                _, q, index_q = csa2_lowm_qnorm_gemm(
                     qkv[:, : self.q_rank], self.q_norm, self.eps, *chain, self.hl * self.hd
                 )
                 return q, qkv[:, self.q_rank :], index_q
@@ -874,7 +851,7 @@ class _Attention(nn.Module):
             # the input quantized once for Q-A and KV; the q_norm's launch quantizes the latent for Q-B and index-Q
             xq, xs = mxfp8_act_quant(x)
             latent = mxfp8_arm_gemm(xq, xs, self.wq_a, self.sw["q_a"])
-            qr, qq, qs = mxfp8_rmsnorm_quant(latent, self.q_norm, self.eps)
+            _, qq, qs = mxfp8_rmsnorm_quant(latent, self.q_norm, self.eps)
             q = mxfp8_arm_gemm(qq, qs, self.wq_b, self.sw["q_b"])
             index_q = mxfp8_arm_gemm(qq, qs, self.i_wq_b, self.sw["i_q_b"]) if indexed else None
             kv = mxfp8_arm_gemm(xq, xs, self.wkv, self.sw["kv"])
@@ -913,8 +890,8 @@ class _Attention(nn.Module):
 
     def _forward_fused(self, x: torch.Tensor, ctx: StepCtx) -> torch.Tensor:
         """Same math as the checkpoint's reference; cache rows are quantized and published by one fused launch, ropes
-        run in place, attention and the indexer use the engine's and this ModelCore's kernels, the projections are
-        MXFP8 GEMMs (`_project_inputs`, `_project_output`)."""
+        run in place, attention and the indexer use the engine's and this ModelCore's kernels, the projections run the
+        op sequence of the step's token count (`_project_inputs`, `_project_output`)."""
         L, pos, n = self.layer, ctx.pos, x.shape[0]
         rope_q = csa2_stock_rope_table(ctx.rope[1 if self.ratio else 0])
         rope_c = csa2_stock_rope_table(ctx.rope[1]) if self.ratio else None
@@ -965,9 +942,8 @@ class _Attention(nn.Module):
         swa_pool = _pool(ctx, L, SWA).view(-1, 528)
         # a context chunk's rows are published in the pool first and read back through the window slots, as stock's
         # backend reads them
-        if (
-            ctx.paged
-        ):  # generation: attention reads the window straight from the pool (`_mixed_swa_slots`)
+        if ctx.paged:
+            # generation: attention reads the window straight from the pool (`_mixed_swa_slots`)
             _, writes, visible = _swa_plan(ctx, self.ratios)
             swa_slots = writes[L]
         else:
@@ -993,36 +969,35 @@ class _Attention(nn.Module):
             )
         packed_q = csa2_store_rows(swa, main, index, index_q)
 
-        main_flat = main_table = topk = None
+        main_flat = None
         if self.ratio:
             if self.is_index_source:
                 self._index_topk(ctx, x, packed_q, side_w)
-            o = self.owner
-            main_flat, main_table, topk = (
-                _pool(ctx, o, GLOBAL).view(-1, 288),
-                _table(ctx, o, GLOBAL),
-                ctx.topk,
-            )
+            main_flat = _pool(ctx, self.owner, GLOBAL).view(-1, 288)
         if ctx.paged:
             # the mixed decode: every query's window rows and mapped selections read in place from the packed pools
-            # (on-chip dequantization, fp32 split partials, the sink); at 1..8 rows its split merge may trigger the O-A
-            # first
+            # (on-chip dequantization, the sink; a call that splits its rows merges fp32 split partials)
             _note(self, ctx, "mixed-decode", "fused-rows")
             main_slots = (
-                _mixed_main_slots(ctx, self.owner, self.ratio, main_flat, visible[L])
+                _mixed_main_slots(ctx, self.owner, self.ratio, main_flat.shape[0], visible[L])
                 if self.ratio
                 else None
             )
-            plan = _mixed_plan(ctx, n, main_slots.shape[1] if self.ratio else 0)
+            # at 1..8 rows the next launch is `_project_output`'s `csa2_lowm_wo_a`, a PDL kernel that reads the
+            # attention output only after its wait, so the split merge may trigger it first
+            next_is_lowm_wo_a = 0 < n <= _LOWM_MAX_ROWS
             att = csa2_mixed_decode(
                 q, self.attn_sink, swa_pool, _mixed_swa_slots(ctx, self.ratios)[L], main_flat, main_slots,
-                self.scale, plan, 0 < n <= _LOWM_MAX_ROWS,
+                self.scale, merge_trigger_first=next_is_lowm_wo_a,
             )  # fmt: skip
         else:
             # SM120 (the V1 path's `CSA2FlashInfer`): every query's window rows and its selections mapped through the
             # owner's page table, dequantized to BF16, FlashInfer FA2 over the chunk's distinct rows with the sink
             _note(self, ctx, "fa2-context", "fused-rows")
-            main_vis = _chunk_visible(ctx, self.ratio) if self.ratio else None
+            main_table = topk = main_vis = None
+            if self.ratio:
+                main_table, topk = _table(ctx, self.owner, GLOBAL), ctx.topk
+                main_vis = _chunk_visible(ctx, self.ratio)
             plan = _fa2_plan(
                 ctx, n, self.hl, _WINDOW_ROWS + (topk.shape[1] if self.ratio else 0), self.scale
             )

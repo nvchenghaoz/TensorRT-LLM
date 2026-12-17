@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The attention's dense projections at 1..8 rows on this ModelCore's low-M MXFP8 GEMMs (``csrc/csa2LowMGemm.cu``).
 
-``csa2_lowm_gemm`` is the SM120 port of the MiniMax-M3 low-M MXFP8 GEMM. Each CTA bulk-copies its weight slice into
+``csa2_lowm_gemm``: each CTA bulk-copies its weight slice into
 shared memory before ``griddepcontrol.wait``, quantizes its activation K slice in the kernel (byte-equal to
 ``trtllm::mxfp8_quantize(x, True)``) and runs m16n8k32 E4M3 MMAs with a fixed-order warp and cluster (DSMEM) split-K
 reduction. At decode row counts it replaces ``mxfp8_quantize`` plus a FlashInfer MXFP8 GEMM (whose smallest tile is 128
@@ -15,7 +15,7 @@ its PDL dependents at its start (and, at 2..4 rows, L2-prefetches step B's weigh
 streams.
 
 Each op picks the kernel's (warps, cluster_k, row_tiles) from its table by (N, K) and the row count: the TP4 rank's
-shapes, from cold-L2 PDL CUDA-graph chains on RTX PRO 6000 (188 SMs) in the DeepSeek-V4.1-Flash-1017 SM120 ModelCore.
+shapes, tuned on cold-L2 PDL CUDA-graph chains on RTX PRO 6000 (188 SMs).
 """
 
 from __future__ import annotations
@@ -25,6 +25,9 @@ from typing import List, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
+    csa2_q_norm,
+)
 
 from ... import native_ops
 from .mxfp8_linear import mxfp8_linear
@@ -38,7 +41,7 @@ _CHAIN_A: dict = {(1792, 5120): {1: (4, 4, 2), 2: (8, 2, 2), **{m: (8, 4, 1) for
 # landed, 2 after A's PDL wait. At M=1 every B CTA is co-resident with A, so a prefetch only lengthens A; M >= 5 was
 # not measured. Per layer of the chain vs no prefetch: M=2 26.21 -> 25.48 us, M=4 27.49 -> 25.91 us.
 _CHAIN_PREFETCH: dict = {2: (1, 154), 3: (2, 102), 4: (2, 102)}
-# O-B [5120, 2048] after the low-M O-A (40-layer cold-L2 PDL graph chain sweep): with O-A, 35.4 -> 17.0 us per layer.
+# O-B [5120, 2048] after the low-M O-A (40-layer cold-L2 PDL graph chain sweep).
 _PLAIN: dict = {(5120, 2048): {m: ((4, 1, 1) if m <= 2 else (8, 1, 2)) for m in range(1, 9)}}
 # Fused q_norm + quantization + Q-B (or Q-B || index-Q), K = q_lora_rank = 1280. Per layer of a 40-layer chain (Q-A
 # + KV, then norm + quantize + GEMM -> the chain), us:
@@ -197,11 +200,9 @@ class Csa2LowMQnormGemm(OpWrapper):
         weight_scale: torch.Tensor,
         n_split: int = 0,
     ) -> List[torch.Tensor]:
-        """FP32 RMSNorm rounded to bf16, then `mxfp8_linear.reference` on it, split at `n_split`."""
-        xf = x.float()
-        qr = (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * norm_weight.float()).to(
-            torch.bfloat16
-        )
+        """FP32 RMSNorm rounded to bf16 (`csa2_q_norm.reference`), then `mxfp8_linear.reference` on it, split at
+        `n_split`."""
+        qr = csa2_q_norm.reference(x, norm_weight, eps)
         out = mxfp8_linear.reference(qr, weight, weight_scale)
         if n_split:
             return [qr, out[:, :n_split].contiguous(), out[:, n_split:].contiguous()]

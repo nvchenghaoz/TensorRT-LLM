@@ -87,7 +87,8 @@ void checkIndices(torch::Tensor const& t, char const* name, int64_t tokens, torc
 //! @param midOut fp32 [T, 16, S >= num_splits, 512] split partials; required when num_splits > 1.
 //! @param midLse fp32 [T, 16, S] split LSEs; required when num_splits > 1.
 //! @param decodeBody 0 = main-only `default`, 1 = dual `default`, 2 = dual `sa+pw+lq+el` (split calls only).
-//! @param chunksPerBlock 64-candidate chunks per CTA, in [1, 16]; num_splits = ceil(chunks / chunks_per_block).
+//! @param chunksPerBlock 64-candidate chunks per CTA, in [1, 16]; num_splits = ceil(chunks / chunks_per_block) must
+//!        be at most 16 (kMixedMaxSplits, what the fp32 merge combines).
 //! @param mergeTriggerFirst The merge triggers its dependents before waiting for the decode grid.
 //! @param bodyTriggerEntry The decode body triggers its dependents on entry.
 void sparseMlaMixedDecode(torch::Tensor const& q, torch::Tensor const& kvCache, torch::Tensor const& indices,
@@ -136,6 +137,9 @@ void sparseMlaMixedDecode(torch::Tensor const& q, torch::Tensor const& kvCache, 
     int64_t const topk = indices.size(1);
     int32_t const numSplits = k::sparseMlaMixedNumSplits(
         static_cast<int32_t>(topk), static_cast<int32_t>(extraTopk), static_cast<int32_t>(chunksPerBlock));
+    TORCH_CHECK(numSplits <= k::kMixedMaxSplits, "num_splits = ", numSplits, " (topk ", topk, ", extra_topk ",
+        extraTopk, ", chunks_per_block ", chunksPerBlock, ") exceeds the ", k::kMixedMaxSplits,
+        " splits the merge combines; raise chunks_per_block");
 
     float* midOutPtr = nullptr;
     float* midLsePtr = nullptr;

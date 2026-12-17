@@ -26,8 +26,8 @@
 //    values: cvt.rp of amax * rcp.approx(448), the values times the exact reciprocal of that scale, E4M3 satfinite);
 //  - m16n8k32 e4m3 MMAs, C zeroed per 32-k block, acc += d * (ws * xs) in FP32 (ws per weight row and 32-block, xs
 //    per token and 32-block), fixed-order warp + cluster (DSMEM) split-K reduction, BF16 out[m, g * rank + r].
-// Adapted from the 1x128-activation / 128x128-weight-block kernel of the DeepSeek-V4.1-Flash-1017 SM120 ModelCore:
-// the native release stores this weight with 32x32 UE8M0 blocks, read here as stored.
+// `wsc` is the loader's per-row 1x32 expansion [groups * rank, groupWidth / 32] of the checkpoint's 32x32 UE8M0
+// weight-scale blocks.
 
 #include "deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/csrc/csa2LowMWo.h"
 
@@ -127,9 +127,6 @@ template <int WARPS, int CLUSTER_K, int RT>
 __global__ void __launch_bounds__(WARPS * 32) csa2_lowm_wo_a_kernel(WoaParams const p, int red_aliased)
 {
 #if CSA2_LOW_M_WO_ENABLED
-    // Trigger the dependents right after the pre-wait weight staging: the wo_b kernel that follows only stages its
-    // own weights before its griddepcontrol.wait, so its staging overlaps this kernel.
-    constexpr bool kTriggerAtStart = true;
     constexpr int kThreads = WARPS * 32;
     constexpr int kRows = 16 * RT;
     constexpr int kTile = kRows * 8;
@@ -202,10 +199,10 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_lowm_wo_a_kernel(WoaParams co
             ws_s[t] = p.wsc[static_cast<int64_t>(row0 + r) * sk + kb_begin + c];
         }
     }
-    if constexpr (kTriggerAtStart)
-    {
-        asm volatile("griddepcontrol.launch_dependents;");
-    }
+    // Trigger the dependents right after the pre-wait weight staging: the O-B GEMM that follows
+    // (csa2_mxfp8_low_m_gemm) only stages its own weights before its griddepcontrol.wait, so its staging overlaps
+    // this kernel.
+    asm volatile("griddepcontrol.launch_dependents;");
     asm volatile("griddepcontrol.wait;" ::: "memory");
     // Inverse RoPE + MXFP8 quantization of this CTA's K slice for every token: one thread per 32-value block.
     for (int q = threadIdx.x; q < M * kc_blocks; q += kThreads)
@@ -498,17 +495,8 @@ bool isCsa2LowMWoASupported(int32_t warps, int32_t clusterK, int32_t rowTiles, i
         return false;
     }
     int const rope = headDim - nopeDim;
-    if (headDim <= 0 || headDim % 32 != 0 || nopeDim % 32 != 0 || rope <= 0 || rope % 32 != 0
-        || groupWidth % headDim != 0)
-    {
-        return false;
-    }
-    return csa2LowMWoASmemBytes(warps, clusterK, rowTiles, m, groupWidth) + 64 <= 101376;
-}
-
-size_t csa2LowMWoASmemBytes(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, int32_t groupWidth)
-{
-    return woaSmemBytes(warps, clusterK, rowTiles, m, groupWidth);
+    return headDim > 0 && headDim % 32 == 0 && nopeDim % 32 == 0 && rope > 0 && rope % 32 == 0
+        && groupWidth % headDim == 0;
 }
 
 void invokeCsa2LowMWoA(__nv_bfloat16 const* o, int32_t ldo, void const* positions, bool positions64,

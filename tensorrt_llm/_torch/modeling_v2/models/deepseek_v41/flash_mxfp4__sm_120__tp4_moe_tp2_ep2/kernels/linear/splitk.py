@@ -3,12 +3,6 @@
 """Small-M (decode) FP8 linear: BF16 x [M, K] @ E4M3 W [N, K]^T (RAW 32x32 UE8M0 block scales) -> BF16, and the same
 GEMM with its split-K reduce and an RMSNorm in one epilogue launch.
 
-Ported from the earlier sm_120 code's recipes/deepseek_v41/kernels/linear_fp8_smallm.py and kernels/linear_epi.py
-through the DeepSeek-V4.1-Flash-1017 SM120 ModelCore (``ops/linear/linear_fp8_smallm.py``,
-``linear_epi.py``, ``pdl.py``), with the engine's shipped switches as constants and only the attention's paths kept:
-the plain GEMM and the reduce + RMSNorm epilogue (the shared expert's SwiGLU / widen epilogues and the debug dumps are
-not here).
-
 One Triton split-K GEMM with the activation quantization fused into its prologue, then (split > 1) one fixed-order
 reduce of the FP32 partials: folded into the GEMM launch at BM = 16 (the last split CTA of a tile, found with one
 int32 atomic per CTA on a self-resetting counter, sums the partials in index order; see ``counters``), or as a second
@@ -22,10 +16,10 @@ Numerics (the reference's math, summed in another order):
   * MX mainloop (every TUNED row): tl.dot_scaled over the [BM, BN] tile per k-step on E4M3 codes and UE8M0 bytes (the
     32x32 weight scale broadcast to its rows); every product is exact, FP32 accumulation per CTA over its K slice,
     then the S partials summed in index order 0..S-1, one BF16 rounding;
-  * BF16 mainloop (untuned shapes): the weight's 32x32 block scale is folded into the activation
+  * BF16 mainloop (shapes not in TUNED: the index Q-B): the weight's 32x32 block scale is folded into the activation
     (A = code_x * 2^ex * 2^ew, exact in BF16; B = the raw E4M3 code, exact in BF16): the same exact products.
 
-PDL (the engine's rules): the GEMM launches with the programmatic attribute; every CTA first L2-prefetches the first
+PDL: the GEMM launches with the programmatic attribute; every CTA first L2-prefetches the first
 k-step of its weight tile (and its block-scale rows), then griddepcontrol.wait, then launch_dependents. Only weights
 are touched before the wait. Two shapes launch without the attribute (``NO_PDL``: measured slower with it).
 """
@@ -39,16 +33,16 @@ import triton.language as tl
 from . import counters as _counters
 from .mx_kstep import _mx_kstep, _mx_quant_tile, _mx_w_tile
 from .quant import _INV_FP8_MAX, _pow2_ceil_exp
-from .rmsnorm import _eps, _inv, _norm_row, _warps, rmsnorm
+from .rmsnorm import _eps, _inv, _norm_row, _warps
 
 MAX_M = 32  # BM 16 / 32 tiles
 
 # ---- PDL + pre-wait L2 weight prefetch ---------------------------------------------------------------------------
-# (N, K, BM) launched without the PDL attribute: at BM = 32 these lost with PDL (engine
-# experiments/czeo/pdl_prefetch_probe.py, TP4 rank, graph replay over 24 layer copies; wkv +8.5%, wo_b +3.8%).
+# (N, K, BM) launched without the PDL attribute: at BM = 32 these were slower with PDL (TP4 rank, graph replay over
+# 24 layer copies; wkv +8.5%, wo_b +3.8%).
 NO_PDL: frozenset = frozenset({(512, 5120, 32), (5120, 2048, 32)})
-# the PDL launch: wait, then trigger right after it (the engine's EARLY trigger); the first k-step of the CTA's weight
-# tile prefetched into L2 before the wait
+# the PDL launch: wait, then trigger right after it; the first k-step of the CTA's weight tile prefetched into L2
+# before the wait
 _PDL_KW = {"USE_PDL": True, "launch_pdl": True, "PDL_PF": True}
 
 
@@ -59,7 +53,7 @@ def pdl_kwargs(n: int, k: int, bm: int) -> dict:
 
 def wait_kwargs(n: int, k: int, bm: int) -> dict:
     """Kwargs of a successor of the GEMM at (N, K, BM) (its entry wait plus the attribute): only when that GEMM
-    itself launches with PDL (an edge whose primary never triggers early costs time: engine job 1068)."""
+    itself launches with PDL (a PDL edge whose primary never triggers early costs time)."""
     return {} if (n, k, bm) in NO_PDL else {"USE_PDL": True, "launch_pdl": True}
 
 
@@ -146,7 +140,7 @@ def _lin_fp8_splitk_kernel(
                 BK,
             )
         tl.extra.cuda.gdc_wait()  # every CTA, before any activation read or any write
-        tl.extra.cuda.gdc_launch_dependents()  # the engine's early trigger, right after the wait
+        tl.extra.cuda.gdc_launch_dependents()  # the trigger, right after the wait
     rm = pid_m * BM + tl.arange(0, BM)
     mmask = rm < M
     KB: tl.constexpr = BK // 32
@@ -280,9 +274,9 @@ def _reduce_norm_kernel(
     BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr = False,
 ):
-    """rmsnorm(bf16(sum_s p[s])) per row: the BF16 row is written to a scratch row and re-read with rmsnorm's load
-    expression, BLOCK and num_warps, so the FP32 row feeding _norm_row is laid out as rmsnorm's (bitwise the unfused
-    chain). It triggers the next GEMM (Q-B) at entry."""
+    """RMSNorm of bf16(sum_s p[s]) per row: the BF16 row is written to a scratch row and re-read with
+    _rmsnorm_fp8_swz_kernel's load expression, BLOCK and num_warps, so the FP32 row feeding _norm_row is laid out as
+    in that kernel (bitwise the unfused chain). It triggers the next GEMM (Q-B) at entry."""
     if USE_PDL:
         tl.extra.cuda.gdc_wait()  # first statement, every CTA
     tl.extra.cuda.gdc_launch_dependents()
@@ -299,11 +293,10 @@ def _reduce_norm_kernel(
     _norm_row(xf, w_ptr, out_ptr + row * so, offs, m, inv_d, eps, row)
 
 
-# (N, K, BM) -> (BN, BK, SPLIT, warps, stages, MX): one TP4 rank's attention projections, from the engine sweeps
-# experiments/czeo/linear_smallm_sweep.py (job 600, graph replay, weights streamed from DRAM) and idea 331
-# (linear_mx_dev.py, jobs 2151 / 2152: the MX mainloop wins at every shape and both BMs). Engine us/call
-# (M=8 | M=32), BF16 mainloop -> MX. wq_a / wkv: the two row views of wq_a || wkv; wq_b: this rank's heads; wo_b: this
-# rank's K columns. Other shapes (the replicated index Q-B, 4096 x 1280) take the BF16 mainloop at `pick`'s default.
+# (N, K, BM) -> (BN, BK, SPLIT, warps, stages, MX): one TP4 rank's attention projections, from graph-replay sweeps
+# with the weights streamed from DRAM (the MX mainloop wins at every shape and both BMs). us/call (M=8 | M=32), BF16
+# mainloop -> MX. wq_a / wkv: the two row views of wq_a || wkv; wq_b: this rank's heads; wo_b: this rank's K columns.
+# Other shapes (the replicated index Q-B, 4096 x 1280) take the BF16 mainloop at `config`'s untuned default.
 TUNED: dict[tuple, tuple] = {
     # BM=16 (M <= 16), from M=8
     (1280, 5120, 16): (32, 64, 8, 4, 4, 1),  # wq_a   7.77 -> 7.19
@@ -317,7 +310,7 @@ TUNED: dict[tuple, tuple] = {
     (5120, 2048, 32): (128, 64, 8, 4, 4, 1),  # 12.29 -> 11.46
 }
 _RED_BLOCK = 512
-# The fold (one launch) at BM = 16 only: it beats GEMM + reduce at every TP4 shape in graph replay (engine job 1281);
+# The fold (one launch) at BM = 16 only: it beats GEMM + reduce at every TP4 shape in graph replay;
 # at BM = 32 its last-CTA tail costs more than the reduce launch it removes.
 FOLD_MAX_BM = 16
 FOLD_RR = 16  # rows per chunk of the last CTA's reduce loop
@@ -340,7 +333,7 @@ def config(m: int, n: int, k: int, dev) -> tuple:
         return c
     bm = bm_of(m)
     cfg = TUNED.get((n, k, bm))
-    if cfg is None:  # untuned shape: the engine sweep's typical winner (BF16 mainloop)
+    if cfg is None:  # untuned shape: the sweep's typical winner (BF16 mainloop)
         bn = 32
         bk = 128 if (bm <= 16 and k % 128 == 0) else 64
         warps, stages, mx = 4, 3, 0
@@ -368,17 +361,15 @@ def _launch(x2, w, s, part, out, c, partials: bool) -> bool:
     bm, bn, bk, split, kps, warps, stages, grid, _, mx = c
     m, k = x2.shape
     n = w.shape[0]
-    cnt = None
-    if split > 1 and not partials and bm <= FOLD_MAX_BM and grid[0] * grid[2] <= _counters._TILES:
-        cnt = _counters.counters(x2.device)
-    fold = cnt is not None
+    fold = split > 1 and not partials and bm <= FOLD_MAX_BM
+    cnt = _counters.counters(x2.device, grid[0] * grid[2]) if fold else out
     _lin_fp8_splitk_kernel[grid](
         x2,
         w,
         s,
         part,
         out,
-        cnt if fold else out,
+        cnt,
         m,
         n,
         k,
@@ -424,14 +415,15 @@ def linear_fp8_smallm(x2: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> tor
 def linear_fp8_rmsnorm(
     x2: torch.Tensor, w: torch.Tensor, s: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> torch.Tensor:
-    """rmsnorm(linear_fp8_smallm(x2, w, s), weight, eps): the split-K reduce and the norm in one launch (split > 1),
-    bitwise the unfused chain."""
+    """rmsnorm(linear_fp8_smallm(x2, w, s), weight, eps): the split-K reduce and the norm in one launch, bitwise the
+    unfused chain. Only for a split call (Q-A [1280, 5120] splits 8 / 16 ways at BM 16 / 32)."""
     m, k = x2.shape
     d = w.shape[0]
     c = config(m, d, k, x2.device)
     bm, split = c[0], c[3]
-    if split == 1:
-        return rmsnorm(linear_fp8_smallm(x2, w, s), weight, eps)
+    assert split > 1, (
+        f"the reduce + norm epilogue needs split partials; [{d}, {k}] at {m} rows does not split"
+    )
     part = torch.empty((split, m, d), device=x2.device, dtype=torch.float32)
     _launch(x2, w, s, part, part, c, partials=True)
     out = torch.empty((m, d), dtype=torch.bfloat16, device=x2.device)

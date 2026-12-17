@@ -3,20 +3,23 @@
 #
 # Adapted from FlashInfer flashinfer/mla/_sparse_mla_sm120/ at d84335d8
 # (https://github.com/flashinfer-ai/flashinfer, Apache-2.0; Copyright (c) 2026 by FlashInfer team):
-# the split planner and the chunk count, trimmed to
+# the split planner and the chunk count, for
 # what this target runs: 16 query heads (one 16-head tile per CTA), SM120 discrete-memory cards
-# (no GB10 unified-memory branch, token-major grids), dense rows (no per-token lengths, so no ragged
-# cells), page size 1, the exact variant pinned by the caller (the manifest-driven dispatch tables
-# are dropped). The fp32-partials fold render choice is from TRT-LLM's CSA2 mixed decode. Taken from the
-# DeepSeek-V4.1-Flash-1017 SM120 ModelCore's ``its decode plan module``.
+# (token-major grids), dense rows (no per-token lengths), page size 1, and the decode body picked
+# here (`plan`).
 """Launch plan of the SM120 DeepSeek-V4.1 mixed-cache sparse-MLA decode (``native_ops``): host-side planning,
 fixed per decode shape.
 
 ``sparse_mla_mixed_decode`` (csrc/sparseMlaMixedOp.cpp) reads the CSA2 packed
 pools in place: the 528-byte FP8 SWA rows and, on the dual (Full / Reindex / Reuse) layers, the
-288-byte FP4 compressed rows. Every call writes fp32 split partials, merged by one fp32 merge launch.
-The plan here is FlashInfer's for the same call (``_resolve_plan`` with the variant pinned), so the
-split count, chunks per CTA and decode body match FlashInfer's launch at every token count.
+288-byte FP4 compressed rows. A split call writes fp32 partials, merged by one fp32 merge launch; an
+unsplit call writes the output directly. The split count and chunks per CTA are FlashInfer's for the
+same call; the decode body is this target's choice (`plan`).
+
+Naming: FlashInfer's planner and the native op call the SWA cache the "main" cache (its ``topk`` is the window rows)
+and the compressed cache the "extra" one. This module keeps those names only in ``plan_splits``'s FlashInfer
+signature; ``plan`` and the op (``csa2_mixed_decode``) take ``swa_width`` and ``main_width``, where "main" is the
+compressed rows.
 """
 
 from __future__ import annotations
@@ -27,35 +30,31 @@ from dataclasses import dataclass
 import torch
 
 HEADS = 16
-HEAD_DIM = 512
-CANDIDATES_PER_CHUNK = 64  # main and compressed chunks alike
+CANDIDATES_PER_CHUNK = 64  # SWA and compressed chunks alike
 MAX_CHUNKS_PER_BLOCK = 16
 MAX_SPLITS = 16
 
-# Decode bodies (the op's ``decode_body``).
-BODY_MAIN_DEFAULT = 0  # SWA cache only, exact variant `default`
+# Decode bodies (the op's ``decode_body``; the native op calls the SWA cache its main cache).
+BODY_SWA_DEFAULT = 0  # SWA cache only, exact variant `default`
 BODY_DUAL_DEFAULT = 1  # SWA + compressed cache, exact variant `default`
 BODY_DUAL_SA_PW_LQ_EL = 2  # SWA + compressed cache, exact variant `sa+pw+lq+el` (split calls only)
-_VARIANTS = {
-    BODY_MAIN_DEFAULT: "default",
-    BODY_DUAL_DEFAULT: "default",
-    BODY_DUAL_SA_PW_LQ_EL: "sa+pw+lq+el",
-}
 
-# (max count, body) buckets for dual calls: up to 16 tokens the `sa+pw+lq+el` fold render (faster
-# there), above it the plain `default` body. Both write the same fp32 partials (exact renders).
+# Dual calls of at most this many tokens that split take the `sa+pw+lq+el` fold body (faster there); the others the
+# `default` body. Both write the same fp32 partials (exact renders).
 _DUAL_FOLD_MAX_COUNT = 16
 
 
 def num_chunks(topk: int, extra_topk: int = 0) -> int:
-    """64-candidate chunks of one token (main chunks + compressed chunks): the bound on the splits."""
-    main = -(-int(topk) // CANDIDATES_PER_CHUNK) if topk else 0
-    extra = -(-int(extra_topk) // CANDIDATES_PER_CHUNK) if extra_topk else 0
-    return main + extra
+    """64-candidate chunks of one token (SWA chunks of ``topk`` rows + compressed chunks of ``extra_topk`` rows): the
+    bound on the splits."""
+    swa = -(-int(topk) // CANDIDATES_PER_CHUNK) if topk else 0
+    compressed = -(-int(extra_topk) // CANDIDATES_PER_CHUNK) if extra_topk else 0
+    return swa + compressed
 
 
 def plan_splits(num_tokens: int, topk: int, extra_topk: int, num_sms: int) -> tuple[int, int]:
-    """``(num_splits, chunks_per_block)`` of one 16-head decode call on a discrete-memory SM120 card.
+    """``(num_splits, chunks_per_block)`` of one 16-head decode call on a discrete-memory SM120 card, over ``topk``
+    SWA rows and ``extra_topk`` compressed rows per token.
 
     FlashInfer's split planner with ``num_heads=16``,
     ``head_tiles=1``, ``unified_memory=False``, ``ragged=False``: one chunk never splits; two
@@ -63,7 +62,9 @@ def plan_splits(num_tokens: int, topk: int, extra_topk: int, num_sms: int) -> tu
     chunks per CTA whose split grid stays within ~1.15 waves, a full >= 8-chunk grid in the
     smallest of 1 / 2 / 3 splits that fills its waves to 90 %, and the measured overrides (two
     splits for 6 and >= 16 chunks on a quarter-to-half-SM grid, four for 10 chunks on a
-    half-to-two-thirds-SM grid). ``chunks_per_block <= 16`` always holds.
+    half-to-two-thirds-SM grid). ``chunks_per_block <= 16`` always holds. FlashInfer's guards on its
+    ``max_splits`` argument are folded for ``MAX_SPLITS = 16``: at least two splits are always allowed, and
+    every override (at most 4 splits) fits.
     """
     num_sms = int(num_sms)
     if num_sms < 1:
@@ -79,9 +80,9 @@ def plan_splits(num_tokens: int, topk: int, extra_topk: int, num_sms: int) -> tu
         )
     base_ctas = int(num_tokens)  # 16 heads = one 16-head CTA per token
     splits = min_splits
-    if chunks == 2 and MAX_SPLITS > 1 and base_ctas * 10 <= num_sms:
+    if chunks == 2 and base_ctas * 10 <= num_sms:
         splits = 2
-    if chunks > 2 and MAX_SPLITS > 1:
+    if chunks > 2:
         grid_cap = num_sms * 23 // 20
         chosen = None
         for cpb in range(1, MAX_CHUNKS_PER_BLOCK + 1):
@@ -95,8 +96,6 @@ def plan_splits(num_tokens: int, topk: int, extra_topk: int, num_sms: int) -> tu
             splits = chosen
         elif base_ctas >= num_sms and chunks >= 8:
             for s in (1, 2, 3):
-                if max(splits, s) > MAX_SPLITS:
-                    break
                 full_waves = -(-base_ctas * s // num_sms)
                 if base_ctas * s * 10 >= 9 * num_sms * full_waves:
                     splits = max(splits, s)
@@ -104,10 +103,10 @@ def plan_splits(num_tokens: int, topk: int, extra_topk: int, num_sms: int) -> tu
         if (
             num_sms // 4 <= base_ctas <= num_sms // 2
             and (chunks == 6 or chunks >= 16)
-            and min_splits <= 2 <= MAX_SPLITS
+            and min_splits <= 2
         ):
             splits = 2
-        elif num_sms // 2 < base_ctas <= num_sms * 2 // 3 and chunks == 10 and MAX_SPLITS >= 4:
+        elif num_sms // 2 < base_ctas <= num_sms * 2 // 3 and chunks == 10:
             splits = 4
     cpb = -(-chunks // splits)
     splits = -(-chunks // cpb)
@@ -116,16 +115,16 @@ def plan_splits(num_tokens: int, topk: int, extra_topk: int, num_sms: int) -> tu
 
 @dataclass(frozen=True)
 class MixedPlan:
-    """One decode shape's launch: the decode body, its exact variant label and the split plan."""
+    """One decode shape's launch: the decode body and the split plan."""
 
     decode_body: int
-    variant: str
     num_splits: int
     chunks_per_block: int
 
 
 def plan(num_tokens: int, swa_width: int, main_width: int, num_sms: int) -> MixedPlan:
-    """The launch of one 16-head call: ``main_width == 0`` is a SWA-only layer (main-only body).
+    """The launch of one 16-head call over ``swa_width`` window rows and ``main_width`` compressed rows (the op's
+    "main" rows; FlashInfer's ``extra_topk``): ``main_width == 0`` is a window-only layer (the SWA-only body).
 
     Dual calls of at most 16 tokens take the `sa+pw+lq+el` fold render when they split (on any
     card with >= 140 SMs they always do); the fold is built only with fp32 partials, so an
@@ -133,12 +132,12 @@ def plan(num_tokens: int, swa_width: int, main_width: int, num_sms: int) -> Mixe
     """
     splits, cpb = plan_splits(num_tokens, swa_width, main_width, num_sms)
     if main_width <= 0:
-        body = BODY_MAIN_DEFAULT
+        body = BODY_SWA_DEFAULT
     elif num_tokens <= _DUAL_FOLD_MAX_COUNT and splits > 1:
         body = BODY_DUAL_SA_PW_LQ_EL
     else:
         body = BODY_DUAL_DEFAULT
-    return MixedPlan(body, _VARIANTS[body], splits, cpb)
+    return MixedPlan(body, splits, cpb)
 
 
 @functools.lru_cache(maxsize=None)
@@ -149,7 +148,7 @@ def num_sms(device_index: int) -> int:
 __all__ = [
     "BODY_DUAL_DEFAULT",
     "BODY_DUAL_SA_PW_LQ_EL",
-    "BODY_MAIN_DEFAULT",
+    "BODY_SWA_DEFAULT",
     "MixedPlan",
     "HEADS",
     "num_chunks",
