@@ -12,10 +12,11 @@ kernel over the rows of one or two sequences (the lockstep passes), bitwise equa
 Row t < n0 belongs to sequence 0 (pointers X0 / D0 / SH0 / SC0), the others to sequence 1 at local row
 t - n0; xo and y are single [n0 + n1, N] buffers (row-major), which the callers split.
 
-The sum of squares is reduced exactly as kernels/rms_norm.py's _block_rms_norm_kernel does (128 threads,
-4-wide vectors, a sequential fma per thread, the warp shuffle-down tree, the cross-warp halving tree), so
-y is bitwise the served block_rms_norm of v. The row stays in registers between the two passes (each
-thread holds its J <= 8 vectors), so every input is read once and xo is never read back.
+The sum of squares is reduced exactly as kernels/rms_norm.py's _block_rms_norm_kernel does (the running
+torch's F.rms_norm order, kernels/rms_norm.torch_order: T threads per row, 32 under torch 2.15's QuACK or
+128 under torch 2.14's vectorized_layer_norm; 4-wide vectors, a sequential fma per thread, row_tree), so y
+is bitwise the served block_rms_norm of v. The row stays in registers between the two passes (J <= 8 tiles
+of 128 vectors), so every input is read once and xo is never read back.
 
 Launch: through kernels/launch.py's FastKernel (the JIT's CompiledKernel, cached per specialization and
 launched directly); every int argument is excluded from value specialization (do_not_specialize), so
@@ -32,10 +33,11 @@ import triton.language as tl
 from torch import Tensor
 
 from . import ieee
+from .rms_norm import QUACK, VLN, row_threads, row_tree, torch_order  # noqa: F401
 
 from .launch import FastKernel
 
-_THREADS = 128
+_TILE = 128   # 4-vectors per register tile of a row (P)
 _INTS = ("n0", "sx0", "sx1", "sd0", "sd1", "ssh0", "ssh1", "ssc0", "ssc1", "sxo", "sy", "n_reg", "plane",
          "width", "lo_plane", "lo_width")
 
@@ -62,17 +64,73 @@ def _prologue(xrow, drow, shrow, scrow, idx, m, ADD: tl.constexpr, MOD: tl.const
 
 
 @triton.jit
-def _sq_acc(v, acc, xo, idx, N: tl.constexpr, T: tl.constexpr, STORE_X: tl.constexpr):
-    # store the prologue's value; thread t adds val * val of its 4-vector in order (fma, as torch)
+def _chain2(acc, u):
+    # u [T, 2]: acc += u0^2, then u1^2 (fma, as torch)
+    a, b = tl.split(u)
+    acc = tl.fma(a, a, acc)
+    return tl.fma(b, b, acc)
+
+
+@triton.jit
+def _chain4(acc, u):
+    # u [T, b0, b1] (element e = 2 b1 + b0): e = 0 .. 3 in order
+    lo, hi = tl.split(u)
+    return _chain2(_chain2(acc, lo), hi)
+
+
+@triton.jit
+def _chain8(acc, u):
+    lo, hi = tl.split(u)
+    return _chain4(_chain4(acc, lo), hi)
+
+
+@triton.jit
+def _chain16(acc, u):
+    lo, hi = tl.split(u)
+    return _chain8(_chain8(acc, lo), hi)
+
+
+@triton.jit
+def _chain32(acc, u):
+    lo, hi = tl.split(u)
+    return _chain16(_chain16(acc, lo), hi)
+
+
+@triton.jit
+def _chain64(acc, u):
+    lo, hi = tl.split(u)
+    return _chain32(_chain32(acc, lo), hi)
+
+
+@triton.jit
+def _sq_acc(v, acc, xo, idx, N: tl.constexpr, P: tl.constexpr, T: tl.constexpr, STORE_X: tl.constexpr):
+    # store the prologue's value; add the tile's val * val to the T threads' sums in order (fma, as torch).
+    # Thread t of the reduction holds vectors t, t + T, ..: of a tile's P vectors (q * T + t, q < P / T) it
+    # takes q = 0, 1, .. in turn, each vector's 4 elements in column order.
     if STORE_X:
         tl.store(xo + idx, v.to(tl.bfloat16), mask=idx < N)
-    a, b = tl.split(tl.reshape(v, [T, 2, 2]))   # a: columns 0, 2; b: columns 1, 3
-    c0, c2 = tl.split(a)
-    c1, c3 = tl.split(b)
-    acc = tl.fma(c0, c0, acc)
-    acc = tl.fma(c1, c1, acc)
-    acc = tl.fma(c2, c2, acc)
-    acc = tl.fma(c3, c3, acc)
+    if T == P:
+        a, b = tl.split(tl.reshape(v, [T, 2, 2]))   # a: columns 0, 2; b: columns 1, 3
+        c0, c2 = tl.split(a)
+        c1, c3 = tl.split(b)
+        acc = tl.fma(c0, c0, acc)
+        acc = tl.fma(c1, c1, acc)
+        acc = tl.fma(c2, c2, acc)
+        acc = tl.fma(c3, c3, acc)
+    else:
+        # [T, q, column]: element e = 4 q + column, then its bits as dims, lowest first (tl.split takes the last)
+        Q: tl.constexpr = P // T
+        u = tl.permute(tl.reshape(v, [Q, T, 4]), (1, 0, 2))
+        if Q == 4:
+            u = tl.permute(tl.reshape(u, [T, 2, 2, 2, 2]), (0, 4, 3, 2, 1))
+            acc = _chain16(acc, u)
+        elif Q == 8:
+            u = tl.permute(tl.reshape(u, [T, 2, 2, 2, 2, 2]), (0, 5, 4, 3, 2, 1))
+            acc = _chain32(acc, u)
+        else:
+            tl.static_assert(Q == 16, "8, 16, 32 or 128 threads per row")
+            u = tl.permute(tl.reshape(u, [T, 2, 2, 2, 2, 2, 2]), (0, 6, 5, 4, 3, 2, 1))
+            acc = _chain64(acc, u)
     return acc
 
 
@@ -89,7 +147,7 @@ def _normalize(v, rstd, s, W, yrow, idx, N: tl.constexpr):
 def _residual_norm_kernel(X0, X1, D0, D1, SH0, SH1, SC0, SC1, XO, W, S, Y,
                           n0, sx0, sx1, sd0, sd1, ssh0, ssh1, ssc0, ssc1, sxo, sy,
                           n_reg, plane, width, lo_plane, lo_width, eps,
-                          N: tl.constexpr, T: tl.constexpr, J: tl.constexpr, ADD: tl.constexpr,
+                          N: tl.constexpr, P: tl.constexpr, T: tl.constexpr, J: tl.constexpr, ADD: tl.constexpr,
                           MOD: tl.constexpr, STORE_X: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     second = row >= n0
@@ -109,59 +167,44 @@ def _residual_norm_kernel(X0, X1, D0, D1, SH0, SH1, SC0, SC1, XO, W, S, Y,
         src = tl.where(local < n_reg, 0, src)
         shrow = tl.where(second, SH1 + src * ssh1, SH0 + src * ssh0)
         scrow = tl.where(second, SC1 + src * ssc1, SC0 + src * ssc0)
-    t = tl.arange(0, T)
+    t = tl.arange(0, P)
     i4 = tl.arange(0, 4)
     acc = tl.zeros([T], dtype=tl.float32)
     xo = XO + row * sxo
-    # the row stays in registers: thread t holds vectors t, t + T, .. (J <= 8, unrolled by hand)
+    # the row stays in registers as J <= 8 tiles of P 4-vectors (tile j: vectors j * P .. j * P + P - 1),
+    # unrolled by hand; _sq_acc adds each tile to the T threads' sums in torch's order
     idx0 = 4 * t[:, None] + i4[None, :]
     v0 = _prologue(xrow, drow, shrow, scrow, idx0, idx0 < N, ADD, MOD)
-    acc = _sq_acc(v0, acc, xo, idx0, N, T, STORE_X)
+    acc = _sq_acc(v0, acc, xo, idx0, N, P, T, STORE_X)
     if J > 1:
-        idx1 = idx0 + 4 * T
+        idx1 = idx0 + 4 * P
         v1 = _prologue(xrow, drow, shrow, scrow, idx1, idx1 < N, ADD, MOD)
-        acc = _sq_acc(v1, acc, xo, idx1, N, T, STORE_X)
+        acc = _sq_acc(v1, acc, xo, idx1, N, P, T, STORE_X)
     if J > 2:
-        idx2 = idx0 + 8 * T
+        idx2 = idx0 + 8 * P
         v2 = _prologue(xrow, drow, shrow, scrow, idx2, idx2 < N, ADD, MOD)
-        acc = _sq_acc(v2, acc, xo, idx2, N, T, STORE_X)
+        acc = _sq_acc(v2, acc, xo, idx2, N, P, T, STORE_X)
     if J > 3:
-        idx3 = idx0 + 12 * T
+        idx3 = idx0 + 12 * P
         v3 = _prologue(xrow, drow, shrow, scrow, idx3, idx3 < N, ADD, MOD)
-        acc = _sq_acc(v3, acc, xo, idx3, N, T, STORE_X)
+        acc = _sq_acc(v3, acc, xo, idx3, N, P, T, STORE_X)
     if J > 4:
-        idx4 = idx0 + 16 * T
+        idx4 = idx0 + 16 * P
         v4 = _prologue(xrow, drow, shrow, scrow, idx4, idx4 < N, ADD, MOD)
-        acc = _sq_acc(v4, acc, xo, idx4, N, T, STORE_X)
+        acc = _sq_acc(v4, acc, xo, idx4, N, P, T, STORE_X)
     if J > 5:
-        idx5 = idx0 + 20 * T
+        idx5 = idx0 + 20 * P
         v5 = _prologue(xrow, drow, shrow, scrow, idx5, idx5 < N, ADD, MOD)
-        acc = _sq_acc(v5, acc, xo, idx5, N, T, STORE_X)
+        acc = _sq_acc(v5, acc, xo, idx5, N, P, T, STORE_X)
     if J > 6:
-        idx6 = idx0 + 24 * T
+        idx6 = idx0 + 24 * P
         v6 = _prologue(xrow, drow, shrow, scrow, idx6, idx6 < N, ADD, MOD)
-        acc = _sq_acc(v6, acc, xo, idx6, N, T, STORE_X)
+        acc = _sq_acc(v6, acc, xo, idx6, N, P, T, STORE_X)
     if J > 7:
-        idx7 = idx0 + 28 * T
+        idx7 = idx0 + 28 * P
         v7 = _prologue(xrow, drow, shrow, scrow, idx7, idx7 < N, ADD, MOD)
-        acc = _sq_acc(v7, acc, xo, idx7, N, T, STORE_X)
-    NW: tl.constexpr = T // 32
-    r = tl.reshape(acc, [NW, 32])
-    r = tl.sum(tl.reshape(r, [NW, 2, 16]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 8]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 4]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 2]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 1]), axis=1)
-    r = tl.reshape(r, [NW])
-    if NW >= 16:
-        r = tl.sum(tl.reshape(r, [2, 8]), axis=0)
-    if NW >= 8:
-        r = tl.sum(tl.reshape(r, [2, 4]), axis=0)
-    if NW >= 4:
-        r = tl.sum(tl.reshape(r, [2, 2]), axis=0)
-    if NW >= 2:
-        r = tl.sum(tl.reshape(r, [2, 1]), axis=0)
-    total = tl.sum(r, axis=0)
+        acc = _sq_acc(v7, acc, xo, idx7, N, P, T, STORE_X)
+    total = row_tree(acc, T)
     sigma2 = ieee.div_rn(total, N * 1.0)
     rstd = ieee.rsqrt(ieee.add_rn(sigma2, eps))
     s = tl.load(S).to(tl.bfloat16).to(tl.float32)
@@ -192,8 +235,15 @@ def rows_ok(t: Tensor, n: int) -> bool:
             and (t.dim() == 2 or (t.dim() == 3 and t.shape[0] == 1)))
 
 
+def threads(n: int) -> int | None:
+    """The reduction's threads per row at width n under the running torch (kernels/rms_norm.torch_order),
+    where this kernel follows it (128, 32, 16 or 8); None otherwise."""
+    t = row_threads(n, torch_order())
+    return t if t in (_TILE, 32, 16, 8) else None
+
+
 def supported(n: int) -> bool:
-    return n % (4 * 32) == 0 and n <= 4 * _THREADS * 8
+    return n % (4 * 32) == 0 and n <= 4 * _TILE * 8 and threads(n) is not None
 
 
 def residual_norm(xs: list[Tensor], weight: Tensor, s: Tensor, eps: float = 1e-6, *,
@@ -224,5 +274,5 @@ def residual_norm(xs: list[Tensor], weight: Tensor, s: Tensor, eps: float = 1e-6
              n0, x0.stride(-2), x1.stride(-2), d0.stride(-2), d1.stride(-2), sh0.stride(-2), sh1.stride(-2),
              sc0.stride(-2), sc1.stride(-2), n, n, n_reg, grid_hw[0] * grid_hw[1], grid_hw[1],
              lo_hw[0] * lo_hw[1], lo_hw[1], float(eps)),
-            (n, _THREADS, -(-n // (4 * _THREADS)), add, mod, store_x, patch[0], patch[1]))
+            (n, _TILE, threads(n), -(-n // (4 * _TILE)), add, mod, store_x, patch[0], patch[1]))
     return (xo if store_x else None), y

@@ -1,5 +1,6 @@
 """CUDA row kernels (csrc/row_norm.cu): register-resident block_rms_norm and residual_norm at
-N = 3072, vectorized silu_mul / silu_mul2. Bitwise equal to main's Triton kernels (kernels/rms_norm.py,
+N = 3072 in the running torch's F.rms_norm order (kernels/rms_norm.torch_order: 32 threads per row under torch
+2.15, 128 under 2.14), vectorized silu_mul / silu_mul2. Bitwise equal to main's Triton kernels (kernels/rms_norm.py,
 kernels/residual_norm.py, ops/silu_mul.py, kernels/swiglu.py) and to the reference ops; every call returns
 None where the CUDA kernel does not cover the inputs, and the caller takes main's kernel.
 
@@ -39,7 +40,22 @@ SILU_MAX_BLOCKS = 0         # unused (one row per grid y, its 8-column vectors o
 BRN_MAX_ROWS = 6000
 
 
-def _brn_rpb(rows: int) -> int:
+# Rows per CTA at 32 threads per row (torch 2.15's QuACK order: one warp per row, 128-thread CTAs).
+WARP_ROWS_PER_BLOCK = 4
+
+
+def _threads() -> int | None:
+    """Threads per row of the running torch's F.rms_norm order at N = 3072 (kernels/rms_norm.torch_order) where
+    the CUDA kernels follow it (32 or 128); None otherwise (the callers take main's kernels)."""
+    from .rms_norm import row_threads, torch_order
+
+    t = row_threads(N_COLS, torch_order())
+    return t if t in (32, 128) else None
+
+
+def _brn_rpb(rows: int, threads: int = 128) -> int:
+    if threads == 32:
+        return WARP_ROWS_PER_BLOCK
     if ROWS_PER_BLOCK is not None:
         return int(ROWS_PER_BLOCK)
     return 1 if rows < 3000 else 2
@@ -94,12 +110,14 @@ def block_rms_norm(x: Tensor, weight: Tensor, s: Tensor | None, eps: float = 1e-
     if s is not None and (s.dtype != torch.bfloat16 or s.dim() != 0 or s.device != x.device):
         return None
     rows, sx = rv
-    if rows >= BRN_MAX_ROWS:
+    threads = _threads()
+    if rows >= BRN_MAX_ROWS or threads is None:
         return None
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if rows:
         ext().block_rms_norm(x.data_ptr(), weight.data_ptr(), s.data_ptr() if s is not None else 0,
-                             out.data_ptr(), rows, sx, N_COLS, float(eps), s is not None, _brn_rpb(rows))
+                             out.data_ptr(), rows, sx, N_COLS, float(eps), s is not None,
+                             _brn_rpb(rows, threads), threads)
     return out
 
 
@@ -120,7 +138,8 @@ def residual_norm(xs: list[Tensor], weight: Tensor, s: Tensor, eps: float = 1e-6
     if not ENABLED[0]:
         return None
     x0 = xs[0]
-    if x0.shape[-1] != N_COLS or weight.data_ptr() % 8:
+    threads = _threads()
+    if x0.shape[-1] != N_COLS or weight.data_ptr() % 8 or threads is None:
         return None
     seqs = list(xs) + list(ds or ()) + list(shifts or ()) + list(scales or ())
     if not all(_seq_ok(t) for t in seqs):
@@ -142,7 +161,8 @@ def residual_norm(xs: list[Tensor], weight: Tensor, s: Tensor, eps: float = 1e-6
             [n0, x0.stride(-2), x1.stride(-2), d0.stride(-2), d1.stride(-2), sh0.stride(-2), sh1.stride(-2),
              sc0.stride(-2), sc1.stride(-2), N_COLS, N_COLS, rows, n_reg, grid_hw[0] * grid_hw[1], grid_hw[1],
              lo_hw[0] * lo_hw[1], lo_hw[1], patch[0], patch[1]],
-            float(eps), add, mod, store_x, RES_MOD_ROWS_PER_BLOCK if mod else RES_ROWS_PER_BLOCK)
+            float(eps), add, mod, store_x,
+            WARP_ROWS_PER_BLOCK if threads == 32 else RES_MOD_ROWS_PER_BLOCK if mod else RES_ROWS_PER_BLOCK, threads)
     return (xo if store_x else None), y
 
 

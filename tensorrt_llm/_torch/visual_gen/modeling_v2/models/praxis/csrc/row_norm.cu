@@ -2,11 +2,13 @@
 // (kernels/rms_norm.py _block_rms_norm_kernel, kernels/residual_norm.py _residual_norm_kernel,
 // ops/silu_mul.py, kernels/swiglu.py silu_mul2) and to the reference ops.
 //
-// block_rms_norm / residual_norm (N = 128 * 4 * J columns, J = 6 at N = 3072): 128 threads per row, thread t
-// holds the 4-vectors t, t + 128, .. of its row in registers (J x uint2), so the row is read once. The sum of
-// squares is reduced in torch's vectorized_layer_norm order (main's Triton kernel): per thread a sequential
-// fma over its vectors' elements in column order, the warp shuffle-down tree (offsets 16 .. 1), then the
-// cross-warp halving tree ((w0 + w2) + (w1 + w3)); sigma2 = sum / N (div.rn), rstd = rsqrt.approx.f32
+// block_rms_norm / residual_norm (N = TT * 4 * J columns = 3072): TT threads per row, thread t holds the
+// 4-vectors t, t + TT, .. of its row in registers (J x uint2), so the row is read once. The sum of squares is
+// reduced in the running torch's F.rms_norm order (kernels/rms_norm.torch_order, main's Triton kernels): per
+// thread a sequential fma over its vectors' elements in column order, then the warp shuffle-down tree
+// (offsets 16 .. 1); TT = 32 (torch 2.15's QuACK RMSNorm: one warp per row, J = 24) ends there, TT = 128
+// (torch 2.14's vectorized_layer_norm, J = 6) adds the cross-warp halving tree ((w0 + w2) + (w1 + w3)).
+// sigma2 = sum / N (div.rn), rstd = rsqrt.approx.f32
 // (sigma2 + eps) (the instruction torch's rsqrtf compiles to), y = bf16(w * (rstd * v)) with w = 1 + weight,
 // then bf16(y * s). Every fp32 op is an explicit IEEE intrinsic (__fadd_rn / __fmul_rn / __fmaf_rn /
 // __fdiv_rn: round to nearest, no FMA contraction, no flush to zero); built without -use_fast_math.
@@ -47,21 +49,27 @@ __device__ __forceinline__ void unpack4(uint2 u, float* f) {
   f[0] = bf_lo(u.x); f[1] = bf_hi(u.x); f[2] = bf_lo(u.y); f[3] = bf_hi(u.y);
 }
 
-constexpr int T = 128;   // threads per row (torch's block)
+constexpr int N_COLS = 3072;
 
-// rstd of a row from each thread's partial sum: warp tree, then the cross-warp halving tree
-template <int RPB>
+// rstd of a row from each thread's partial sum: the warp tree; at TT = 128 then the cross-warp halving tree
+template <int TT, int RPB>
 __device__ __forceinline__ float row_rstd(float acc, float (*red)[4], int grp, int t, float n, float eps) {
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, off));
-  if ((t & 31) == 0) red[grp][t >> 5] = acc;
-  __syncthreads();
-  float total = __fadd_rn(__fadd_rn(red[grp][0], red[grp][2]), __fadd_rn(red[grp][1], red[grp][3]));
+  float total;
+  if constexpr (TT == 32) {
+    total = __shfl_sync(0xffffffffu, acc, 0);
+  } else {
+    static_assert(TT == 128, "32 or 128 threads per row");
+    if ((t & 31) == 0) red[grp][t >> 5] = acc;
+    __syncthreads();
+    total = __fadd_rn(__fadd_rn(red[grp][0], red[grp][2]), __fadd_rn(red[grp][1], red[grp][3]));
+  }
   float sigma2 = __fdiv_rn(total, n);
   return rsqrt_approx(__fadd_rn(sigma2, eps));
 }
 
-template <int J>
+template <int T, int J>
 __device__ __forceinline__ void normalize_store(const float (*v)[4], const bf16* __restrict__ w, bf16* yrow,
                                                 int t, float rstd, bool has_s, float s) {
 #pragma unroll
@@ -83,12 +91,13 @@ __device__ __forceinline__ void normalize_store(const float (*v)[4], const bf16*
   }
 }
 
-template <int J, int RPB, bool HAS_S>
+template <int T, int RPB, bool HAS_S>
 __global__ void __launch_bounds__(T * RPB) block_rms_norm_kernel(const bf16* __restrict__ x,
                                                                   const bf16* __restrict__ w,
                                                                   const bf16* __restrict__ s,
                                                                   bf16* __restrict__ y, long rows, long sx,
                                                                   long sy, float eps) {
+  constexpr int J = N_COLS / (4 * T);
   __shared__ float red[RPB][4];
   const int grp = threadIdx.x / T, t = threadIdx.x % T;
   long row = (long)blockIdx.x * RPB + grp;
@@ -106,9 +115,9 @@ __global__ void __launch_bounds__(T * RPB) block_rms_norm_kernel(const bf16* __r
 #pragma unroll
     for (int i = 0; i < 4; ++i) acc = __fmaf_rn(v[j][i], v[j][i], acc);
   }
-  const float rstd = row_rstd<RPB>(acc, red, grp, t, (float)(T * 4 * J), eps);
+  const float rstd = row_rstd<T, RPB>(acc, red, grp, t, (float)(T * 4 * J), eps);
   const float sf = HAS_S ? rbf(__bfloat162float(*s)) : 0.0f;
-  if (live) normalize_store<J>(v, w, y + row * sy, t, rstd, HAS_S, sf);
+  if (live) normalize_store<T, J>(v, w, y + row * sy, t, rstd, HAS_S, sf);
 }
 
 struct ResArgs {
@@ -122,8 +131,9 @@ struct ResArgs {
   float eps;
 };
 
-template <int J, int RPB, bool ADD, bool MOD, bool STORE_X>
+template <int T, int RPB, bool ADD, bool MOD, bool STORE_X>
 __global__ void __launch_bounds__(T * RPB) residual_norm_kernel(const ResArgs a) {
+  constexpr int J = N_COLS / (4 * T);
   __shared__ float red[RPB][4];
   const int grp = threadIdx.x / T, t = threadIdx.x % T;
   long row = (long)blockIdx.x * RPB + grp;
@@ -192,9 +202,9 @@ __global__ void __launch_bounds__(T * RPB) residual_norm_kernel(const ResArgs a)
 #pragma unroll
     for (int i = 0; i < 4; ++i) acc = __fmaf_rn(v[j][i], v[j][i], acc);
   }
-  const float rstd = row_rstd<RPB>(acc, red, grp, t, (float)(T * 4 * J), a.eps);
+  const float rstd = row_rstd<T, RPB>(acc, red, grp, t, (float)(T * 4 * J), a.eps);
   const float sf = rbf(__bfloat162float(*a.s));
-  if (live) normalize_store<J>(v, a.w, a.y + row * a.sy, t, rstd, true, sf);
+  if (live) normalize_store<T, J>(v, a.w, a.y + row * a.sy, t, rstd, true, sf);
 }
 
 __device__ __forceinline__ float silu_r(float x) {
@@ -226,61 +236,65 @@ __global__ void silu_mul_kernel(const bf16* __restrict__ a, const bf16* __restri
 template <typename P>
 inline P ptr(int64_t p) { return reinterpret_cast<P>(static_cast<uintptr_t>(p)); }
 
-template <int RPB>
+template <int T, int RPB>
 void launch_brn(int64_t x, int64_t w, int64_t s, int64_t y, int64_t rows, int64_t sx, int64_t sy, float eps,
                 bool has_s, cudaStream_t st) {
   const unsigned grid = (unsigned)((rows + RPB - 1) / RPB);
   if (has_s)
-    block_rms_norm_kernel<6, RPB, true><<<grid, T * RPB, 0, st>>>(ptr<const bf16*>(x), ptr<const bf16*>(w),
+    block_rms_norm_kernel<T, RPB, true><<<grid, T * RPB, 0, st>>>(ptr<const bf16*>(x), ptr<const bf16*>(w),
                                                                  ptr<const bf16*>(s), ptr<bf16*>(y), rows, sx, sy,
                                                                  eps);
   else
-    block_rms_norm_kernel<6, RPB, false><<<grid, T * RPB, 0, st>>>(ptr<const bf16*>(x), ptr<const bf16*>(w),
+    block_rms_norm_kernel<T, RPB, false><<<grid, T * RPB, 0, st>>>(ptr<const bf16*>(x), ptr<const bf16*>(w),
                                                                   ptr<const bf16*>(s), ptr<bf16*>(y), rows, sx,
                                                                   sy, eps);
 }
 
 }  // namespace
 
-// x [rows, 3072] rows at stride sx (elements), y rows at sy; s a 0-dim bf16 (has_s) or ignored
+// x [rows, 3072] rows at stride sx (elements), y rows at sy; s a 0-dim bf16 (has_s) or ignored; threads per row
+// 128 (rows per block 1, 2 or 4) or 32 (4 or 8)
 void block_rms_norm(int64_t x, int64_t w, int64_t s, int64_t y, int64_t rows, int64_t sx, int64_t sy, double eps,
-                    bool has_s, int64_t rpb) {
+                    bool has_s, int64_t rpb, int64_t threads) {
   if (rows <= 0) return;
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
   const float e = (float)eps;
-  switch (rpb) {
-    case 1: launch_brn<1>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
-    case 2: launch_brn<2>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
-    case 4: launch_brn<4>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
-    default: TORCH_CHECK(false, "rows per block 1, 2 or 4");
+  const int64_t key = threads * 16 + rpb;
+  switch (key) {
+    case 128 * 16 + 1: launch_brn<128, 1>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
+    case 128 * 16 + 2: launch_brn<128, 2>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
+    case 128 * 16 + 4: launch_brn<128, 4>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
+    case 32 * 16 + 4: launch_brn<32, 4>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
+    case 32 * 16 + 8: launch_brn<32, 8>(x, w, s, y, rows, sx, sy, e, has_s, st); break;
+    default: TORCH_CHECK(false, "threads per row 128 (rows per block 1, 2, 4) or 32 (4, 8)");
   }
 }
 
-template <int RPB, bool ADD, bool MOD, bool STORE_X>
+template <int T, int RPB, bool ADD, bool MOD, bool STORE_X>
 static void launch_res(const ResArgs& a, cudaStream_t st) {
   const unsigned grid = (unsigned)((a.rows + RPB - 1) / RPB);
-  residual_norm_kernel<6, RPB, ADD, MOD, STORE_X><<<grid, T * RPB, 0, st>>>(a);
+  residual_norm_kernel<T, RPB, ADD, MOD, STORE_X><<<grid, T * RPB, 0, st>>>(a);
 }
 
-template <int RPB>
+template <int T, int RPB>
 static void dispatch_res(const ResArgs& a, bool add, bool mod, bool store_x, cudaStream_t st) {
   const int key = (add ? 4 : 0) | (mod ? 2 : 0) | (store_x ? 1 : 0);
   switch (key) {
-    case 0: launch_res<RPB, false, false, false>(a, st); break;
-    case 1: launch_res<RPB, false, false, true>(a, st); break;
-    case 2: launch_res<RPB, false, true, false>(a, st); break;
-    case 3: launch_res<RPB, false, true, true>(a, st); break;
-    case 4: launch_res<RPB, true, false, false>(a, st); break;
-    case 5: launch_res<RPB, true, false, true>(a, st); break;
-    case 6: launch_res<RPB, true, true, false>(a, st); break;
-    default: launch_res<RPB, true, true, true>(a, st); break;
+    case 0: launch_res<T, RPB, false, false, false>(a, st); break;
+    case 1: launch_res<T, RPB, false, false, true>(a, st); break;
+    case 2: launch_res<T, RPB, false, true, false>(a, st); break;
+    case 3: launch_res<T, RPB, false, true, true>(a, st); break;
+    case 4: launch_res<T, RPB, true, false, false>(a, st); break;
+    case 5: launch_res<T, RPB, true, false, true>(a, st); break;
+    case 6: launch_res<T, RPB, true, true, false>(a, st); break;
+    default: launch_res<T, RPB, true, true, true>(a, st); break;
   }
 }
 
 // ptrs: x0 x1 d0 d1 sh0 sh1 sc0 sc1 xo w s y; ints: n0 sx0 sx1 sd0 sd1 ssh0 ssh1 ssc0 ssc1 sxo sy rows n_reg
 // plane width lo_plane lo_width ph pw
 void residual_norm(std::vector<int64_t> p, std::vector<int64_t> n, double eps, bool add, bool mod, bool store_x,
-                   int64_t rpb) {
+                   int64_t rpb, int64_t threads) {
   TORCH_CHECK(p.size() == 12 && n.size() == 19, "12 pointers, 19 ints");
   ResArgs a;
   a.x0 = ptr<const bf16*>(p[0]); a.x1 = ptr<const bf16*>(p[1]);
@@ -295,10 +309,16 @@ void residual_norm(std::vector<int64_t> p, std::vector<int64_t> n, double eps, b
   if (a.rows <= 0) return;
   if (mod) TORCH_CHECK(a.plane > 0 && a.width > 0 && a.ph > 0 && a.pw > 0 && a.rows < (1L << 31), "decoder grid");
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  if (threads == 32) {
+    TORCH_CHECK(rpb == 4, "32 threads per row: 4 rows per block");
+    dispatch_res<32, 4>(a, add, mod, store_x, st);
+    return;
+  }
+  TORCH_CHECK(threads == 128, "threads per row 32 or 128");
   switch (rpb) {
-    case 1: dispatch_res<1>(a, add, mod, store_x, st); break;
-    case 2: dispatch_res<2>(a, add, mod, store_x, st); break;
-    case 4: dispatch_res<4>(a, add, mod, store_x, st); break;
+    case 1: dispatch_res<128, 1>(a, add, mod, store_x, st); break;
+    case 2: dispatch_res<128, 2>(a, add, mod, store_x, st); break;
+    case 4: dispatch_res<128, 4>(a, add, mod, store_x, st); break;
     default: TORCH_CHECK(false, "rows per block 1, 2 or 4");
   }
 }

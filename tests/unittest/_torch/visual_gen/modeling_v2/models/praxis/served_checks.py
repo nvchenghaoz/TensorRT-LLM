@@ -100,9 +100,14 @@ def _check_window_sk(g, device, enc) -> None:
             main_out = window_attention_fa2(q, k, v, layout)
             settings.apply({"PRAXIS_WINDOW_SK": ("first", "later")})
             d, dm = ops.compare(out, ref), ops.compare(main_out, ref)
+            # Judged against the fp64 oracle (coach note 1495): the bf16 SDPA reference is itself rounded, and
+            # its kernel choice moves with the PyTorch release, so it is no yardstick for two other kernels.
+            oracle = window_attention_ref(q.double(), k.double(), v.double(), layout)
+            do, dmo = ops.compare(out, oracle), ops.compare(main_out, oracle)
             check(not torch.equal(out, main_out) and d.cosine > 0.9999 and d.rel_l2 < 1e-2
-                  and d.rel_l2 <= 1.25 * dm.rel_l2 and torch.equal(out, again),
-                  f"a. window attention stream-K vs reference, {name} N={n} ({d}; fa2 {dm}); repeat bitwise equal")
+                  and do.rel_l2 <= 1.25 * dmo.rel_l2 and torch.equal(out, again),
+                  f"a. window attention stream-K vs reference, {name} N={n} ({d}; fa2 {dm}; vs fp64: stream-K "
+                  f"{do.rel_l2:.3e}, fa2 {dmo.rel_l2:.3e}); repeat bitwise equal")
             if name.startswith("encoder later G1"):
                 # coach note 1495(A): error vs an fp64 oracle on the same bf16 inputs, stream-K no larger than
                 # the reference op's (or FA2's)

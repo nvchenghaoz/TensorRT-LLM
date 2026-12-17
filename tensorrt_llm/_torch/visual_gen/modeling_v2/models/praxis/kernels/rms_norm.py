@@ -3,9 +3,10 @@ its reductions summed in torch's order, so the outputs are bitwise equal to the 
 
 block_rms_norm   bf16(bf16(F.rms_norm(x.float(), weight=1 + w.float(), eps)) * s): the backbone's
                  ln_in / ln_out times the block scale s. The sum of squares is reduced in the order of
-                 torch's vectorized_layer_norm kernel: 128 threads, 4-wide vectors, a sequential fma
-                 per thread, the warp shuffle-down tree (offsets 16 .. 1), then the cross-warp halving
-                 tree; sigma2 = sum / N, rstd = rsqrtf(sigma2 + eps), y = w * (rstd * x).
+                 the running torch's F.rms_norm kernel (torch_order: torch 2.15's QuACK RMSNorm, 32
+                 threads per row at N = 3072, or torch 2.14's vectorized_layer_norm, 128): 4-wide
+                 vectors, a sequential fma per thread, then row_tree; sigma2 = sum / N,
+                 rstd = rsqrtf(sigma2 + eps), y = w * (rstd * x).
 expert_norm      the action expert's rms_norm: sq = bf16(x * x), mean = torch.mean(sq, dtype=fp32)
                  as torch's reduce kernel sums it (block width BW lanes, V-wide vectors with one
                  accumulator per vector slot, the slots combined in order, the shared-memory halving
@@ -28,6 +29,45 @@ from ..runtime import settings as praxis_settings
 from . import ieee
 
 from .launch import FastKernel
+
+
+@triton.jit
+def row_tree(acc, T: tl.constexpr):
+    """The sum of a row's T per-thread partials (acc [T]) in torch's order. T <= 32 (QuACK, torch >= 2.15): one
+    lane group, lane l += lane l + T / 2, ..., + 1 (QuACK's butterfly adds the same lane pairs). T >= 64
+    (vectorized_layer_norm, torch <= 2.14): the warp shuffle-down tree (offsets 16 .. 1), then the cross-warp
+    halving tree (warp w += warp w + NW / 2, ..., + 1)."""
+    if T <= 32:
+        r = acc
+        if T >= 32:
+            r = tl.sum(tl.reshape(r, [2, 16]), axis=0)
+        if T >= 16:
+            r = tl.sum(tl.reshape(r, [2, 8]), axis=0)
+        if T >= 8:
+            r = tl.sum(tl.reshape(r, [2, 4]), axis=0)
+        if T >= 4:
+            r = tl.sum(tl.reshape(r, [2, 2]), axis=0)
+        r = tl.sum(tl.reshape(r, [2, 1]), axis=0)
+        total = tl.sum(r, axis=0)
+    else:
+        NW: tl.constexpr = T // 32
+        r = tl.reshape(acc, [NW, 32])
+        r = tl.sum(tl.reshape(r, [NW, 2, 16]), axis=1)
+        r = tl.sum(tl.reshape(r, [NW, 2, 8]), axis=1)
+        r = tl.sum(tl.reshape(r, [NW, 2, 4]), axis=1)
+        r = tl.sum(tl.reshape(r, [NW, 2, 2]), axis=1)
+        r = tl.sum(tl.reshape(r, [NW, 2, 1]), axis=1)
+        r = tl.reshape(r, [NW])
+        if NW >= 16:
+            r = tl.sum(tl.reshape(r, [2, 8]), axis=0)
+        if NW >= 8:
+            r = tl.sum(tl.reshape(r, [2, 4]), axis=0)
+        if NW >= 4:
+            r = tl.sum(tl.reshape(r, [2, 2]), axis=0)
+        if NW >= 2:
+            r = tl.sum(tl.reshape(r, [2, 1]), axis=0)
+        total = tl.sum(r, axis=0)
+    return total
 
 
 @triton.jit
@@ -56,25 +96,7 @@ def _block_rms_norm_kernel(X, W, S, Y, ST, stride_x, stride_y, eps, N: tl.conste
             acc = ieee.add_rn(acc, ieee.mul_rn(c1, c1))
             acc = ieee.add_rn(acc, ieee.mul_rn(c2, c2))
             acc = ieee.add_rn(acc, ieee.mul_rn(c3, c3))
-    # warp shuffle-down tree (offsets 16, 8, 4, 2, 1): lane l += lane l + offset
-    NW: tl.constexpr = T // 32
-    r = tl.reshape(acc, [NW, 32])
-    r = tl.sum(tl.reshape(r, [NW, 2, 16]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 8]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 4]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 2]), axis=1)
-    r = tl.sum(tl.reshape(r, [NW, 2, 1]), axis=1)
-    r = tl.reshape(r, [NW])
-    # cross-warp halving: warp w += warp w + offset, offset = NW / 2, ..., 1
-    if NW >= 16:
-        r = tl.sum(tl.reshape(r, [2, 8]), axis=0)
-    if NW >= 8:
-        r = tl.sum(tl.reshape(r, [2, 4]), axis=0)
-    if NW >= 4:
-        r = tl.sum(tl.reshape(r, [2, 2]), axis=0)
-    if NW >= 2:
-        r = tl.sum(tl.reshape(r, [2, 1]), axis=0)
-    total = tl.sum(r, axis=0)
+    total = row_tree(acc, T)
     sigma2 = ieee.div_rn(total, N * 1.0)
     rstd = ieee.rsqrt(ieee.add_rn(sigma2, eps))
     if STATS:
@@ -95,9 +117,78 @@ def _block_rms_norm_kernel(X, W, S, Y, ST, stride_x, stride_y, eps, N: tl.conste
 _BLOCK_RMS_NORM = FastKernel(_block_rms_norm_kernel, "ppppp iif", num_warps=4)
 
 
+# The order torch's fp32 F.rms_norm sums a row's squares in, which the fused norm chains reproduce. Each thread
+# of a row sums val * val over its 4-wide fp32 vectors (vectors t, t + T, ...) in order, then the threads are
+# combined by kernels/rms_norm.row_tree. T, the threads per row:
+#   VLN    torch <= 2.14, vectorized_layer_norm: 128 at every width.
+#   QUACK  torch >= 2.15, the vendored QuACK RMSNorm (torch/_vendor/quack/rmsnorm_config._for_hopper_fwd): by
+#          width, 8 up to 64, 16 up to 128, 32 up to 3072; wider rows reduce across warps through shared memory,
+#          which no kernel here reproduces (None: those widths take the reference).
+# torch_order() finds the running torch's order once per process by running both against F.rms_norm.
+VLN, QUACK = "vectorized_layer_norm", "quack"
+_QUACK_THREADS = ((64, 8), (128, 16), (3072, 32))
+_ORDER: list = []
+
+
+def row_threads(n: int, order: str | None) -> int | None:
+    """Threads per row T of ``order`` at row width ``n`` (None where no kernel here follows it)."""
+    if order == VLN:
+        return 128
+    if order == QUACK:
+        for limit, t in _QUACK_THREADS:
+            if n <= limit:
+                return t
+    return None
+
+
+def torch_order(device: torch.device | None = None) -> str | None:
+    """The running torch's F.rms_norm order (VLN or QUACK), or None if neither is bitwise equal to it (the
+    fused norm chains then serve their references). Runs both candidates once per process, at widths 3072
+    (the backbone) and 128 (the attention heads), on ``device`` (default: the current CUDA device)."""
+    if not _ORDER:
+        # real CUDA tensors even when called under a dispatch mode (the pipeline configures inside TRT-LLM's
+        # MetaInitMode, which would make these meta tensors)
+        from torch.utils._python_dispatch import _disable_current_modes
+
+        with _disable_current_modes():
+            _ORDER.append(_find_order(device))
+    return _ORDER[0]
+
+
+def _find_order(device: torch.device | None) -> str | None:
+    from ..ops.norms import block_rms_norm_ref
+
+    dev = device if device is not None and device.type == "cuda" else torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(0)
+    cases = []
+    for n in (3072, 128):
+        x = (torch.randn(1031, n, generator=g, device=dev) * 3).bfloat16()
+        w = (torch.randn(n, generator=g, device=dev) * 0.1).bfloat16()
+        s = torch.tensor(1.25, device=dev).bfloat16()
+        cases.append((x, w, s, block_rms_norm_ref(x, w, s)))
+    found = None
+    for order in (QUACK, VLN):
+        if all(torch.equal(block_rms_norm(x, w, s, threads=row_threads(x.shape[-1], order)), ref)
+               for x, w, s, ref in cases):
+            found = order
+            break
+    return found
+
+
 def block_rms_norm(x: torch.Tensor, weight: torch.Tensor, s: torch.Tensor | None, eps: float = 1e-6, *,
-                   threads: int = 128, fma: bool = True, stats: torch.Tensor | None = None) -> torch.Tensor:
-    """x [..., N] bf16 -> bf16; weight [N] (zero-centred); s a 0-dim scale or None."""
+                   threads: int | None = None, fma: bool = True,
+                   stats: torch.Tensor | None = None) -> torch.Tensor:
+    """x [..., N] bf16 -> bf16; weight [N] (zero-centred); s a 0-dim scale or None. ``threads``: the reduction's
+    threads per row, by default torch's (:func:`torch_order`); where no kernel order matches torch's, the
+    reference chain runs (and stats cannot be returned)."""
+    if threads is None:
+        threads = row_threads(x.shape[-1], torch_order(x.device))
+        if threads is None:
+            if stats is not None:
+                raise RuntimeError("block_rms_norm: no kernel reduction order matches torch's F.rms_norm here")
+            out = torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), weight=1 + weight.float(),
+                                               eps=eps).to(x.dtype)
+            return out if s is None else out * s
     n = x.shape[-1]
     x2 = x.reshape(-1, n)
     if x2.stride(-1) != 1:

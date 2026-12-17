@@ -126,12 +126,21 @@ def configure(
         profile = PROFILES.get(major * 10 + minor)
         if profile is not None:
             settings.apply_profile(profile)
+    order = None
+    if device.type == "cuda" and choice.get("praxis.moe_experts") == "cuda":
+        # the fused norm chains sum squares in the running torch's F.rms_norm order, found here once (eager,
+        # never first inside a graph capture); with no matching order they serve their references
+        from .kernels.rms_norm import torch_order
+
+        with torch.cuda.device(device):
+            order = torch_order(device)
     threads = int(settings.CPU_THREADS)
     if threads > 0:
         affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         torch.set_num_threads(max(1, min(threads, affinity)))
     served = sorted(f"{n.removeprefix('praxis.')}={i}" for n, i in choice.items())
-    return f"profile {profile or 'none'}; ops {', '.join(served) or 'all reference'}"
+    norms = f"; norm order {order or 'none (references)'}" if profile is not None else ""
+    return f"profile {profile or 'none'}{norms}; ops {', '.join(served) or 'all reference'}"
 
 
 def make_velocity(transformer) -> Callable:
