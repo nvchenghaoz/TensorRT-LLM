@@ -89,9 +89,8 @@ def _wo_a_splitk_kernel(
     KB: tl.constexpr = BK // 32
     rb = tl.arange(0, KB)
     rk = tl.arange(0, BK)
+    tl.static_assert(BN == 32 or BN == 64, "grouped tiles are 32 or 64 columns (`pick`)")
     acc1 = tl.zeros((BM, 32), dtype=tl.float32)
-    acc2 = tl.zeros((BM, 32), dtype=tl.float32)
-    acc3 = tl.zeros((BM, 32), dtype=tl.float32)
     k_lo = pid_k * k_per_split
     k_hi = tl.minimum(k_lo + k_per_split, K)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
@@ -112,31 +111,20 @@ def _wo_a_splitk_kernel(
         acc = _mx_kstep(acc, q8, e, wt, sw)
     if BN == 32:
         acc0 = acc
-    elif BN == 64:
-        acc0, acc1 = tl.split(tl.permute(tl.reshape(acc, [BM, 2, 32]), [0, 2, 1]))
     else:
-        a4 = tl.reshape(tl.permute(tl.reshape(acc, [BM, 4, 32]), [0, 2, 1]), [BM, 32, 2, 2])
-        ev, od = tl.split(a4)  # j = 2a + b: b = 0 / 1
-        acc0, acc2 = tl.split(ev)
-        acc1, acc3 = tl.split(od)
+        acc0, acc1 = tl.split(tl.permute(tl.reshape(acc, [BM, 2, 32]), [0, 2, 1]))
     om = mmask[:, None]
     rn = n0 + tl.arange(0, 32)
     if ONE:
         optr = o_ptr + rm[:, None] * N + rn[None, :]
         tl.store(optr, acc0.to(tl.bfloat16), mask=om)
-        if BN >= 64:
+        if BN == 64:
             tl.store(optr + 32, acc1.to(tl.bfloat16), mask=om)
-        if BN >= 128:
-            tl.store(optr + 64, acc2.to(tl.bfloat16), mask=om)
-            tl.store(optr + 96, acc3.to(tl.bfloat16), mask=om)
     else:
         pptr = p_ptr + (pid_k * M + rm[:, None]).to(tl.int64) * N + rn[None, :]
         tl.store(pptr, acc0, mask=om)
-        if BN >= 64:
+        if BN == 64:
             tl.store(pptr + 32, acc1, mask=om)
-        if BN >= 128:
-            tl.store(pptr + 64, acc2, mask=om)
-            tl.store(pptr + 96, acc3, mask=om)
         if FOLD:
             # splitk's folded reduce, unchanged
             tl.debug_barrier()
@@ -182,11 +170,14 @@ _CFG: dict[tuple, tuple] = {}
 
 
 def supported(t: int, n: int, din: int, groups: int) -> bool:
-    """The grouped layout and a tiling for T rows: an untuned (N, Din) takes splitk's default tile at T <= 32 only."""
+    """The grouped layout and a tiling for T rows whose N tile (the one `pick` takes) never straddles a group: an
+    untuned (N, Din) takes splitk's default 32-column tile at T <= 32 only."""
     r = n // groups
     if not (n % groups == 0 and r % 32 == 0 and din % 128 == 0 and 0 < t <= MID_MAX_T):
         return False
-    return t <= MAX_M or ((n, din) in MID_TUNED and r % 128 == 0)
+    if t <= MAX_M:
+        return r % TUNED.get((n, din, _sk.bm_of(t)), (32,))[0] == 0
+    return (n, din) in MID_TUNED and r % 128 == 0
 
 
 def pick(m: int, n: int, k: int, r: int, dev) -> tuple:
@@ -222,7 +213,13 @@ def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) 
     t, g, din = o.shape
     n = w.shape[0]
     r = n // groups
-    key = (t, n, din, r)
+    key = (
+        t,
+        n,
+        din,
+        r,
+        _sk.device_index(o.device),
+    )  # the untuned split count reads the GPU's SM count
     c = _CFG.get(key)
     if c is None:
         c = _CFG[key] = pick(t, n, din, r, o.device)

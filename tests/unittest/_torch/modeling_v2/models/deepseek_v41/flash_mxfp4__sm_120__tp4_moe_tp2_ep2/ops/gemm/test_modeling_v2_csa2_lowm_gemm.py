@@ -22,7 +22,6 @@ __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, e4m3_weight, gen_for, spread_rows  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-
 if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
     # before the target import, which loads the sm_120 native library
     pytest.skip("sm_120 (RTX PRO 6000): the target's low-M kernels", allow_module_level=True)
@@ -51,26 +50,27 @@ def _weight(n, k, gen):
     "cell", csa2_lowm_gemm.CELLS, ids=[c.why[:60] for c in csa2_lowm_gemm.CELLS]
 )
 def test_lowm_gemm_cells(cell, certifying):  # noqa: F811
-    """The 1-row O-B cell also holds the top accepted weight scale byte (231, 2^104) with the code 2^-9 at [0, 0]
-    against an activation of 2^32: the product 2^127 is finite, while the two scales' product (2^128) is not."""
+    """Each cell against the reference. The 1-row O-B cell then plants the top accepted weight scale byte (231,
+    2^104) with the code 2^-9 at [0, 0] against an activation of 2^32 and checks out[0, 0] = 2^127 exactly, in op and
+    reference: the product is finite while the two scales' product (2^128) is not."""
     certifying(csa2_lowm_gemm)
     s, gen = cell.spec, gen_for(cell)
     w, rows = e4m3_weight(s["n"], s["k"], gen)
     x = spread_rows(s["m"], s["k"], gen)
-    edge = not s["chain"] and s["m"] == 1
-    if edge:
-        w[0], rows[0, 0], x[0] = 0.0, 231, 0.0
-        w[0, 0], x[0, 0] = 2.0**-9, 2.0**32
-    sw = mxfp8_weight_scales(rows)
     chain = (
         _weight(12288, 1280, gen) if s["chain"] else None
     )  # the next launch's weights (prefetched only)
+    sw = mxfp8_weight_scales(rows)
     got = csa2_lowm_gemm(x, w, sw, chain)
     ref = csa2_lowm_gemm.reference(x, w, sw, chain)
     assert got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
     assert_within_ulp(got, ref, element_ulp=2.0, rms_ulp=0.5)
-    if edge:
-        assert got[0, 0].item() == 2.0**127
+    if not s["chain"] and s["m"] == 1:
+        w[0], rows[0, 0], x[0] = 0.0, 231, 0.0
+        w[0, 0], x[0, 0] = 2.0**-9, 2.0**32
+        sw = mxfp8_weight_scales(rows)
+        got, ref = csa2_lowm_gemm(x, w, sw), csa2_lowm_gemm.reference(x, w, sw)
+        assert got[0, 0].item() == 2.0**127 and ref[0, 0].item() == 2.0**127
 
 
 @pytest.mark.parametrize(

@@ -61,7 +61,12 @@ from .ops.attention.csa2_indexer_sm120 import csa2_indexer_decode_plan, csa2_ind
 from .ops.attention.csa2_lowm_wo_a import csa2_lowm_wo_a
 from .ops.attention.csa2_mixed_decode import csa2_main_slots, csa2_mixed_decode
 from .ops.gemm.bf16_small import bf16_small_n_linear
-from .ops.gemm.csa2_lowm_gemm import QB_INDEX_MAX_ROWS, csa2_lowm_gemm, csa2_lowm_qnorm_gemm
+from .ops.gemm.csa2_lowm_gemm import (
+    QB_INDEX_MAX_ROWS,
+    SCALE_BYTES,
+    csa2_lowm_gemm,
+    csa2_lowm_qnorm_gemm,
+)
 from .ops.gemm.fp8_splitk import (
     fp8_splitk_linear,
     fp8_splitk_linear_rmsnorm,
@@ -664,6 +669,25 @@ class _Attention(nn.Module):
         }
         if self.is_index_source:
             self.s32["i_q_b"] = raw_block_scales(self.i_wq_b_s)
+        self._check_low_m_scales(qb_i_s if self.is_index_source else self.wq_b_s)
+
+    def _check_low_m_scales(self, q_b_scales: torch.Tensor) -> None:
+        """At load, once: the weight scale bytes of the projections the native 1..8-row kernels run (Q-A || KV, Q-B
+        [|| index Q-B], O-A, O-B) lie in the range those kernels apply exactly (`csa2_lowm_gemm.SCALE_BYTES`); serving
+        skips the ops' `is_valid`, so a checkpoint outside it is refused here, by name."""
+        lo, hi = SCALE_BYTES
+        for name, s in (
+            ("q_a || kv", self.w_qkv_s),
+            ("q_b || index q_b" if self.is_index_source else "q_b", q_b_scales),
+            ("o_a", self.wo_a_s),
+            ("o_b", self.wo_b_s),
+        ):
+            a, b = int(s.min()), int(s.max())
+            if a < lo or b > hi:
+                raise ValueError(
+                    f"layer {self.layer}: the {name} weight scale bytes span [{a}, {b}]; the 1..8-row decode kernels "
+                    f"apply UE8M0 bytes exactly only in [{lo}, {hi}] (2^{lo - 127}..2^{hi - 127})"
+                )
 
     def _index_weights(self, x):
         # the engine's index weights: the bf16 projection, then `(proj * scale)` into fp32 in a second launch (the

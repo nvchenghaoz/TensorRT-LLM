@@ -21,7 +21,6 @@ __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, e4m3_weight, gen_for, spread_rows  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-
 if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
     # before the target import, which loads the sm_120 native library
     pytest.skip("sm_120 (RTX PRO 6000): the target's split-K kernels", allow_module_level=True)
@@ -45,35 +44,45 @@ def _weight(n, k, gen):
     return w, raw_block_scales(row_scales)
 
 
+# Both ends of the UE8M0 range, each with a finite exact product: weight block (0, 0) at scale byte 0 (2^-127) holds
+# only the code 128 at [0, 0], against an activation of 2^120 (out[0, 0] = 1); block (1, 1) at byte 254 (2^127) only
+# the code 2 at [32, 32], against an activation of 0.5 (out[1, 32] = 2^127, though the dequantized weight 2 x 2^127
+# overflows FP32). Weight rows 0 and 32 hold nothing else; column 32 of x is zero but in row 1, and row 0 reads
+# nothing in block column 1, so every other output stays finite.
+_EXTREME_OUT = (((0, 0), 1.0), ((1, 32), 2.0**127))
+
+
 def _plant_extreme_scales(w, s32, x):
-    """Both ends of the UE8M0 range, each with a finite exact product: weight block (0, 0) at scale byte 0 (2^-127)
-    holds only the code 128 at [0, 0], against an activation of 2^120 (out[0, 0] = 1); block (1, 1) at byte 254
-    (2^127) only the code 2^-9 at [32, 32], against an activation of 2 (out[1, 32] = 2^119). Weight rows 0 and 32
-    hold nothing else, and row 0 of x reads nothing in block column 1."""
     w[:64, :64] = 0.0
     w[0], w[32] = 0.0, 0.0
-    w[0, 0], w[32, 32] = 128.0, 2.0**-9
+    w[0, 0], w[32, 32] = 128.0, 2.0
     s32[0, 0], s32[1, 1] = 0, 254
-    x[0, 0], x[0, 32:64], x[1, 32] = 2.0**120, 0.0, 2.0
+    x[0, 0], x[0, 32:64], x[:, 32] = 2.0**120, 0.0, 0.0
+    x[1, 32] = 0.5
 
 
 @pytest.mark.parametrize(
     "cell", fp8_splitk_linear.CELLS, ids=[c.why[:48] for c in fp8_splitk_linear.CELLS]
 )
 def test_splitk_linear_cells(cell, certifying):  # noqa: F811
-    """Two calls with different rows: a folded reduce leaves its counters at zero for the next call."""
+    """Two calls with different rows (a folded reduce leaves its counters at zero for the next call), each against
+    the reference; the extreme cell then plants `_EXTREME_OUT` and checks those outputs of op and reference exactly
+    (the band's RMS is not meaningful next to 2^127)."""
     certifying(fp8_splitk_linear)
     s, gen = cell.spec, gen_for(cell)
     w, s32 = _weight(s["n"], s["k"], gen)
     for _ in range(2):
         x = spread_rows(s["m"], s["k"], gen)
-        if s.get("extreme"):
-            _plant_extreme_scales(w, s32, x)
         got = fp8_splitk_linear(x, w, s32)
         assert got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
         assert_within_ulp(got, fp8_splitk_linear.reference(x, w, s32), element_ulp=2.0, rms_ulp=0.5)
-        if s.get("extreme"):
-            assert got[0, 0].item() == 1.0 and got[1, 32].item() == 2.0**119
+    if s.get("extreme"):
+        x = spread_rows(s["m"], s["k"], gen)
+        _plant_extreme_scales(w, s32, x)
+        got, ref = fp8_splitk_linear(x, w, s32), fp8_splitk_linear.reference(x, w, s32)
+        assert bool(got.isfinite().all()) and bool(ref.isfinite().all())
+        for (i, j), v in _EXTREME_OUT:
+            assert got[i, j].item() == v and ref[i, j].item() == v
 
 
 @pytest.mark.parametrize(
@@ -114,3 +123,7 @@ def test_splitk_linear_rejects_row_scales():
     rows = torch.full((512, 160), 127, dtype=torch.uint8, device=DEV)
     with validating(fp8_splitk_linear), pytest.raises(AssertionError, match="raw 32x32"):
         fp8_splitk_linear(spread_rows(9, 5120, gen), w, rows)
+    # a grouped O-A whose groups (64 of 32 rows) are narrower than the tile it would take at 17 rows (64 columns)
+    wo, s32 = _weight(2048, 4096, gen)
+    with validating(fp8_splitk_wo_a), pytest.raises(AssertionError, match="straddle"):
+        fp8_splitk_wo_a(spread_rows(17, 64 * 4096, gen).view(17, 64, 4096), wo, s32, 64)

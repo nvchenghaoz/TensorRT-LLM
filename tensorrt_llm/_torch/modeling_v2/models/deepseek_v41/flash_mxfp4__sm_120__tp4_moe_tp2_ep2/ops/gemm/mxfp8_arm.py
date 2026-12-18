@@ -15,7 +15,7 @@ from typing import Tuple
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
     csa2_q_norm,
 )
@@ -160,17 +160,17 @@ class Mxfp8ArmGemm(OpWrapper):
     def reference(
         self, xq: torch.Tensor, xs: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
     ) -> torch.Tensor:
-        """Both operands dequantized (their swizzled scales read back), multiplied in FP32, rounded once to bf16."""
+        """Both operands dequantized (their swizzled scales read back) and multiplied in FP64 (no scaled operand
+        overflows before its product), rounded to bf16."""
         m, k = xq.shape
         n = weight.shape[0]
-        a = xq.float() * torch.exp2(unswizzle_sf(xs, m, k // 32).float() - 127).repeat_interleave(
+        a = xq.double() * torch.exp2(unswizzle_sf(xs, m, k // 32).double() - 127).repeat_interleave(
             32, 1
         )
-        w = weight.float() * torch.exp2(
-            unswizzle_sf(weight_scale, n, k // 32).float() - 127
+        w = weight.double() * torch.exp2(
+            unswizzle_sf(weight_scale, n, k // 32).double() - 127
         ).repeat_interleave(32, 1)
-        with true_fp32_matmul():
-            return (a @ w.t()).to(torch.bfloat16)
+        return (a @ w.t()).to(torch.bfloat16)
 
     def is_valid(
         self, xq: torch.Tensor, xs: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
@@ -185,10 +185,14 @@ class Mxfp8ArmGemm(OpWrapper):
             "both scales are the 1-D swizzled buffers: row-major bytes would be read as swizzled"
         )
         (m, k), n = xq.shape, weight.shape[0]
-        assert weight.dim() == 2 and weight.shape[1] == k and k % 32 == 0, "the codes and the weight share K"
+        assert weight.dim() == 2 and weight.shape[1] == k and k % 32 == 0, (
+            "the codes and the weight share K"
+        )
         kb = -(-(k // 32) // 4) * 4
         for scale, rows, what in ((xs, m, "xs"), (weight_scale, n, "weight_scale")):
-            assert scale.dtype == torch.uint8 and scale.is_contiguous(), f"{what} is contiguous UE8M0 bytes"
+            assert scale.dtype == torch.uint8 and scale.is_contiguous(), (
+                f"{what} is contiguous UE8M0 bytes"
+            )
             assert scale.numel() >= -(-rows // 128) * 128 * kb, (
                 f"{what} holds the 128x4-swizzled bytes of its padded [rows, K/32] grid"
             )

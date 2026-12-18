@@ -46,7 +46,6 @@ MIDM_TABLE: dict[tuple, tuple] = {
 # default -1 is up to 3x slower there)
 MIDM_OTHER: dict[tuple, tuple] = {(1280, 5120): ("cutlass", 0), (512, 5120): ("cutlass", -1)}
 MIDM_OTHER_DEFAULT = ("cutlass", 1)
-_MID_CLASS = {"cudnn": "CudnnMmMxfp8GemmRunner", "cutlass": "CutlassMxfp8GemmRunner"}
 # mm_mxfp8's runner inputs: [a, b, a_scale, b_scale, out_dtype, out, workspace]
 _RESOLVE_LOCK = threading.Lock()
 
@@ -105,7 +104,9 @@ def _cudnn_workspace_bytes(runner, inputs, tactic) -> int:
         runner.forward(inputs, tactic=tactic)
     finally:
         _gb._gemm_workspace_at_least = at_least
-    assert asked, "FlashInfer's cuDNN MXFP8 execution no longer sizes its workspace through _gemm_workspace_at_least"
+    assert asked, (
+        "FlashInfer's cuDNN MXFP8 execution no longer sizes its workspace through _gemm_workspace_at_least"
+    )
     return max(16, max(asked))
 
 

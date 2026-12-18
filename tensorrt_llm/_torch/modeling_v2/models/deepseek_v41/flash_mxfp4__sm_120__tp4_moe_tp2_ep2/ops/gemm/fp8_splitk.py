@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
     csa2_q_norm,
 )
@@ -58,14 +58,15 @@ def act_qdq(x: torch.Tensor) -> torch.Tensor:
 
 
 def block_dequant(weight: torch.Tensor, scale32: torch.Tensor) -> torch.Tensor:
-    """FP32 values of an E4M3 `[N, K]` weight with raw 32x32 UE8M0 scales `[N/32, K/32]`."""
-    s = torch.exp2(scale32.float() - 127.0)
-    return weight.float() * s.repeat_interleave(32, 0).repeat_interleave(32, 1)
+    """FP64 values of an E4M3 `[N, K]` weight with raw 32x32 UE8M0 scales `[N/32, K/32]` (FP64: a code times
+    2^127 is finite, so no dequantized weight overflows before its product)."""
+    s = torch.exp2(scale32.double() - 127.0)
+    return weight.double() * s.repeat_interleave(32, 0).repeat_interleave(32, 1)
 
 
 def _matmul(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    with true_fp32_matmul():
-        return a @ w.t()
+    """`a @ w.T` in FP64 (exact products of the dequantized operands, a sum far below a bf16 step)."""
+    return a.double() @ w.double().t()
 
 
 def _assert_weight(weight: torch.Tensor, scale32: torch.Tensor, k_in: int) -> None:
@@ -134,7 +135,7 @@ class Fp8SplitkLinear(OpWrapper):
         return _sk.linear_fp8_smallm(x, weight, scale)
 
     def reference(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        """`act_qdq(x) @ block_dequant(weight, scale).T` in FP32, rounded once to bf16."""
+        """`act_qdq(x) @ block_dequant(weight, scale).T` in FP64, rounded to bf16."""
         return _matmul(act_qdq(x), block_dequant(weight, scale)).to(torch.bfloat16)
 
     def is_valid(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> None:
@@ -233,7 +234,7 @@ class Fp8SplitkWoA(OpWrapper):
     def reference(
         self, o: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, groups: int
     ) -> torch.Tensor:
-        """Each group's `act_qdq(o[:, g]) @ block_dequant(W_g).T` in FP32, side by side, rounded once to bf16."""
+        """Each group's `act_qdq(o[:, g]) @ block_dequant(W_g).T` in FP64, side by side, rounded to bf16."""
         t, g, width = o.shape
         w = block_dequant(weight, scale).view(groups, -1, width)
         return torch.cat([_matmul(act_qdq(o[:, i]), w[i]) for i in range(groups)], dim=1).to(

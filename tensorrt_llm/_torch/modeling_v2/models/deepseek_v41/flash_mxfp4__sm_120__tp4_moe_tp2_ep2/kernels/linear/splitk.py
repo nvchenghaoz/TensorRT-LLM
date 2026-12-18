@@ -282,9 +282,15 @@ def _num_sms(dev) -> int:
     return torch.cuda.get_device_properties(dev).multi_processor_count
 
 
+def device_index(dev) -> int:
+    """The CUDA device index of `dev` (the current device for a bare "cuda")."""
+    dev = torch.device(dev)
+    return dev.index if dev.index is not None else torch.cuda.current_device()
+
+
 def config(m: int, n: int, k: int, dev) -> tuple:
     """(BM, BN, BK, SPLIT, k_per_split, warps, stages, grid, red_grid) of an [m, k] x [n, k]^T call (cached)."""
-    key = (m, n, k)
+    key = (m, n, k, device_index(dev))  # the untuned split count reads the GPU's SM count
     c = _CFG.get(key)
     if c is not None:
         return c
