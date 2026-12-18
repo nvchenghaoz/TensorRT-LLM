@@ -50,11 +50,12 @@ def act_quant_ref(x: torch.Tensor) -> tuple:
 
 
 def act_qdq(x: torch.Tensor) -> torch.Tensor:
-    """FP32 `[M, K]`: `act_quant_ref(x)` dequantized."""
+    """FP64 `[M, K]`: `act_quant_ref(x)` dequantized (FP64: the largest bf16 rows quantize to the code 256 at scale
+    2^120, whose value 2^128 overflows FP32)."""
     m, k = x.shape
     codes, e = act_quant_ref(x)
-    s = torch.exp2(e.float() - 127.0).unsqueeze(-1)
-    return (codes.float().reshape(m, k // 32, 32) * s).reshape(m, k)
+    s = torch.exp2(e.double() - 127.0).unsqueeze(-1)
+    return (codes.double().reshape(m, k // 32, 32) * s).reshape(m, k)
 
 
 def block_dequant(weight: torch.Tensor, scale32: torch.Tensor) -> torch.Tensor:

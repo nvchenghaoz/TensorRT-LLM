@@ -48,8 +48,10 @@ def _weight(n, k, gen):
 # only the code 128 at [0, 0], against an activation of 2^120 (out[0, 0] = 1); block (1, 1) at byte 254 (2^127) only
 # the code 2 at [32, 32], against an activation of 0.5 (out[1, 32] = 2^127, though the dequantized weight 2 x 2^127
 # overflows FP32). Weight rows 0 and 32 hold nothing else; column 32 of x is zero but in row 1, and row 0 reads
-# nothing in block column 1, so every other output stays finite.
-_EXTREME_OUT = (((0, 0), 1.0), ((1, 32), 2.0**127))
+# nothing in block column 1. And the largest bf16 activation, 255 x 2^120 at [2, 64], quantizes to the code 256 at
+# scale 2^120 (2^128, past FP32) against the code 0.5 at [96, 64], scale byte 127: out[2, 96] = 2^127 (the rest of
+# row 2's block quantizes to 0, and column 64 of the weight is zero but in row 96). Every other output stays finite.
+_EXTREME_OUT = (((0, 0), 1.0), ((1, 32), 2.0**127), ((2, 96), 2.0**127))
 
 
 def _plant_extreme_scales(w, s32, x):
@@ -59,6 +61,8 @@ def _plant_extreme_scales(w, s32, x):
     s32[0, 0], s32[1, 1] = 0, 254
     x[0, 0], x[0, 32:64], x[:, 32] = 2.0**120, 0.0, 0.0
     x[1, 32] = 0.5
+    w[:, 64], w[96, 64], s32[3, 2] = 0.0, 0.5, 127
+    x[2, 64] = torch.finfo(torch.bfloat16).max
 
 
 @pytest.mark.parametrize(
