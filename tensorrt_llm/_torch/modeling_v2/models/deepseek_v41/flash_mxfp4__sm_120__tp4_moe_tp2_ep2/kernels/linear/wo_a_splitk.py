@@ -10,7 +10,8 @@ g = n0 // R and reads o[:, g, :] (row stride G*Din, column offset g*Din), K = Di
 the prologue. The split-K partials are summed in fixed index order: at BM = 16 (T <= 16) by the last CTA of each tile
 in the same launch (splitk's fold and counters); at BM = 32 by splitk._splitk_reduce_kernel.
 MAX_M < T <= MID_MAX_T: quant.quant_act(o) once, then the same kernel on the native block-scaled MMA reading those
-codes (QIN), + the reduce launch at SPLIT > 1 (MID_TUNED).
+codes (QIN), + the reduce launch at SPLIT > 1 (MID_TUNED). Every call runs the native block-scaled MMA
+(mx_kstep.py), the tensor core applying both scales.
 No float atomics: the result does not depend on CTA scheduling or concurrent streams.
 
 Numerics (wo_a(act_qdq_fp8(o)) summed in another order): o's 1x32 quantization is quant_act's (amax clamp 1e-4,
@@ -26,8 +27,8 @@ import triton.language as tl
 from . import counters as _counters
 from . import splitk as _sk
 from .mx_kstep import _mx_kstep, _mx_quant_tile, _mx_w_tile
-from .quant import _INV_FP8_MAX, _pow2_ceil_exp, quant_act
-from .splitk import _pf_weights, _splitk_reduce_kernel, _wsub
+from .quant import quant_act
+from .splitk import _pf_weights, _splitk_reduce_kernel
 
 MAX_M = 32
 MID_MAX_T = 128  # the largest decode graph: above it the attention runs its O-A on mxfp8_linear
@@ -56,14 +57,13 @@ def _wo_a_splitk_kernel(
     FOLD: tl.constexpr = False,
     SPLIT: tl.constexpr = 1,
     RR: tl.constexpr = 16,
-    MX: tl.constexpr = False,
     QIN: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     PDL_PF: tl.constexpr = False,
 ):
     """splitk._lin_fp8_splitk_kernel with block-diagonal grouping: tile pid_n's rows belong to group
     g = pid_n * BN // R, whose A operand is x[:, g*K : (g+1)*K] (x row stride XS).
-    QIN (MX only): x is quant_act(o)'s E4M3 codes [M, G*K] and qs_ptr its UE8M0 bytes [M, G*K/32]."""
+    QIN: x is quant_act(o)'s E4M3 codes [M, G*K] and qs_ptr its UE8M0 bytes [M, G*K/32]."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -88,67 +88,37 @@ def _wo_a_splitk_kernel(
     mmask = rm < M
     KB: tl.constexpr = BK // 32
     rb = tl.arange(0, KB)
-    rc = tl.arange(0, 32)
     rk = tl.arange(0, BK)
-    nb0 = pid_n * (BN // 32)
-    acc0 = tl.zeros((BM, 32), dtype=tl.float32)
     acc1 = tl.zeros((BM, 32), dtype=tl.float32)
     acc2 = tl.zeros((BM, 32), dtype=tl.float32)
     acc3 = tl.zeros((BM, 32), dtype=tl.float32)
     k_lo = pid_k * k_per_split
     k_hi = tl.minimum(k_lo + k_per_split, K)
-    xrow = x_ptr + rm[:, None, None].to(tl.int64) * XS + g * K
-    if MX:
-        acc = tl.zeros((BM, BN), dtype=tl.float32)
-        xrow2 = x_ptr + rm[:, None].to(tl.int64) * XS + g * K
-        rnw = n0 + tl.arange(0, BN)
-        for k0 in range(k_lo, k_hi, BK):
-            if QIN:
-                q8 = tl.load(xrow2 + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0)
-                e = tl.load(
-                    qs_ptr + rm[:, None] * (XS // 32) + g * (K // 32) + (k0 // 32 + rb)[None, :],
-                    mask=mmask[:, None],
-                    other=127,
-                )
-            else:
-                x = tl.load(xrow2 + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0).to(
-                    tl.float32
-                )
-                q8, e = _mx_quant_tile(x)
-            wt, sw = _mx_w_tile(w_ptr, ws_ptr, rnw, k0, K, WSK, BK)
-            acc = _mx_kstep(acc, q8, e, wt, sw)
-        if BN == 32:
-            acc0 = acc
-        elif BN == 64:
-            acc0, acc1 = tl.split(tl.permute(tl.reshape(acc, [BM, 2, 32]), [0, 2, 1]))
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    xrow = x_ptr + rm[:, None].to(tl.int64) * XS + g * K
+    rnw = n0 + tl.arange(0, BN)
+    for k0 in range(k_lo, k_hi, BK):
+        if QIN:
+            q8 = tl.load(xrow + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0)
+            e = tl.load(
+                qs_ptr + rm[:, None] * (XS // 32) + g * (K // 32) + (k0 // 32 + rb)[None, :],
+                mask=mmask[:, None],
+                other=127,
+            )
         else:
-            a4 = tl.reshape(tl.permute(tl.reshape(acc, [BM, 4, 32]), [0, 2, 1]), [BM, 32, 2, 2])
-            ev, od = tl.split(a4)  # j = 2a + b: b = 0 / 1
-            acc0, acc2 = tl.split(ev)
-            acc1, acc3 = tl.split(od)
+            x = tl.load(xrow + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
+            q8, e = _mx_quant_tile(x)
+        wt, sw = _mx_w_tile(w_ptr, ws_ptr, rnw, k0, K, WSK, BK)
+        acc = _mx_kstep(acc, q8, e, wt, sw)
+    if BN == 32:
+        acc0 = acc
+    elif BN == 64:
+        acc0, acc1 = tl.split(tl.permute(tl.reshape(acc, [BM, 2, 32]), [0, 2, 1]))
     else:
-        for k0 in range(k_lo, k_hi, BK):
-            kx = k0 + rb[None, :, None] * 32 + rc[None, None, :]  # [1, KB, 32]
-            x = tl.load(xrow + kx, mask=mmask[:, None, None], other=0.0).to(tl.float32)
-            amax = tl.maximum(tl.max(tl.abs(x), axis=2), 1e-4)  # [BM, KB]
-            e = _pow2_ceil_exp(amax * _INV_FP8_MAX)
-            s = (e << 23).to(tl.float32, bitcast=True)
-            inv = ((254 - e) << 23).to(tl.float32, bitcast=True)  # 1/s, exact
-            q = x * inv[:, :, None]
-            q = tl.minimum(tl.maximum(q, -448.0), 448.0)
-            q8 = q.to(tl.float8e4nv)
-            kb = k0 // 32 + rb
-            xq = q8.to(tl.float32) * s[:, :, None]  # exact
-            a, b = _wsub(xq, ws_ptr, w_ptr, nb0, kb, rk, k0, K, WSK, BM, BK)
-            acc0 = tl.dot(a, b, acc0)
-            if BN >= 64:
-                a, b = _wsub(xq, ws_ptr, w_ptr, nb0 + 1, kb, rk, k0, K, WSK, BM, BK)
-                acc1 = tl.dot(a, b, acc1)
-            if BN >= 128:
-                a, b = _wsub(xq, ws_ptr, w_ptr, nb0 + 2, kb, rk, k0, K, WSK, BM, BK)
-                acc2 = tl.dot(a, b, acc2)
-                a, b = _wsub(xq, ws_ptr, w_ptr, nb0 + 3, kb, rk, k0, K, WSK, BM, BK)
-                acc3 = tl.dot(a, b, acc3)
+        a4 = tl.reshape(tl.permute(tl.reshape(acc, [BM, 4, 32]), [0, 2, 1]), [BM, 32, 2, 2])
+        ev, od = tl.split(a4)  # j = 2a + b: b = 0 / 1
+        acc0, acc2 = tl.split(ev)
+        acc1, acc3 = tl.split(od)
     om = mmask[:, None]
     rn = n0 + tl.arange(0, 32)
     if ONE:
@@ -190,12 +160,12 @@ def _wo_a_splitk_kernel(
                 tl.store(c_ptr + tile, 0)
 
 
-# (N, K, BM) -> (BN, BK, SPLIT, warps, stages, MX): one TP4 rank's wo_a (G_local = 2, R = 1024, Din = 4096), from
-# a graph-replay sweep with L2 flushed (MX mainloop): T = 1/8/16 8.37/8.66/9.05 us, T = 32 9.64 us.
+# (N, K, BM) -> (BN, BK, SPLIT, warps, stages): one TP4 rank's wo_a (G_local = 2, R = 1024, Din = 4096), from a
+# graph-replay sweep with L2 flushed: T = 1/8/16 8.37/8.66/9.05 us, T = 32 9.64 us.
 # SPLIT stays 8 (SPLIT 4 doubles the FP32 chain and the error against an FP64 reference).
 TUNED: dict[tuple, tuple] = {
-    (2048, 4096, 16): (32, 64, 8, 4, 4, 1),  # T <= 16: 512 CTAs, folded reduce (one launch)
-    (2048, 4096, 32): (64, 64, 8, 4, 3, 1),  # 16 < T <= 32: GEMM + reduce
+    (2048, 4096, 16): (32, 64, 8, 4, 4),  # T <= 16: 512 CTAs, folded reduce (one launch)
+    (2048, 4096, 32): (64, 64, 8, 4, 3),  # 16 < T <= 32: GEMM + reduce
 }
 # ---- mid T (MAX_M < T <= MID_MAX_T): o quantized once by quant_act, the GEMM reads the codes (QIN) through
 # mx_kstep's k-loop, partials summed in index order by the reduce launch (the in-launch fold was slower at every
@@ -223,7 +193,7 @@ def pick(m: int, n: int, k: int, r: int, dev) -> tuple:
     """(BM, BN, BK, SPLIT, k_per_split, warps, stages, grid, red_grid, qin); tiles never straddle groups."""
     if m > MAX_M:
         bm, bn, bk, split, warps, stages = next(c for t_max, c in MID_TUNED[(n, k)] if m <= t_max)
-        mx, qin = 1, True
+        qin = True
     else:
         bm = _sk.bm_of(m)
         cfg = TUNED.get((n, k, bm))
@@ -231,11 +201,11 @@ def pick(m: int, n: int, k: int, r: int, dev) -> tuple:
         if cfg is None:
             bn = 32
             bk = 128 if (bm <= 16 and k % 128 == 0) else 64
-            warps, stages, mx = 4, 3, 0
+            warps, stages = 4, 3
             tiles = (n // bn) * triton.cdiv(m, bm)
             split = min(16, triton.cdiv(2 * _sk._num_sms(dev), tiles))
         else:
-            bn, bk, split, warps, stages, mx = cfg
+            bn, bk, split, warps, stages = cfg
     assert n % bn == 0 and r % bn == 0 and k % bk == 0, (n, r, k, bn, bk)
     nk = k // bk
     split = max(1, min(split, nk))
@@ -243,7 +213,7 @@ def pick(m: int, n: int, k: int, r: int, dev) -> tuple:
     split = triton.cdiv(k, kps)
     grid = (n // bn, split, triton.cdiv(m, bm))
     red = (triton.cdiv(m * n, _sk._RED_BLOCK),)
-    return bm, bn, bk, split, kps, warps, stages, grid, red, mx, qin
+    return bm, bn, bk, split, kps, warps, stages, grid, red, qin
 
 
 def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) -> torch.Tensor:
@@ -256,7 +226,7 @@ def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) 
     c = _CFG.get(key)
     if c is None:
         c = _CFG[key] = pick(t, n, din, r, o.device)
-    bm, bn, bk, split, kps, warps, stages, grid, red, mx, qin = c
+    bm, bn, bk, split, kps, warps, stages, grid, red, qin = c
     out = torch.empty((t, n), device=o.device, dtype=torch.bfloat16)
     part = torch.empty((split, t, n), device=o.device, dtype=torch.float32) if split > 1 else out
     x, qs = o, out
@@ -286,7 +256,6 @@ def wo_a_splitk(o: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int) 
         FOLD=folded,
         SPLIT=split if folded else 1,
         RR=min(_sk.FOLD_RR, bm) if folded else 16,
-        MX=bool(mx),
         QIN=qin,
         **(_sk._PDL_KW if t <= MAX_M else {}),
         num_warps=warps,

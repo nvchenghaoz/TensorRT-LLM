@@ -178,6 +178,8 @@ def sink_attention_reference(
                 1,
             )
             valid = torch.cat([valid, m >= 0], 1)
+        # a masked slot reads row 0 (the clamp): zero it, so whatever that row holds (a NaN byte too) adds nothing
+        kv = kv.masked_fill(~valid[..., None], 0.0)
         s = torch.einsum("nhd,nkd->nhk", q[lo:hi].float(), kv) * scale
         s = s.masked_fill(~valid[:, None, :], float("-inf"))
         mx = torch.maximum(s.amax(-1, keepdim=True), s32[None, :, None])

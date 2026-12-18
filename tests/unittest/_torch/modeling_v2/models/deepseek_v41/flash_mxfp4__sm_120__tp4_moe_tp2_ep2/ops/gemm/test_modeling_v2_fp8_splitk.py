@@ -21,17 +21,22 @@ __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, e4m3_weight, gen_for, spread_rows  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.fp8_splitk import (  # noqa: E501
-    fp8_splitk_linear,
-    fp8_splitk_linear_rmsnorm,
-    fp8_splitk_wo_a,
-    raw_block_scales,
-)
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
-    reason="sm_120 (RTX PRO 6000): the target's split-K kernels",
-)
+if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+    # before the target import, which loads the sm_120 native library
+    pytest.skip("sm_120 (RTX PRO 6000): the target's split-K kernels", allow_module_level=True)
+
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget  # noqa: E402
+
+try:
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.fp8_splitk import (  # noqa: E501
+        fp8_splitk_linear,
+        fp8_splitk_linear_rmsnorm,
+        fp8_splitk_wo_a,
+        raw_block_scales,
+    )
+except NoTarget as error:  # an SM120 build without this target's library; a broken one still fails
+    pytest.skip(str(error), allow_module_level=True)
 
 
 def _weight(n, k, gen):
@@ -40,17 +45,35 @@ def _weight(n, k, gen):
     return w, raw_block_scales(row_scales)
 
 
+def _plant_extreme_scales(w, s32, x):
+    """Both ends of the UE8M0 range, each with a finite exact product: weight block (0, 0) at scale byte 0 (2^-127)
+    holds only the code 128 at [0, 0], against an activation of 2^120 (out[0, 0] = 1); block (1, 1) at byte 254
+    (2^127) only the code 2^-9 at [32, 32], against an activation of 2 (out[1, 32] = 2^119). Weight rows 0 and 32
+    hold nothing else, and row 0 of x reads nothing in block column 1."""
+    w[:64, :64] = 0.0
+    w[0], w[32] = 0.0, 0.0
+    w[0, 0], w[32, 32] = 128.0, 2.0**-9
+    s32[0, 0], s32[1, 1] = 0, 254
+    x[0, 0], x[0, 32:64], x[1, 32] = 2.0**120, 0.0, 2.0
+
+
 @pytest.mark.parametrize(
     "cell", fp8_splitk_linear.CELLS, ids=[c.why[:48] for c in fp8_splitk_linear.CELLS]
 )
 def test_splitk_linear_cells(cell, certifying):  # noqa: F811
+    """Two calls with different rows: a folded reduce leaves its counters at zero for the next call."""
     certifying(fp8_splitk_linear)
     s, gen = cell.spec, gen_for(cell)
     w, s32 = _weight(s["n"], s["k"], gen)
-    x = spread_rows(s["m"], s["k"], gen)
-    got = fp8_splitk_linear(x, w, s32)
-    assert got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
-    assert_within_ulp(got, fp8_splitk_linear.reference(x, w, s32), element_ulp=2.0, rms_ulp=0.5)
+    for _ in range(2):
+        x = spread_rows(s["m"], s["k"], gen)
+        if s.get("extreme"):
+            _plant_extreme_scales(w, s32, x)
+        got = fp8_splitk_linear(x, w, s32)
+        assert got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
+        assert_within_ulp(got, fp8_splitk_linear.reference(x, w, s32), element_ulp=2.0, rms_ulp=0.5)
+        if s.get("extreme"):
+            assert got[0, 0].item() == 1.0 and got[1, 32].item() == 2.0**119
 
 
 @pytest.mark.parametrize(

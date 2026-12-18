@@ -13,11 +13,10 @@ Numerics (the reference's math, summed in another order):
   * each CTA quantizes its x[:, k-slice] exactly as quant.quant_act does (1x32 blocks, amax clamp 1e-4,
     s = 2**ceil(log2(amax * fp32(1/448))) from the exponent bits, clamp +-448, E4M3 RNE), computing x / s as
     x * (1/s): s is a power of two, so the codes and UE8M0 scales are bitwise quant_act's;
-  * MX mainloop (every TUNED row): tl.dot_scaled over the [BM, BN] tile per k-step on E4M3 codes and UE8M0 bytes (the
-    32x32 weight scale broadcast to its rows); every product is exact, FP32 accumulation per CTA over its K slice,
-    then the S partials summed in index order 0..S-1, one BF16 rounding;
-  * BF16 mainloop (shapes not in TUNED: the index Q-B): the weight's 32x32 block scale is folded into the activation
-    (A = code_x * 2^ex * 2^ew, exact in BF16; B = the raw E4M3 code, exact in BF16): the same exact products.
+  * the mainloop (every shape): tl.dot_scaled over the [BM, BN] tile per k-step on E4M3 codes and UE8M0 bytes (the
+    32x32 weight scale broadcast to its rows), the tensor core applying both scales: every product is exact for every
+    scale byte, FP32 accumulation per CTA over its K slice, then the S partials summed in index order 0..S-1, one
+    BF16 rounding.
 
 PDL: the GEMM launches with the programmatic attribute; every CTA first L2-prefetches the first
 k-step of its weight tile (and its block-scale rows), then griddepcontrol.wait, then launch_dependents. Only weights
@@ -32,7 +31,6 @@ import triton.language as tl
 
 from . import counters as _counters
 from .mx_kstep import _mx_kstep, _mx_quant_tile, _mx_w_tile
-from .quant import _INV_FP8_MAX, _pow2_ceil_exp
 from .rmsnorm import _eps, _inv, _norm_row, _warps
 
 MAX_M = 32  # BM 16 / 32 tiles
@@ -85,18 +83,6 @@ def _pf_weights(w_ptr, ws_ptr, n0, K, WSK, k_lo, k_hi, BN: tl.constexpr, BK: tl.
 
 
 @triton.jit
-def _wsub(xq, ws_ptr, w_ptr, nb, kb, rk, k0, K, WSK, BM: tl.constexpr, BK: tl.constexpr):
-    """A (x code * 2^ex * 2^ew, BF16 [BM, BK]) and B^T (weight codes, BF16 [BK, 32]) for weight rows
-    32*nb .. 32*nb+31."""
-    sw = tl.load(ws_ptr + nb * WSK + kb).to(tl.int32)  # [KB] UE8M0
-    f = (sw << 23).to(tl.float32, bitcast=True)
-    a = tl.reshape((xq * f[None, :, None]).to(tl.bfloat16), (BM, BK))
-    rn = nb * 32 + tl.arange(0, 32)
-    w = tl.load(w_ptr + rn[:, None].to(tl.int64) * K + (k0 + rk)[None, :]).to(tl.bfloat16)
-    return a, tl.trans(w)
-
-
-@triton.jit
 def _lin_fp8_splitk_kernel(
     x_ptr,
     w_ptr,
@@ -116,13 +102,12 @@ def _lin_fp8_splitk_kernel(
     FOLD: tl.constexpr = False,
     SPLIT: tl.constexpr = 1,
     RR: tl.constexpr = 16,
-    MX: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     PDL_PF: tl.constexpr = False,
 ):
-    """MX: the k-loop runs the native block-scaled MMA (mx_kstep.py); its accumulator is split into acc0..acc3 after
-    the loop, so the epilogue below is unchanged. FOLD: the last split CTA of a tile sums the partials (see the
-    module docstring) and stores bf16 of the sum."""
+    """The k-loop runs the native block-scaled MMA (mx_kstep.py); its accumulator is split into acc0..acc3 (32 columns
+    each) for the epilogue. FOLD: the last split CTA of a tile sums the partials (see the module docstring) and stores
+    bf16 of the sum."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -143,60 +128,29 @@ def _lin_fp8_splitk_kernel(
         tl.extra.cuda.gdc_launch_dependents()  # the trigger, right after the wait
     rm = pid_m * BM + tl.arange(0, BM)
     mmask = rm < M
-    KB: tl.constexpr = BK // 32
-    rb = tl.arange(0, KB)
-    rc = tl.arange(0, 32)
     rk = tl.arange(0, BK)
-    nb0 = pid_n * (BN // 32)
-    acc0 = tl.zeros((BM, 32), dtype=tl.float32)
     acc1 = tl.zeros((BM, 32), dtype=tl.float32)
     acc2 = tl.zeros((BM, 32), dtype=tl.float32)
     acc3 = tl.zeros((BM, 32), dtype=tl.float32)
     k_lo = pid_k * k_per_split
     k_hi = tl.minimum(k_lo + k_per_split, K)
-    xrow = x_ptr + rm[:, None, None].to(tl.int64) * K
-    if MX:
-        acc = tl.zeros((BM, BN), dtype=tl.float32)
-        xrow2 = x_ptr + rm[:, None].to(tl.int64) * K
-        rnw = pid_n * BN + tl.arange(0, BN)
-        for k0 in range(k_lo, k_hi, BK):
-            x = tl.load(xrow2 + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
-            q8, e = _mx_quant_tile(x)
-            wt, sw = _mx_w_tile(w_ptr, ws_ptr, rnw, k0, K, WSK, BK)
-            acc = _mx_kstep(acc, q8, e, wt, sw)
-        if BN == 32:
-            acc0 = acc
-        elif BN == 64:
-            acc0, acc1 = tl.split(tl.permute(tl.reshape(acc, [BM, 2, 32]), [0, 2, 1]))
-        else:
-            a4 = tl.reshape(tl.permute(tl.reshape(acc, [BM, 4, 32]), [0, 2, 1]), [BM, 32, 2, 2])
-            ev, od = tl.split(a4)  # j = 2a + b: b = 0 / 1
-            acc0, acc2 = tl.split(ev)
-            acc1, acc3 = tl.split(od)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    xrow = x_ptr + rm[:, None].to(tl.int64) * K
+    rnw = pid_n * BN + tl.arange(0, BN)
+    for k0 in range(k_lo, k_hi, BK):
+        x = tl.load(xrow + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0).to(tl.float32)
+        q8, e = _mx_quant_tile(x)
+        wt, sw = _mx_w_tile(w_ptr, ws_ptr, rnw, k0, K, WSK, BK)
+        acc = _mx_kstep(acc, q8, e, wt, sw)
+    if BN == 32:
+        acc0 = acc
+    elif BN == 64:
+        acc0, acc1 = tl.split(tl.permute(tl.reshape(acc, [BM, 2, 32]), [0, 2, 1]))
     else:
-        for k0 in range(k_lo, k_hi, BK):
-            # ---- activation tile, quantized as quant._fp8_quant_kernel (bitwise codes and scales) ----
-            kx = k0 + rb[None, :, None] * 32 + rc[None, None, :]  # [1, KB, 32]
-            x = tl.load(xrow + kx, mask=mmask[:, None, None], other=0.0).to(tl.float32)
-            amax = tl.maximum(tl.max(tl.abs(x), axis=2), 1e-4)  # [BM, KB]
-            e = _pow2_ceil_exp(amax * _INV_FP8_MAX)
-            s = (e << 23).to(tl.float32, bitcast=True)
-            inv = ((254 - e) << 23).to(tl.float32, bitcast=True)  # 1/s, exact
-            q = x * inv[:, :, None]
-            q = tl.minimum(tl.maximum(q, -448.0), 448.0)
-            q8 = q.to(tl.float8e4nv)
-            kb = k0 // 32 + rb
-            xq = q8.to(tl.float32) * s[:, :, None]  # exact
-            a, b = _wsub(xq, ws_ptr, w_ptr, nb0, kb, rk, k0, K, WSK, BM, BK)
-            acc0 = tl.dot(a, b, acc0)
-            if BN >= 64:
-                a, b = _wsub(xq, ws_ptr, w_ptr, nb0 + 1, kb, rk, k0, K, WSK, BM, BK)
-                acc1 = tl.dot(a, b, acc1)
-            if BN >= 128:
-                a, b = _wsub(xq, ws_ptr, w_ptr, nb0 + 2, kb, rk, k0, K, WSK, BM, BK)
-                acc2 = tl.dot(a, b, acc2)
-                a, b = _wsub(xq, ws_ptr, w_ptr, nb0 + 3, kb, rk, k0, K, WSK, BM, BK)
-                acc3 = tl.dot(a, b, acc3)
+        a4 = tl.reshape(tl.permute(tl.reshape(acc, [BM, 4, 32]), [0, 2, 1]), [BM, 32, 2, 2])
+        ev, od = tl.split(a4)  # j = 2a + b: b = 0 / 1
+        acc0, acc2 = tl.split(ev)
+        acc1, acc3 = tl.split(od)
     om = mmask[:, None]
     rn = pid_n * BN + tl.arange(0, 32)
     if ONE:
@@ -293,21 +247,24 @@ def _reduce_norm_kernel(
     _norm_row(xf, w_ptr, out_ptr + row * so, offs, m, inv_d, eps, row)
 
 
-# (N, K, BM) -> (BN, BK, SPLIT, warps, stages, MX): one TP4 rank's attention projections, from graph-replay sweeps
-# with the weights streamed from DRAM (the MX mainloop wins at every shape and both BMs). us/call (M=8 | M=32), BF16
-# mainloop -> MX. wq_a / wkv: the two row views of wq_a || wkv; wq_b: this rank's heads; wo_b: this rank's K columns.
-# Other shapes (the replicated index Q-B, 4096 x 1280) take the BF16 mainloop at `config`'s untuned default.
+# (N, K, BM) -> (BN, BK, SPLIT, warps, stages): one TP4 rank's attention projections, from graph-replay sweeps with
+# the weights streamed from DRAM. us/call (M=8 | M=32), a BF16 mainloop (the weight scale folded into the activation)
+# -> this block-scaled one. wq_a / wkv: the two row views of wq_a || wkv; wq_b: this rank's heads; wo_b: this rank's
+# K columns. Other shapes (the replicated index Q-B at <= 16 rows) take `config`'s untuned default tile.
 TUNED: dict[tuple, tuple] = {
     # BM=16 (M <= 16), from M=8
-    (1280, 5120, 16): (32, 64, 8, 4, 4, 1),  # wq_a   7.77 -> 7.19
-    (512, 5120, 16): (32, 128, 16, 4, 3, 1),  # wkv    5.47 -> 4.90
-    (8192, 1280, 16): (64, 128, 1, 4, 4, 1),  # wq_b   10.21 -> 9.53
-    (5120, 2048, 16): (32, 64, 8, 4, 4, 1),  # wo_b   10.13 -> 9.85
+    (1280, 5120, 16): (32, 64, 8, 4, 4),  # wq_a   7.77 -> 7.19
+    (512, 5120, 16): (32, 128, 16, 4, 3),  # wkv    5.47 -> 4.90
+    (8192, 1280, 16): (64, 128, 1, 4, 4),  # wq_b   10.21 -> 9.53
+    (5120, 2048, 16): (32, 64, 8, 4, 4),  # wo_b   10.13 -> 9.85
     # BM=32 (16 < M <= 32), from M=32
-    (1280, 5120, 32): (64, 64, 16, 4, 3, 1),  # 9.49 -> 8.66
-    (512, 5120, 32): (32, 64, 16, 4, 4, 1),  # 6.67 -> 5.94
-    (8192, 1280, 32): (64, 64, 2, 4, 3, 1),  # 12.53 -> 11.42
-    (5120, 2048, 32): (128, 64, 8, 4, 4, 1),  # 12.29 -> 11.46
+    (1280, 5120, 32): (64, 64, 16, 4, 3),  # 9.49 -> 8.66
+    (512, 5120, 32): (32, 64, 16, 4, 4),  # 6.67 -> 5.94
+    (8192, 1280, 32): (64, 64, 2, 4, 3),  # 12.53 -> 11.42
+    (5120, 2048, 32): (128, 64, 8, 4, 4),  # 12.29 -> 11.46
+    # the replicated index Q-B at 17..32 rows, from a sweep at M = 17 / 20 / 24 / 28 / 32 (us, untuned default ->
+    # this): 6.93 / 7.00 / 7.36 / 8.26 / 8.88 -> 5.40 / 5.48 / 5.67 / 5.81 / 5.91
+    (4096, 1280, 32): (128, 64, 4, 4, 4),
 }
 _RED_BLOCK = 512
 # The fold (one launch) at BM = 16 only: it beats GEMM + reduce at every TP4 shape in graph replay;
@@ -326,28 +283,28 @@ def _num_sms(dev) -> int:
 
 
 def config(m: int, n: int, k: int, dev) -> tuple:
-    """(BM, BN, BK, SPLIT, k_per_split, warps, stages, grid, red_grid, mx) of an [m, k] x [n, k]^T call (cached)."""
+    """(BM, BN, BK, SPLIT, k_per_split, warps, stages, grid, red_grid) of an [m, k] x [n, k]^T call (cached)."""
     key = (m, n, k)
     c = _CFG.get(key)
     if c is not None:
         return c
     bm = bm_of(m)
     cfg = TUNED.get((n, k, bm))
-    if cfg is None:  # untuned shape: the sweep's typical winner (BF16 mainloop)
+    if cfg is None:  # untuned shape: narrow tiles, about two CTAs per SM
         bn = 32
         bk = 128 if (bm <= 16 and k % 128 == 0) else 64
-        warps, stages, mx = 4, 3, 0
+        warps, stages = 4, 3
         tiles = (n // bn) * triton.cdiv(m, bm)
         split = min(16, triton.cdiv(2 * _num_sms(dev), tiles))
     else:
-        bn, bk, split, warps, stages, mx = cfg
+        bn, bk, split, warps, stages = cfg
     nk = k // bk
     split = max(1, min(split, nk))
     kps = triton.cdiv(nk, split) * bk
     split = triton.cdiv(k, kps)  # no empty splits
     grid = (n // bn, split, triton.cdiv(m, bm))
     red = (triton.cdiv(m * n, _RED_BLOCK),)
-    c = _CFG[key] = (bm, bn, bk, split, kps, warps, stages, grid, red, mx)
+    c = _CFG[key] = (bm, bn, bk, split, kps, warps, stages, grid, red)
     return c
 
 
@@ -358,7 +315,7 @@ def supported(n: int, k: int) -> bool:
 
 def _launch(x2, w, s, part, out, c, partials: bool) -> bool:
     """One GEMM launch; returns whether its reduce was folded into it."""
-    bm, bn, bk, split, kps, warps, stages, grid, _, mx = c
+    bm, bn, bk, split, kps, warps, stages, grid, _ = c
     m, k = x2.shape
     n = w.shape[0]
     fold = split > 1 and not partials and bm <= FOLD_MAX_BM
@@ -382,7 +339,6 @@ def _launch(x2, w, s, part, out, c, partials: bool) -> bool:
         FOLD=fold,
         SPLIT=split if fold else 1,
         RR=min(FOLD_RR, bm),
-        MX=bool(mx),
         **pdl_kwargs(n, k, bm),
         num_warps=warps,
         num_stages=stages,

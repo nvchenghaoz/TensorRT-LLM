@@ -26,6 +26,10 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <mutex>
+#include <set>
+#include <utility>
+
 // The SM120 kernel (csa2_mxfp8_low_m_gemm_kernel below) only uses sm_90-level cluster / bulk-copy / st.async features
 // and the sm_89 m16n8k32 e4m3 mma.sync, so any sm_120 target (120, 120a, 120f) builds it.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200)
@@ -41,6 +45,40 @@ namespace kernels
 
 // Device helpers: copies of those in minimax_m3/csrc/m3/mxfp8LowMGemm.cu.
 namespace cg = cooperative_groups;
+
+bool csa2ConfigureKernel(void const* kernel)
+{
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return false;
+    }
+    static std::mutex mutex;
+    static std::set<std::pair<void const*, int>> configured;
+    std::lock_guard<std::mutex> const lock(mutex);
+    if (configured.count({kernel, device}) != 0)
+    {
+        return true;
+    }
+    int maxOptin = 0;
+    cudaFuncAttributes attrs = {};
+    // Prefer the full shared-memory carveout so several CTAs share an SM (one-wave weight streaming).
+    bool const ok = cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess
+        && cudaFuncGetAttributes(&attrs, kernel) == cudaSuccess
+        && cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+               maxOptin - static_cast<int>(attrs.sharedSizeBytes))
+            == cudaSuccess
+        && cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared)
+            == cudaSuccess;
+    if (!ok)
+    {
+        cudaGetLastError();
+        return false;
+    }
+    configured.insert({kernel, device});
+    return true;
+}
 
 namespace
 {
@@ -274,11 +312,10 @@ __device__ __forceinline__ void csa2_qnorm_quant_row(__nv_bfloat16 const* __rest
 #endif
 }
 
-// STAGES: the CTA's K slice is split into STAGES consecutive sub-slices, each bulk-copied (in order) onto its own
-// mbarrier; all warps consume stage s while later stages are still arriving.
+// The CTA's K slice (weight rows and their scale chunks) is bulk-copied onto one mbarrier.
 // NORM: x is the raw (un-normalized) K = 1280 row view; the CTA applies q_norm in-kernel (csa2_qnorm_quant_row).
 // PF: the instance carries the L2 prefetch of the next kernel's weights; PF = false instances compile it out.
-template <int WARPS, int CLUSTER_K, int RT, int STAGES, bool NORM = false, bool PF = false>
+template <int WARPS, int CLUSTER_K, int RT, bool NORM = false, bool PF = false>
 __global__ void __launch_bounds__(WARPS * 32) csa2_mxfp8_low_m_gemm_kernel(__nv_bfloat16 const* __restrict__ x,
     int ldx, int M, int N, int K, uint8_t const* __restrict__ w, uint8_t const* __restrict__ wsf, int num_k_tiles,
     __nv_bfloat16* __restrict__ out, int ldo, __nv_bfloat16* __restrict__ out2, int ldo2, int n_split,
@@ -289,7 +326,7 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_mxfp8_low_m_gemm_kernel(__nv_
     constexpr int kRows = 16 * RT;
     constexpr int kTile = kRows * 8;
     extern __shared__ __align__(128) uint8_t smem[];
-    __shared__ __align__(8) uint64_t bar[STAGES];
+    __shared__ __align__(8) uint64_t bar;
     __shared__ __align__(8) uint64_t red_bar;
 
     int rank = 0;
@@ -315,29 +352,19 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_mxfp8_low_m_gemm_kernel(__nv_
     float* cluster_red = reinterpret_cast<float*>(xc_s + ((M * kc_blocks + 15) / 16) * 16); // [CK-1][kRows*M]
     float* red = red_aliased ? reinterpret_cast<float*>(w_s) : cluster_red + (CLUSTER_K - 1) * live;
 
-    int const kcs = kc / STAGES;         // columns per stage
-    int const kcbs = kc_blocks / STAGES; // 32-blocks per stage
-    int const chunks_s = kcbs / 4;       // scale chunks per stage and row tile
-    uint32_t const stage_bytes = kRows * kcs + RT * chunks_s * 256u;
+    int const chunks = kc_blocks / 4; // scale chunks per row tile
+    uint32_t const slice_bytes = kRows * kc + RT * chunks * 256u;
     if (threadIdx.x == 0)
     {
-#pragma unroll
-        for (int s = 0; s < STAGES; ++s)
-        {
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(smem_u32(&bar[s])));
-        }
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(smem_u32(&bar)));
         if (CLUSTER_K > 1 && rank == 0)
         {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(smem_u32(&red_bar)));
         }
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-#pragma unroll
-        for (int s = 0; s < STAGES; ++s)
-        {
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(&bar[s])),
-                         "r"(stage_bytes)
-                         : "memory");
-        }
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(&bar)),
+                     "r"(slice_bytes)
+                     : "memory");
         if (CLUSTER_K > 1 && rank == 0)
         {
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(&red_bar)),
@@ -353,24 +380,18 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_mxfp8_low_m_gemm_kernel(__nv_
     // Weight rows and scale chunks do not depend on the producer kernel: stage them before the PDL wait.
     if (warp == 0)
     {
-        int const chunks = kc_blocks / 4;
-#pragma unroll
-        for (int s = 0; s < STAGES; ++s)
+        for (int r = lane; r < kRows; r += 32)
         {
-            for (int r = lane; r < kRows; r += 32)
-            {
-                bulk_g2s(w_s + r * row_stride + s * kcs, w + static_cast<int64_t>(row0 + r) * K + k_begin + s * kcs,
-                    kcs, &bar[s]);
-            }
-            for (int t = lane; t < RT * chunks_s; t += 32)
-            {
-                int const rt = t / chunks_s;
-                int const c = s * chunks_s + t % chunks_s;
-                int const rr = row0 + 16 * rt;
-                int64_t const sf_base = static_cast<int64_t>(rr / 128) * num_k_tiles * 512 + (rr % 32) * 16;
-                bulk_g2s(sf_s + (rt * chunks + c) * 256, wsf + sf_base + static_cast<int64_t>(kb_begin / 4 + c) * 512,
-                    256, &bar[s]);
-            }
+            bulk_g2s(w_s + r * row_stride, w + static_cast<int64_t>(row0 + r) * K + k_begin, kc, &bar);
+        }
+        for (int t = lane; t < RT * chunks; t += 32)
+        {
+            int const rt = t / chunks;
+            int const c = t % chunks;
+            int const rr = row0 + 16 * rt;
+            int64_t const sf_base = static_cast<int64_t>(rr / 128) * num_k_tiles * 512 + (rr % 32) * 16;
+            bulk_g2s(sf_s + (rt * chunks + c) * 256, wsf + sf_base + static_cast<int64_t>(kb_begin / 4 + c) * 512, 256,
+                &bar);
         }
     }
     if (ctl.trigger_at_start)
@@ -481,20 +502,17 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_mxfp8_low_m_gemm_kernel(__nv_
     int const g = lane >> 2;
     int const j = lane & 3;
     int const col0 = 2 * j;
-    int const bps = kcbs / WARPS; // blocks per warp and stage
-    int const chunks = kc_blocks / 4;
+    int const bps = kc_blocks / WARPS; // blocks per warp
     float acc[RT][4] = {};
-    for (int s = 0; s < STAGES; ++s)
-    {
-    mbar_wait(&bar[s], 0);
-    if (PF && s == STAGES - 1 && ctl.pf_pos == 1 && warp == 0)
+    mbar_wait(&bar, 0);
+    if (PF && ctl.pf_pos == 1 && warp == 0)
     {
         csa2_l2_prefetch(pf, lane);
     }
 #pragma unroll 2
     for (int i = 0; i < bps; ++i)
     {
-        int const b = s * kcbs + warp * bps + i;
+        int const b = warp * bps + i;
         int const kb = kb_begin + b;
         uint2 const xb = g < M ? *reinterpret_cast<uint2 const*>(xq_s + g * kc + b * 32 + 8 * j) : make_uint2(0, 0);
         float const xs0 = col0 < M ? pow2_from_ue8m0(xc_s[col0 * kc_blocks + b]) : 0.f;
@@ -511,12 +529,13 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_mxfp8_low_m_gemm_kernel(__nv_
             float const wsb = pow2_from_ue8m0(sft[(g + 8) * 16]);
             float d[4];
             mma_e4m3(d, wa.x, wb.x, wa.y, wb.y, xb.x, xb.y);
-            acc[rt][0] += d[0] * (wsa * xs0);
-            acc[rt][1] += d[1] * (wsa * xs1);
-            acc[rt][2] += d[2] * (wsb * xs0);
-            acc[rt][3] += d[3] * (wsb * xs1);
+            // the weight scale first (exact for the op's scale bytes), the activation scale in the accumulating fma:
+            // one rounding, and no FP32 product of the two scales (it would overflow for a finite result)
+            acc[rt][0] = fmaf(d[0] * wsa, xs0, acc[rt][0]);
+            acc[rt][1] = fmaf(d[1] * wsa, xs1, acc[rt][1]);
+            acc[rt][2] = fmaf(d[2] * wsb, xs0, acc[rt][2]);
+            acc[rt][3] = fmaf(d[3] * wsb, xs1, acc[rt][3]);
         }
-    }
     }
     asm volatile("griddepcontrol.launch_dependents;");
     if (red_aliased)
@@ -617,47 +636,23 @@ size_t csa2SmemBytes(int warps, int clusterK, int rowTiles, int m, int k)
         + (aliased ? 0 : red_bytes);
 }
 
-template <int WARPS, int CLUSTER_K, int RT, int STAGES, bool NORM = false, bool PF = false>
+template <int WARPS, int CLUSTER_K, int RT, bool NORM = false, bool PF = false>
 void launchCsa2(__nv_bfloat16 const* x, int ldx, int M, int N, int K, uint8_t const* w, uint8_t const* wsf,
     __nv_bfloat16* out, int ldo, __nv_bfloat16* out2, int ldo2, int nSplit, CtlArgs ctl, bool pdl,
     cudaStream_t stream, NormArgs nrm = NormArgs{}, L2pfArgs pf = L2pfArgs{})
 {
     int const kc = K / CLUSTER_K;
     int const kc_blocks = kc / 32;
-    TLLM_CHECK_WITH_INFO(N % (16 * RT) == 0 && K % (CLUSTER_K * 128) == 0 && kc_blocks % (WARPS * STAGES) == 0
-            && (kc_blocks / STAGES) % 4 == 0 && nSplit % (16 * RT) == 0 && (!NORM || K == kQnormK),
-        "csa2_mxfp8_low_m_gemm: unsupported shape N=%d K=%d n_split=%d for (%d, %d, %d, %d)", N, K, nSplit, WARPS,
-        CLUSTER_K, RT, STAGES);
+    TLLM_CHECK_WITH_INFO(N % (16 * RT) == 0 && K % (CLUSTER_K * 128) == 0 && kc_blocks % WARPS == 0
+            && kc_blocks % 4 == 0 && nSplit % (16 * RT) == 0 && (!NORM || K == kQnormK),
+        "csa2_mxfp8_low_m_gemm: unsupported shape N=%d K=%d n_split=%d for (%d, %d, %d)", N, K, nSplit, WARPS,
+        CLUSTER_K, RT);
     size_t const w_bytes = 16 * RT * (kc + kRowPad);
     size_t const red_bytes = static_cast<size_t>(WARPS) * 16 * RT * 8 * sizeof(float);
     int const red_aliased = red_bytes <= w_bytes ? 1 : 0;
     size_t const smem = csa2SmemBytes(WARPS, CLUSTER_K, RT, M, K);
-    auto kernel = csa2_mxfp8_low_m_gemm_kernel<WARPS, CLUSTER_K, RT, STAGES, NORM, PF>;
-    static bool const configured = [&]()
-    {
-        int device = 0, max_optin = 0;
-        cudaGetDevice(&device);
-        cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-        cudaFuncAttributes attrs = {};
-        if (cudaFuncGetAttributes(&attrs, kernel) != cudaSuccess)
-        {
-            cudaGetLastError();
-            return false;
-        }
-        bool ok = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      max_optin - static_cast<int>(attrs.sharedSizeBytes))
-            == cudaSuccess;
-        // Prefer the full shared-memory carveout so several CTAs share an SM (one-wave weight streaming).
-        ok = ok
-            && cudaFuncSetAttribute(
-                   kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared)
-                == cudaSuccess;
-        if (!ok)
-        {
-            cudaGetLastError();
-        }
-        return ok;
-    }();
+    auto kernel = csa2_mxfp8_low_m_gemm_kernel<WARPS, CLUSTER_K, RT, NORM, PF>;
+    bool const configured = csa2ConfigureKernel(reinterpret_cast<void const*>(kernel));
     TLLM_CHECK_WITH_INFO(configured, "csa2_mxfp8_low_m_gemm: failed to configure the kernel");
     cudaFuncAttributes fattrs = {};
     cudaFuncGetAttributes(&fattrs, kernel);
@@ -689,7 +684,7 @@ void launchCsa2(__nv_bfloat16 const* x, int ldx, int M, int N, int K, uint8_t co
 
 } // namespace
 
-// (warps, cluster_k, row_tiles) of the plain instances (one stage): Q-A || KV as chain step A ((4, 4, 2), (8, 2, 2),
+// (warps, cluster_k, row_tiles) of the plain instances: Q-A || KV as chain step A ((4, 4, 2), (8, 2, 2),
 // (8, 4, 1)) and O-B ((4, 1, 1), (8, 1, 2)), the configurations the op's tables pick.
 #define CSA2_LOW_M_CONFIGS(X) X(4, 4, 2) X(8, 2, 2) X(8, 4, 1) X(4, 1, 1) X(8, 1, 2)
 // The instances with the L2 prefetch of the next kernel's weights (chain step A at 2..4 rows).
@@ -729,7 +724,7 @@ void invokeCsa2Mxfp8LowMGemm(__nv_bfloat16 const* x, int32_t ldx, int32_t m, int
 #define CSA2_PF_DISPATCH(W, C, R)                                                                                      \
     if (warps == W && clusterK == C && rowTiles == R)                                                                  \
     {                                                                                                                  \
-        launchCsa2<W, C, R, 1, false, true>(                                                                           \
+        launchCsa2<W, C, R, false, true>(                                                                              \
             x, ldx, m, n, k, w, wsf, out, ldo, out, ldo, n, ctl, pdl, stream, NormArgs{}, pf);                         \
         return;                                                                                                        \
     }
@@ -739,14 +734,14 @@ void invokeCsa2Mxfp8LowMGemm(__nv_bfloat16 const* x, int32_t ldx, int32_t m, int
 #define CSA2_DISPATCH(W, C, R)                                                                                         \
     if (warps == W && clusterK == C && rowTiles == R)                                                                  \
     {                                                                                                                  \
-        launchCsa2<W, C, R, 1>(x, ldx, m, n, k, w, wsf, out, ldo, out, ldo, n, ctl, pdl, stream);                      \
+        launchCsa2<W, C, R>(x, ldx, m, n, k, w, wsf, out, ldo, out, ldo, n, ctl, pdl, stream);                         \
         return;                                                                                                        \
     }
     CSA2_LOW_M_CONFIGS(CSA2_DISPATCH)
 #undef CSA2_DISPATCH
 }
 
-// (warps, cluster_k, row_tiles) of the fused q_norm instances (K = 1280, one stage).
+// (warps, cluster_k, row_tiles) of the fused q_norm instances (K = 1280).
 #define CSA2_QNORM_CONFIGS(X) X(4, 1, 1) X(4, 1, 2) X(4, 1, 4) X(8, 1, 2) X(8, 1, 4)
 
 bool isCsa2QnormLowMGemmSupported(int32_t warps, int32_t clusterK, int32_t rowTiles, int32_t m, int32_t k)
@@ -772,7 +767,7 @@ void invokeCsa2QnormLowMGemm(__nv_bfloat16 const* x, int32_t ldx, int32_t m, int
 #define CSA2_QNORM_DISPATCH(W, C, R)                                                                                   \
     if (warps == W && clusterK == C && rowTiles == R)                                                                  \
     {                                                                                                                  \
-        launchCsa2<W, C, R, 1, true>(                                                                                  \
+        launchCsa2<W, C, R, true>(                                                                                     \
             x, ldx, m, n, k, w, wsf, out, ldo, out2, ldo2, nSplit, ctl, pdl, stream, nrm);                      \
         return;                                                                                                        \
     }

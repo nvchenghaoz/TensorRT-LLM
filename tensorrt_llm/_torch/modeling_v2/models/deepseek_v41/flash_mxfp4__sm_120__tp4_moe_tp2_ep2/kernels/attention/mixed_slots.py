@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The mixed decode's compressed-row slots: every query's index selections (compressed positions) mapped through the
 KV owner's GLOBAL page table into flat rows of its packed compressed pool (the op's "main" pool), as int32 (``-1``
-masks a slot: a selection past the query's visible rows, an unmapped page or a row outside the pool).
+masks a slot: a selection past the query's visible rows, a request outside the table, an unmapped page or a row
+outside the pool).
 
 One program per query, one launch per layer group of a generation step (the layers sharing a KV owner and its
 selections read the same slots).
@@ -16,7 +17,15 @@ import triton.language as tl
 
 # The page-table geometry and the pool rows change between steps: no value specialization (a new variant would
 # compile mid-serving).
-_RUNTIME = ["topk_stride", "table_stride", "table_cols", "capacity"]
+_RUNTIME = [
+    "topk_stride",
+    "table_stride",
+    "table_rows",
+    "table_cols",
+    "rid_stride",
+    "visible_stride",
+    "capacity",
+]
 
 
 @triton.jit(do_not_specialize=_RUNTIME)
@@ -25,9 +34,12 @@ def _mixed_main_slots_kernel(
     topk_stride,
     table_ptr,
     table_stride,
+    table_rows,
     table_cols,
     rid_ptr,
+    rid_stride,
     visible_ptr,
+    visible_stride,
     out_ptr,
     capacity,
     K: tl.constexpr,
@@ -38,13 +50,17 @@ def _mixed_main_slots_kernel(
     cols = tl.arange(0, BLOCK)
     live = cols < K
     p = tl.load(topk_ptr + q * topk_stride + cols, mask=live, other=-1).to(tl.int64)
-    request = tl.load(rid_ptr + q).to(tl.int64)
-    visible = tl.load(visible_ptr + q).to(tl.int64)
+    request = tl.load(rid_ptr + q * rid_stride).to(tl.int64)
+    visible = tl.load(visible_ptr + q * visible_stride).to(tl.int64)
     logical = tl.maximum(p, 0)
     blk = logical // RPP
-    inside = live & (p >= 0) & (p < visible) & (blk < table_cols)
+    # a request outside the table reads no page (the op refuses it; a served call that bypasses the check gets -1)
+    known = (request >= 0) & (request < table_rows)
+    inside = live & known & (p >= 0) & (p < visible) & (blk < table_cols)
     page = tl.load(
-        table_ptr + request * table_stride + tl.minimum(blk, table_cols - 1), mask=inside, other=-1
+        table_ptr + tl.where(known, request, 0) * table_stride + tl.minimum(blk, table_cols - 1),
+        mask=inside,
+        other=-1,
     ).to(tl.int64)
     slot = page * RPP + logical % RPP
     ok = inside & (page >= 0) & (slot < capacity)
@@ -68,9 +84,12 @@ def mixed_main_slots(
             topk.stride(0),
             table,
             table.stride(0),
+            table.shape[0],
             table.shape[1],
             rid,
+            rid.stride(0),
             visible,
+            visible.stride(0),
             out,
             capacity,
             K=k,

@@ -30,6 +30,11 @@ TRTLLM_MV2_NAMESPACE_BEGIN
 namespace kernels
 {
 
+//! Opts `kernel` into the current device's full dynamic shared memory and the max-shared carveout, once per (kernel,
+//! device): function attributes are per device, so a process that launches on several GPUs configures each one.
+//! Returns false (the CUDA error cleared) when the attributes cannot be set.
+bool csa2ConfigureKernel(void const* kernel);
+
 //! SM120 low-M MXFP8 GEMM for the CSA2 decode projections (Q-A || KV, Q-B, index Q-B and O-B), in the structure of
 //! the MiniMax-M3 kernel in minimax_m3/csrc/m3/mxfp8LowMGemm.h.
 //! Built configurations (warps, clusterK, rowTiles): CSA2_LOW_M_CONFIGS in csa2LowMGemm.cu, and

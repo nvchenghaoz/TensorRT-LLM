@@ -24,12 +24,14 @@
 //    rotary r_even = fma(c, x, -(ns * y)), r_odd = fma(c, y, ns * x) with ns = -sin, rounded to BF16) and the MXFP8
 //    quantization of its K slice for every token, byte-equal to trtllm::mxfp8_quantize (one UE8M0 scale per 32
 //    values: cvt.rp of amax * rcp.approx(448), the values times the exact reciprocal of that scale, E4M3 satfinite);
-//  - m16n8k32 e4m3 MMAs, C zeroed per 32-k block, acc += d * (ws * xs) in FP32 (ws per weight row and 32-block, xs
-//    per token and 32-block), fixed-order warp + cluster (DSMEM) split-K reduction, BF16 out[m, g * rank + r].
+//  - m16n8k32 e4m3 MMAs, C zeroed per 32-k block, acc = fma(d * ws, xs, acc) in FP32 (ws per weight row and
+//    32-block, xs per token and 32-block), fixed-order warp + cluster (DSMEM) split-K reduction, BF16
+//    out[m, g * rank + r].
 // `wsc` is the loader's per-row 1x32 expansion [groups * rank, groupWidth / 32] of the checkpoint's 32x32 UE8M0
 // weight-scale blocks.
 
 #include "deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/csrc/csa2LowMWo.h"
+#include "deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/csrc/csa2LowMGemm.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
@@ -318,10 +320,12 @@ __global__ void __launch_bounds__(WARPS * 32) csa2_lowm_wo_a_kernel(WoaParams co
             float const wsb = wo_pow2(ws_s[(16 * rt + gq + 8) * kc_blocks + b]);
             float d[4];
             wo_mma_e4m3(d, wa.x, wb.x, wa.y, wb.y, xb.x, xb.y);
-            acc[rt][0] += d[0] * (wsa * xs0);
-            acc[rt][1] += d[1] * (wsa * xs1);
-            acc[rt][2] += d[2] * (wsb * xs0);
-            acc[rt][3] += d[3] * (wsb * xs1);
+            // the weight scale first (exact for the op's scale bytes), the activation scale in the accumulating fma:
+            // one rounding, and no FP32 product of the two scales (it would overflow for a finite result)
+            acc[rt][0] = fmaf(d[0] * wsa, xs0, acc[rt][0]);
+            acc[rt][1] = fmaf(d[1] * wsa, xs1, acc[rt][1]);
+            acc[rt][2] = fmaf(d[2] * wsb, xs0, acc[rt][2]);
+            acc[rt][3] = fmaf(d[3] * wsb, xs1, acc[rt][3]);
         }
     }
     asm volatile("griddepcontrol.launch_dependents;");
@@ -418,30 +422,7 @@ template <int WARPS, int CLUSTER_K, int RT>
 void launchWoA(WoaParams const& p, bool pdl, cudaStream_t stream)
 {
     auto kernel = csa2_lowm_wo_a_kernel<WARPS, CLUSTER_K, RT>;
-    static bool const configured = [&]()
-    {
-        int device = 0, max_optin = 0;
-        cudaGetDevice(&device);
-        cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-        cudaFuncAttributes attrs = {};
-        if (cudaFuncGetAttributes(&attrs, kernel) != cudaSuccess)
-        {
-            cudaGetLastError();
-            return false;
-        }
-        bool ok = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      max_optin - static_cast<int>(attrs.sharedSizeBytes))
-            == cudaSuccess;
-        ok = ok
-            && cudaFuncSetAttribute(
-                   kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared)
-                == cudaSuccess;
-        if (!ok)
-        {
-            cudaGetLastError();
-        }
-        return ok;
-    }();
+    bool const configured = csa2ConfigureKernel(reinterpret_cast<void const*>(kernel));
     TLLM_CHECK_WITH_INFO(configured, "csa2_lowm_wo_a: failed to configure the kernel");
     size_t const smem = woaSmemBytes(WARPS, CLUSTER_K, RT, p.M, p.GW);
     cudaFuncAttributes fattrs = {};

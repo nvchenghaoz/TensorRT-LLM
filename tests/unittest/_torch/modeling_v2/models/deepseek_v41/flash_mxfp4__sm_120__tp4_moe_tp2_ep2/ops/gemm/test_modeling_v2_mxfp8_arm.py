@@ -18,21 +18,26 @@ import torch
 
 __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, e4m3_weight, gen_for, spread_rows  # noqa: E402
-from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.mxfp8_arm import (  # noqa: E501
-    mxfp8_act_quant,
-    mxfp8_arm_gemm,
-    mxfp8_rmsnorm_quant,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.mxfp8_linear import (  # noqa: E501
-    mxfp8_weight_scales,
-)
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
-    reason="sm_120 (RTX PRO 6000): the target's MXFP8 runners",
-)
+if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+    # before the target import, which loads the sm_120 native library
+    pytest.skip("sm_120 (RTX PRO 6000): the target's MXFP8 runners", allow_module_level=True)
+
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget  # noqa: E402
+
+try:
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.mxfp8_arm import (  # noqa: E501
+        mxfp8_act_quant,
+        mxfp8_arm_gemm,
+        mxfp8_rmsnorm_quant,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.gemm.mxfp8_linear import (  # noqa: E501
+        mxfp8_weight_scales,
+    )
+except NoTarget as error:  # an SM120 build without this target's library; a broken one still fails
+    pytest.skip(str(error), allow_module_level=True)
 
 
 def _bits_equal(a, b):
@@ -79,3 +84,8 @@ def test_arm_gemm_cells(cell, certifying):  # noqa: F811
     got = mxfp8_arm_gemm(xq, xs, w, sw)
     assert got.shape == (m, n) and got.dtype == torch.bfloat16
     assert_within_ulp(got, mxfp8_arm_gemm.reference(xq, xs, w, sw), element_ulp=2.0, rms_ulp=0.5)
+    # a scale buffer one byte short of its padded grid is refused before a runner could read past it
+    with validating(mxfp8_arm_gemm):
+        for short in ((xs[:-1], sw), (xs, sw[:-1])):
+            with pytest.raises(AssertionError, match="padded"):
+                mxfp8_arm_gemm(xq, short[0], w, short[1])

@@ -45,48 +45,68 @@ _BODY_TRIGGER_ENTRY_ROWS = frozenset((1, 2, 3, 4))
 
 @dataclass
 class _MixedScratch:
-    """One decode shape's launch plan (`mixed_plan.plan`) and its scratch: the base-2 LSE and, when the call splits,
-    the fp32 split partials."""
+    """The scratch of one bucket of decode row counts: the base-2 LSE and, when a count of the bucket splits, the fp32
+    split partials with room for the bucket's largest split count (the native op takes partials of at least the
+    call's splits)."""
 
-    plan: _cp.MixedPlan
     lse: torch.Tensor
     mid_out: Optional[torch.Tensor]
     mid_lse: Optional[torch.Tensor]
 
 
-# The decode's plan and scratch, one set per GPU and decode shape (rows, window width, compressed width), made on the
-# shape's first call and kept here: a CUDA graph replays the addresses its capture saw, and the engine runs every
-# decode batch size eagerly before it captures graphs, so the set exists before any capture reads it. Every layer of a
-# step shares its shape's set (the calls run one after another on one stream). A set is never freed: the split merge
-# still reads the partials after the op returns (it runs under PDL), so memory freed at the return could be handed to
-# a later kernel and overwritten while it is being read.
+# The decode's scratch, one set per GPU, window and compressed width and bucket of row counts (the powers of two: a
+# call of `n` rows uses the first `n` rows of its bucket's set), made on the bucket's first call and kept here: a
+# CUDA graph replays the addresses its capture saw, and the engine runs every decode batch size eagerly before it
+# captures graphs, so the set exists before any capture reads it. Eager batch sizes of up to 4096 rows (the paged
+# path's cap) share 13 sets per width pair instead of one set per size. Every layer of a step shares its set (the
+# calls run one after another on one stream). A set is never freed: the split merge still reads the partials after
+# the op returns (it runs under PDL), so memory freed at the return could be handed to a later kernel and overwritten
+# while it is being read.
 _SCRATCH: dict = {}
+_PLANS: dict = {}
 
 
-def _scratch(device: torch.device, rows: int, swa_width: int, main_width: int) -> _MixedScratch:
-    index = device.index if device.index is not None else torch.cuda.current_device()
+def _plan(index: int, rows: int, swa_width: int, main_width: int) -> _cp.MixedPlan:
     key = (index, rows, swa_width, main_width)
+    plan = _PLANS.get(key)
+    if plan is None:
+        plan = _PLANS[key] = _cp.plan(rows, swa_width, main_width, _cp.num_sms(index))
+    return plan
+
+
+def _scratch(
+    device: torch.device, rows: int, swa_width: int, main_width: int
+) -> tuple[_cp.MixedPlan, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """`(plan, lse, mid_out, mid_lse)` of a call of `rows` rows: views of the first `rows` rows of its bucket's set."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    bucket = 1 << (rows - 1).bit_length()
+    key = (index, bucket, swa_width, main_width)
     scratch = _SCRATCH.get(key)
     if scratch is None:
         assert not torch.cuda.is_current_stream_capturing(), (
-            "the mixed decode makes a shape's plan and scratch on its first (eager) call, before any CUDA graph capture"
+            "the mixed decode makes a bucket's scratch on its first (eager) call, before any CUDA graph capture"
         )
-        plan = _cp.plan(rows, swa_width, main_width, _cp.num_sms(index))
-        splits, heads = plan.num_splits, _cp.HEADS
+        splits = max(
+            _plan(index, r, swa_width, main_width).num_splits
+            for r in range(bucket // 2 + 1, bucket + 1)
+        )
         f32 = dict(dtype=torch.float32, device=device)
         split = splits > 1
         scratch = _SCRATCH[key] = _MixedScratch(
-            plan,
-            torch.empty((rows, heads), **f32),
-            torch.empty((rows, heads, splits, HEAD_DIM), **f32) if split else None,
-            torch.empty((rows, heads, splits), **f32) if split else None,
+            torch.empty((bucket, _cp.HEADS), **f32),
+            torch.empty((bucket, _cp.HEADS, splits, HEAD_DIM), **f32) if split else None,
+            torch.empty((bucket, _cp.HEADS, splits), **f32) if split else None,
         )
-    return scratch
+    plan = _plan(index, rows, swa_width, main_width)
+    if plan.num_splits == 1:
+        return plan, scratch.lse[:rows], None, None
+    return plan, scratch.lse[:rows], scratch.mid_out[:rows], scratch.mid_lse[:rows]
 
 
 class Csa2MainSlots(OpWrapper):
     """int32 `[n, k]`: the selections `topk` int32 `[n, k]` (compressed positions, -1 none, contiguous) mapped through
     the KV owner's GLOBAL page table `table` (int32 `[requests, pages]`, `rows_per_page = 128 // ratio` rows a page)
+    of each query's request `rid [n]` (`0 <= rid < requests`; any stride, as `visible [n]`)
     into flat rows of its packed compressed ("main") pool of `capacity` rows: `table[rid, p // rpp] * rpp + p % rpp`,
     -1 for a -1 selection, at or past the query's `visible` compressed length, past the table, on an unmapped page or
     past the pool (stock's `_map_global_slots`, plus the pool bound)."""
@@ -150,9 +170,10 @@ class Csa2MainSlots(OpWrapper):
             "the page table's rows with unit column stride"
         )
         assert rid.shape == visible.shape == (topk.shape[0],)
-        assert table.shape[0] > int(rid.max()) if rid.numel() else True, (
-            "every query's request has a table row"
-        )
+        if rid.numel():
+            assert 0 <= int(rid.min()) and int(rid.max()) < table.shape[0], (
+                "every query's request is a row of the table (a negative id would index another row)"
+            )
 
 
 class Csa2MixedDecode(OpWrapper):
@@ -214,7 +235,7 @@ class Csa2MixedDecode(OpWrapper):
         if n == 0:
             return out
         main_width = 0 if main_slots is None else main_slots.shape[1]
-        scratch = _scratch(q.device, n, swa_slots.shape[1], main_width)
+        plan, lse, mid_out, mid_lse = _scratch(q.device, n, swa_slots.shape[1], main_width)
         native_ops.sparse_mla_mixed_decode(
             q,
             swa_pool,
@@ -223,11 +244,11 @@ class Csa2MixedDecode(OpWrapper):
             main_slots,
             sink,
             out,
-            scratch.lse,
-            scratch.mid_out,
-            scratch.mid_lse,
-            scratch.plan.decode_body,
-            scratch.plan.chunks_per_block,
+            lse,
+            mid_out,
+            mid_lse,
+            plan.decode_body,
+            plan.chunks_per_block,
             float(scale),
             bool(merge_trigger_first),
             n in _BODY_TRIGGER_ENTRY_ROWS,

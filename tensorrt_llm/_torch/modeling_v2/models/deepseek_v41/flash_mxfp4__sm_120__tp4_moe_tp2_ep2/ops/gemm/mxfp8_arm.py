@@ -184,6 +184,14 @@ class Mxfp8ArmGemm(OpWrapper):
         assert xs.dim() == 1 and weight_scale.dim() == 1, (
             "both scales are the 1-D swizzled buffers: row-major bytes would be read as swizzled"
         )
+        (m, k), n = xq.shape, weight.shape[0]
+        assert weight.dim() == 2 and weight.shape[1] == k and k % 32 == 0, "the codes and the weight share K"
+        kb = -(-(k // 32) // 4) * 4
+        for scale, rows, what in ((xs, m, "xs"), (weight_scale, n, "weight_scale")):
+            assert scale.dtype == torch.uint8 and scale.is_contiguous(), f"{what} is contiguous UE8M0 bytes"
+            assert scale.numel() >= -(-rows // 128) * 128 * kb, (
+                f"{what} holds the 128x4-swizzled bytes of its padded [rows, K/32] grid"
+            )
 
 
 mxfp8_act_quant = Mxfp8ActQuant()

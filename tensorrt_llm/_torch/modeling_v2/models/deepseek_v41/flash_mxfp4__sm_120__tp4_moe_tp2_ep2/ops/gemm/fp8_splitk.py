@@ -77,6 +77,9 @@ def _assert_weight(weight: torch.Tensor, scale32: torch.Tensor, k_in: int) -> No
     assert weight.dtype == torch.float8_e4m3fn and weight.is_contiguous(), (
         "weight is a contiguous E4M3 [N, K]: the kernel reads it as dense rows"
     )
+    assert weight.data_ptr() % 16 == 0, (
+        "the weight starts on a 16-byte boundary: the pre-wait L2 bulk prefetch reads 16-byte aligned rows"
+    )
     assert (
         scale32.dtype == torch.uint8
         and scale32.is_contiguous()
@@ -112,10 +115,13 @@ class Fp8SplitkLinear(OpWrapper):
             why="tp4 decode, 24 rows: Q-B [8192, 1280], two splits", spec=dict(m=24, n=8192, k=1280)
         ),
         Cell(
-            why="tp4 decode, 6 rows: the replicated index Q-B [4096, 1280] (untuned: BF16 mainloop)",
-            spec=dict(m=6, n=4096, k=1280),
+            why="tp4 decode, 6 rows: the replicated index Q-B [4096, 1280] (untuned tile; scale bytes 0 and 254)",
+            spec=dict(m=6, n=4096, k=1280, extreme=True),
         ),
-        Cell(why="tp4 decode, 20 rows: index Q-B [4096, 1280]", spec=dict(m=20, n=4096, k=1280)),
+        Cell(
+            why="tp4 decode, 20 rows: index Q-B [4096, 1280] (BM 32 tile)",
+            spec=dict(m=20, n=4096, k=1280),
+        ),
         Cell(
             why="tp4 decode, 12 rows: O-B [5120, 2048] over the rank's latent",
             spec=dict(m=12, n=5120, k=2048),
@@ -187,6 +193,9 @@ class Fp8SplitkLinearRmsnorm(OpWrapper):
         eps: float,
     ) -> None:
         Fp8SplitkLinear.is_valid(self, x, weight, scale)
+        assert _sk.config(x.shape[0], weight.shape[0], x.shape[1], x.device)[3] > 1, (
+            "a call that splits K: the norm runs in the split-K reduce"
+        )
         assert norm_weight.dtype == torch.bfloat16 and norm_weight.shape == (weight.shape[0],)
         assert norm_weight.is_contiguous(), "the epilogue reads the norm weight as dense"
 

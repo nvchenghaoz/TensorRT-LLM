@@ -37,14 +37,18 @@ namespace torch_ext
 namespace
 {
 
+//! The checks every launch shares; x is a CUDA tensor and its device is current (the caller's guard).
 void checkWeight(torch::Tensor const& x, torch::Tensor const& w, torch::Tensor const& wsf, char const* op)
 {
-    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.stride(1) == 1, op,
+    int const sm = tensorrt_llm::common::getSMVersion(); // x's GPU
+    TORCH_CHECK(sm == 120, op, " requires SM120, got SM", sm);
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.stride(1) == 1, op,
         ": x must be a 2-D bf16 CUDA tensor with unit column stride");
+    TORCH_CHECK(w.is_cuda() && w.device() == x.device() && wsf.is_cuda() && wsf.device() == x.device(), op,
+        ": w and wsf must be CUDA tensors on x's device");
     TORCH_CHECK(w.scalar_type() == at::kFloat8_e4m3fn && w.is_contiguous() && w.dim() == 2 && w.size(1) == x.size(1),
         op, ": w must be a contiguous e4m3 [N, K] tensor");
-    TORCH_CHECK(wsf.scalar_type() == at::kByte || wsf.scalar_type() == at::kFloat8_e8m0fnu, op,
-        ": wsf must be uint8 UE8M0 scales");
+    TORCH_CHECK(wsf.scalar_type() == at::kByte, op, ": wsf must be the uint8 UE8M0 scale bytes");
     int64_t const n = w.size(0);
     int64_t const k = x.size(1);
     int64_t const sfNeed = (n + 127) / 128 * 128 * ((k / 32 + 3) / 4 * 4);
@@ -70,8 +74,8 @@ torch::Tensor csa2Mxfp8LowMGemm(torch::Tensor const& x, torch::Tensor const& w, 
     int64_t warps, int64_t clusterK, int64_t rowTiles, bool triggerAtStart, std::optional<torch::Tensor> pfW,
     std::optional<torch::Tensor> pfSf, int64_t pfPos, int64_t pfFrac)
 {
-    int const sm = tensorrt_llm::common::getSMVersion();
-    TORCH_CHECK(sm == 120, "csa2_mxfp8_low_m_gemm requires SM120, got SM", sm);
+    TORCH_CHECK(x.is_cuda(), "csa2_mxfp8_low_m_gemm: x must be a CUDA tensor");
+    c10::cuda::CUDAGuard const deviceGuard{x.device()};
     checkWeight(x, w, wsf, "csa2_mxfp8_low_m_gemm");
     int64_t const m = x.size(0);
     int64_t const n = w.size(0);
@@ -96,7 +100,6 @@ torch::Tensor csa2Mxfp8LowMGemm(torch::Tensor const& x, torch::Tensor const& w, 
     };
     auto const pf0 = pfRange(pfW);
     auto const pf1 = pfRange(pfSf);
-    c10::cuda::CUDAGuard const deviceGuard{x.device()};
     auto out = torch::empty({m, n}, x.options());
     TRTLLM_MV2_NS::kernels::invokeCsa2Mxfp8LowMGemm(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr()),
         static_cast<int32_t>(x.stride(0)), static_cast<int32_t>(m), static_cast<int32_t>(n), static_cast<int32_t>(k),
@@ -118,9 +121,10 @@ torch::Tensor csa2Mxfp8LowMGemm(torch::Tensor const& x, torch::Tensor const& w, 
 std::vector<torch::Tensor> csa2QnormLowMGemm(torch::Tensor const& x, torch::Tensor const& w, torch::Tensor const& wsf,
     torch::Tensor const& normW, double eps, int64_t warps, int64_t clusterK, int64_t rowTiles, int64_t nSplit)
 {
-    int const sm = tensorrt_llm::common::getSMVersion();
-    TORCH_CHECK(sm == 120, "csa2_qnorm_low_m_gemm requires SM120, got SM", sm);
+    TORCH_CHECK(x.is_cuda(), "csa2_qnorm_low_m_gemm: x must be a CUDA tensor");
+    c10::cuda::CUDAGuard const deviceGuard{x.device()};
     checkWeight(x, w, wsf, "csa2_qnorm_low_m_gemm");
+    TORCH_CHECK(normW.is_cuda() && normW.device() == x.device(), "norm_w must be a CUDA tensor on x's device");
     TORCH_CHECK(normW.scalar_type() == at::kBFloat16 && normW.is_contiguous() && normW.numel() == x.size(1)
             && reinterpret_cast<uintptr_t>(normW.data_ptr()) % 16 == 0,
         "norm_w must be a contiguous 16-byte aligned bf16 [K] tensor");
@@ -133,7 +137,6 @@ std::vector<torch::Tensor> csa2QnormLowMGemm(torch::Tensor const& x, torch::Tens
         "csa2_qnorm_low_m_gemm: unsupported configuration (warps ", warps, ", cluster_k ", clusterK, ", row_tiles ",
         rowTiles, ") at M=", m, " K=", k);
     TORCH_CHECK(nSplit >= 0 && nSplit < n, "n_split must be in [0, N)");
-    c10::cuda::CUDAGuard const deviceGuard{x.device()};
     auto qr = torch::empty({m, k}, x.options());
     int64_t const n1 = nSplit == 0 ? n : nSplit;
     auto out = torch::empty({m, n1}, x.options());

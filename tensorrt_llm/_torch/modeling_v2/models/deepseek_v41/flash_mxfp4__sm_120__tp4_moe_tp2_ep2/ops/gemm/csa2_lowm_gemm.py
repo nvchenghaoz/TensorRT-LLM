@@ -30,7 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_no
 )
 
 from ... import native_ops
-from .mxfp8_linear import mxfp8_linear
+from .mxfp8_linear import mxfp8_linear, unswizzle_sf
 
 MAX_ROWS = 8
 
@@ -66,12 +66,33 @@ _QNORM: dict = {
 QB_INDEX_MAX_ROWS = 4
 
 
+# The weight scale bytes the native low-M kernels apply exactly (`csrc/csa2LowMGemm.cu`, `csa2LowMWo.cu`): per 32-k
+# block a kernel scales the block's dot product d of E4M3 codes by the weight scale first, then fuses the activation
+# scale into its FP32 accumulation. A nonzero d is a multiple of 2^-18 below 2^23 in magnitude, so d * 2^(e - 127)
+# is an exact normal FP32 value for every weight byte e in [19, 231]; the one rounding is then the accumulation's.
+SCALE_BYTES = (19, 231)
+
+
+def assert_scale_range(row_scales: torch.Tensor) -> None:
+    """The weight's UE8M0 scale bytes (row-major) lie in `SCALE_BYTES` (2^-108 .. 2^104; checkpoints sit near 2^-10)."""
+    lo, hi = SCALE_BYTES
+    if row_scales.numel():
+        assert lo <= int(row_scales.min()) and int(row_scales.max()) <= hi, (
+            f"weight scale bytes in [{lo}, {hi}]: the kernel's scale arithmetic is exact there"
+        )
+
+
 def _assert_operands(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
     assert weight_scale.dtype == torch.uint8 and weight_scale.dim() == 1, (
         "weight_scale is the 1-D swizzled buffer of `mxfp8_weight_scales`: [N, K/32] row scales would be read as "
         "swizzled ones"
     )
     assert x.dim() == 2 and 1 <= x.shape[0] <= MAX_ROWS, "x is [M, K] with 1 <= M <= 8"
+    n, k = weight.shape
+    assert weight_scale.numel() >= -(-n // 128) * 128 * (-(-(k // 32) // 4) * 4), (
+        "weight_scale holds the padded swizzled bytes"
+    )
+    assert_scale_range(unswizzle_sf(weight_scale, n, k // 32))
 
 
 class Csa2LowMGemm(OpWrapper):
@@ -169,7 +190,7 @@ class Csa2LowMQnormGemm(OpWrapper):
             why=f"tp4 decode on an indexed layer, {m} row(s): q_norm + Q-B || index-Q [8192 + 4096, 1280]",
             spec=dict(m=m, n=12288, n_split=8192),
         )
-        for m in (1, 3, 4)
+        for m in (1, 2, 3, 4)
     )
     note = """
     The kernel normalizes bit for bit as FlashInfer's rmsnorm (rsqrt.approx); the reference normalizes in FP32 with

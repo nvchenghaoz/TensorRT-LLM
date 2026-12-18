@@ -98,12 +98,13 @@ void sparseMlaMixedDecode(torch::Tensor const& q, torch::Tensor const& kvCache, 
     int64_t chunksPerBlock, double smScale, bool mergeTriggerFirst, bool bodyTriggerEntry)
 {
     namespace k = TRTLLM_MV2_NS::kernels;
-    int const sm = tensorrt_llm::common::getSMVersion();
-    TORCH_CHECK(sm == 120, "sparse_mla_mixed_decode requires SM120, got SM", sm);
     TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(1) == k::kMixedHeads
             && q.size(2) == k::kMixedHeadDim && q.is_contiguous(),
         "q must be a contiguous bf16 CUDA [tokens, ", k::kMixedHeads, ", ", k::kMixedHeadDim, "] tensor");
     torch::Device const device = q.device();
+    c10::cuda::CUDAGuard const deviceGuard{device};
+    int const sm = tensorrt_llm::common::getSMVersion(); // q's GPU (the guard)
+    TORCH_CHECK(sm == 120, "sparse_mla_mixed_decode requires SM120, got SM", sm);
     checkDevice(q, "q", device, 16);
     int64_t const tokens = q.size(0);
     TORCH_CHECK(decodeBody >= 0 && decodeBody <= 2, "decode_body must be 0, 1 or 2, got ", decodeBody);
@@ -199,7 +200,6 @@ void sparseMlaMixedDecode(torch::Tensor const& q, torch::Tensor const& kvCache, 
     params.pdl = tensorrt_llm::common::getEnvEnablePDL();
     params.mergeTriggerFirst = mergeTriggerFirst;
     params.bodyTriggerEntry = bodyTriggerEntry;
-    c10::cuda::CUDAGuard const deviceGuard{device};
     k::invokeSparseMlaMixedDecode(params, at::cuda::getCurrentCUDAStream(device.index()));
 }
 

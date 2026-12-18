@@ -40,10 +40,11 @@ def _lin_bf16_splitk_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     ONE: tl.constexpr,
-    FOLD: tl.constexpr,
     SPLIT: tl.constexpr,
     RR: tl.constexpr,
 ):
+    """ONE: one split, the tile stored as bf16; else every split CTA stores its FP32 partial and the last one of the
+    tile (found with one int32 atomic on a self-resetting counter) sums the partials in index order."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -65,22 +66,21 @@ def _lin_bf16_splitk_kernel(
         tl.store(o_ptr + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=om)
     else:
         tl.store(p_ptr + (pid_k * M + rm[:, None]).to(tl.int64) * N + rn[None, :], acc, mask=om)
-        if FOLD:
-            tl.debug_barrier()
-            tile = pid_m * tl.num_programs(0) + pid_n
-            old = tl.atomic_add(c_ptr + tile, 1, sem="acq_rel", scope="gpu")
-            if old == SPLIT - 1:
-                MN = M * N
-                r_hi = tl.minimum(M - pid_m * BM, BM)
-                for r0 in range(0, r_hi, RR):
-                    rr = pid_m * BM + r0 + tl.arange(0, RR)
-                    mk = (rr < M)[:, None]
-                    pb = p_ptr + rr[:, None].to(tl.int64) * N + rn[None, :]
-                    r = tl.load(pb, mask=mk, other=0.0, cache_modifier=".cg")
-                    for i in tl.static_range(1, SPLIT):
-                        r += tl.load(pb + i * MN, mask=mk, other=0.0, cache_modifier=".cg")
-                    tl.store(o_ptr + rr[:, None] * N + rn[None, :], r.to(tl.bfloat16), mask=mk)
-                tl.store(c_ptr + tile, 0)
+        tl.debug_barrier()
+        tile = pid_m * tl.num_programs(0) + pid_n
+        old = tl.atomic_add(c_ptr + tile, 1, sem="acq_rel", scope="gpu")
+        if old == SPLIT - 1:
+            MN = M * N
+            r_hi = tl.minimum(M - pid_m * BM, BM)
+            for r0 in range(0, r_hi, RR):
+                rr = pid_m * BM + r0 + tl.arange(0, RR)
+                mk = (rr < M)[:, None]
+                pb = p_ptr + rr[:, None].to(tl.int64) * N + rn[None, :]
+                r = tl.load(pb, mask=mk, other=0.0, cache_modifier=".cg")
+                for i in tl.static_range(1, SPLIT):
+                    r += tl.load(pb + i * MN, mask=mk, other=0.0, cache_modifier=".cg")
+                tl.store(o_ptr + rr[:, None] * N + rn[None, :], r.to(tl.bfloat16), mask=mk)
+            tl.store(c_ptr + tile, 0)
 
 
 # (N, K) -> (BK, SPLIT) fixed for every M; (N, K, BM) -> (BN, warps, stages). Only these shapes are served.
@@ -139,8 +139,7 @@ def linear_bf16_smallm(x2: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         BN=bn,
         BK=bk,
         ONE=split == 1,
-        FOLD=folded,
-        SPLIT=split if folded else 1,
+        SPLIT=split,
         RR=min(16, bm),
         num_warps=warps,
         num_stages=stages,

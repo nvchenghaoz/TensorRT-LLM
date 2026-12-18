@@ -17,23 +17,29 @@ import torch
 
 __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, gen_for  # noqa: E402
-from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_lowm_wo_a import (  # noqa: E501
-    MAX_ROWS as LOWM_WO_A_MAX_ROWS,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_mixed_decode import (  # noqa: E501
-    csa2_main_slots,
-    csa2_mixed_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (  # noqa: E501
     csa2_pack_rows,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
-    reason="sm_120 (RTX PRO 6000): the target's mixed decode",
-)
+if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+    # before the target import, which loads the sm_120 native library
+    pytest.skip("sm_120 (RTX PRO 6000): the target's mixed decode", allow_module_level=True)
+
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget  # noqa: E402
+
+try:
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_lowm_wo_a import (  # noqa: E501
+        MAX_ROWS as LOWM_WO_A_MAX_ROWS,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_mixed_decode import (  # noqa: E501
+        csa2_main_slots,
+        csa2_mixed_decode,
+    )
+except NoTarget as error:  # an SM120 build without this target's library; a broken one still fails
+    pytest.skip(str(error), allow_module_level=True)
+
 H, D, WIN, TOPK = 16, 512, 128, 512  # 64 heads over TP4; window 128; index top-k 512
 
 
@@ -42,8 +48,10 @@ H, D, WIN, TOPK = 16, 512, 128, 512  # 64 heads over TP4; window 128; index top-
 )
 def test_main_slots_cells(cell, certifying):  # noqa: F811
     """One decode row per request at its history's end: the selections are random compressed positions below and
-    past the visible length (and -1 padding), the owner's pages shuffled; `hole` unmaps a page and makes the pool one
-    page short of the table, so its last page maps past the pool."""
+    past the visible length (and -1 padding), the owner's pages shuffled; the request ids and visible lengths are
+    strided views (every other element of a longer tensor). `hole` unmaps a page and makes the pool one page short of
+    the table, so its last page maps past the pool; there a negative request id is refused (it would index another
+    row of the table)."""
     certifying(csa2_main_slots)
     s, gen = cell.spec, gen_for(cell)
     hist, ratio = s["hist"], s["ratio"]
@@ -59,16 +67,22 @@ def test_main_slots_cells(cell, certifying):  # noqa: F811
         capacity -= rpp  # the last page lies past the pool
     topk = torch.randint(0, ncomp + 40, (nreq, TOPK), generator=gen, device=DEV, dtype=torch.int32)
     topk[:, TOPK - 64 :] = -1
-    rid = torch.arange(nreq, device=DEV)
+    rid = torch.arange(nreq, device=DEV).repeat_interleave(2)[::2]
+    visible = visible.repeat_interleave(2)[::2]
     got = csa2_main_slots(topk, table, rid, visible, rpp, capacity)
     ref = csa2_main_slots.reference(topk, table, rid, visible, rpp, capacity)
     assert got.dtype == torch.int32 and torch.equal(got, ref)
+    if s.get("hole"):
+        with validating(csa2_main_slots), pytest.raises(AssertionError, match="row of the table"):
+            csa2_main_slots(topk, table[1:], rid - 1, visible, rpp, capacity)
 
 
 def _slots(n, width, rows, gen, holes):
-    """int32 `[n, width]`: distinct random pool rows per query; `holes`: a quarter masked, the last query none."""
+    """int32 `[n, width]`: distinct random pool rows per query; `holes`: a quarter masked, the last query none, and
+    no slot names row 0 (the test fills it with NaN bytes)."""
+    first = 1 if holes else 0
     slots = torch.stack(
-        [torch.randperm(rows, generator=gen, device=DEV)[:width] for _ in range(n)]
+        [torch.randperm(rows - first, generator=gen, device=DEV)[:width] + first for _ in range(n)]
     ).int()
     if holes:
         slots = torch.where(torch.rand(n, width, generator=gen, device=DEV) < 0.25, -1, slots)
@@ -90,6 +104,11 @@ def test_decode_cells(cell, certifying):  # noqa: F811
     if k:
         main_pool = csa2_pack_rows(torch.randn(main_rows, D, generator=gen, device=DEV), "main")
         main_slots = _slots(n, k, main_rows, gen, holes)
+    if holes:
+        # an unreferenced row of NaN bytes in each pool: a masked slot must read nothing from it (op and reference)
+        swa_pool[0] = 0x7F
+        if k:
+            main_pool[0] = 0x7F
     q = torch.randn(n, H, D, generator=gen, device=DEV).bfloat16()
     sink = torch.randn(H, generator=gen, device=DEV)
     scale = D**-0.5
@@ -109,4 +128,5 @@ def test_decode_cells(cell, certifying):  # noqa: F811
     assert got.dtype == torch.bfloat16 and got.shape == q.shape
     assert_within_ulp(got, ref, element_ulp=12, rms_ulp=3)
     if holes:
+        assert bool(got.isfinite().all()), "no masked slot reads the NaN row"
         assert not bool(got[-1].any()), "a query that reads no row returns the sink's zero value"

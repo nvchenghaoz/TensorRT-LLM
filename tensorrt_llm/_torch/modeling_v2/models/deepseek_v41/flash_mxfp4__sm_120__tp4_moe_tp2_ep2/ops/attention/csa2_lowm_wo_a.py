@@ -20,6 +20,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
 )
 
 from ... import native_ops
+from ..gemm.csa2_lowm_gemm import assert_scale_range
 
 MAX_ROWS = 8
 # (warps, cluster_k, row_tiles) per decode row count, from a 40-layer cold-L2 PDL graph chain sweep at the TP4 rank
@@ -31,8 +32,9 @@ class Csa2LowMWoA(OpWrapper):
     """`out[:, g*R:(g+1)*R] = mxfp8(rope^-1(o)[:, g*W:(g+1)*W]) @ W_g.T`, bf16 `[M, G*R]`, M 1..8.
 
     `o` bf16 `[M, heads * head_dim]` (the attention output, heads of `head_dim` whose last `rope_dim` channels carry
-    interleaved RoPE; unit column stride, 16-byte aligned rows; not modified), `pos` int32 `[M]`, `cos_sin` the
-    engine's `[P, rope_dim]` float32 table (`csa2_stock_rope_table`); `weight` the checkpoint's E4M3 `[G*R, W]`
+    interleaved RoPE; unit column stride, 16-byte aligned rows; not modified), `pos` int32 `[M]` (`0 <= pos < P`: the
+    step's positions, which the forward RoPE of the same rows reads too), `cos_sin` the engine's `[P, rope_dim]`
+    float32 table (`csa2_stock_rope_table`); `weight` the checkpoint's E4M3 `[G*R, W]`
     (contiguous, `W = heads * head_dim / G`) with its per-row 1x32 UE8M0 scales `weight_scale` uint8 `[G*R, W/32]`
     (row-major, as the loader expands the 32x32 blocks).
     """
@@ -117,16 +119,29 @@ class Csa2LowMWoA(OpWrapper):
         rope_dim: int,
     ) -> None:
         assert 1 <= o.shape[0] <= MAX_ROWS, "1..8 rows (the op's table)"
-        assert weight_scale.dim() == 2 and weight_scale.shape == (
-            weight.shape[0],
-            weight.shape[1] // 32,
-        ), (
-            "weight_scale is the per-row 1x32 bytes [G*R, W/32]; a swizzled buffer would be read as row-major"
+        assert o.dim() == 2 and o.shape[1] > 0 and o.shape[1] % (groups * 32) == 0, (
+            "o is [M, G * W] with W a positive multiple of 32"
         )
-        assert cos_sin.dim() == 2 and cos_sin.shape[1] == rope_dim, (
+        width = o.shape[1] // groups
+        assert weight.dim() == 2 and weight.shape[1] == width, (
+            "weight is [G * R, W]: the kernel walks rows of the group width"
+        )
+        assert weight.shape[0] > 0 and weight.shape[0] % groups == 0, "R rows per group"
+        assert weight_scale.dtype == torch.uint8 and weight_scale.shape == (
+            weight.shape[0],
+            width // 32,
+        ), (
+            "weight_scale is the per-row 1x32 bytes uint8 [G*R, W/32] (raw UE8M0 bytes: a typed e8m0 tensor would be "
+            "decoded twice); a swizzled buffer would be read as row-major"
+        )
+        assert_scale_range(weight_scale)
+        assert cos_sin.dim() == 2 and cos_sin.shape[0] > 0 and cos_sin.shape[1] == rope_dim, (
             "cos_sin is the engine's [P, rope_dim] layout (all cos, then all sin)"
         )
         assert pos.dtype in (torch.int32, torch.int64) and pos.shape == (o.shape[0],)
+        assert 0 <= int(pos.min()) and int(pos.max()) < cos_sin.shape[0], (
+            "every position has a row of the rotary table"
+        )
 
 
 csa2_lowm_wo_a = Csa2LowMWoA()
