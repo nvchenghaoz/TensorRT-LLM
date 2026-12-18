@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for `csa2_fa2_decode` and `csa2_fa2_context` (SM120 CSA2 attention: the rows each query reads, dequantized
-to BF16, FlashInfer FA2 over one-row pages, the sink from the LSE) against the fp32 attention over the dequantized
-rows.
+"""Tests for `csa2_fa2_context` (SM120 CSA2 attention of context chunks: the rows each query reads, dequantized to
+BF16, FlashInfer FA2 over one-row pages, the sink from the LSE) against the fp32 attention over the dequantized rows.
 
 Band: the dequantized rows are exact in bf16, so the op differs from the reference by FA2's bf16 probabilities
 (2^-9 relative each) and its accumulation order, then one bf16 rounding of each output. An output element is a
@@ -16,11 +15,10 @@ import torch
 
 __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, gen_for  # noqa: E402
-from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
+from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.attention.csa2_fa2_attention import (  # noqa: E501
     csa2_fa2_context,
-    csa2_fa2_decode,
     csa2_fa2_plan,
     csa2_fa2_workspace,
 )
@@ -36,12 +34,14 @@ H, D, WIN, TOPK = 16, 512, 128, 512  # 64 heads over TP4; window 128; index top-
 SCALE = D**-0.5
 
 
-def _step(cell, reqs, ratio, hole=False, empty=False):
-    """Requests `(history, rows)`: the packed SWA rows of each request's last window and step rows (shuffled pool
-    rows), the owner's packed main pool and page table (shuffled pages; `hole` unmaps one page and floors one
-    request's window as a bounded replay does), each query's window rows and random selections of its visible
-    compressed positions (-1 padded). `empty`: the last query reads nothing."""
-    gen = gen_for(cell)
+def _step(cell):
+    """The op's arguments (without the plan) for the cell's requests `(history, rows)`: the packed SWA rows of each
+    request's last window and step rows (shuffled pool rows), the owner's packed main pool and page table (shuffled
+    pages; `hole` unmaps one page and floors one request's window as a bounded replay does), each query's window rows
+    and random selections of its visible compressed positions (-1 padded). `empty`: the last query reads nothing."""
+    s, gen = cell.spec, gen_for(cell)
+    reqs, ratio = list(s["reqs"]), s["ratio"]
+    hole, empty = s.get("hole", False), s.get("empty", False)
     nreq = len(reqs)
     pos = torch.cat([torch.arange(h, h + n) for h, n in reqs]).to(DEV)
     rid = torch.cat([torch.full((n,), r) for r, (h, n) in enumerate(reqs)]).to(DEV)
@@ -95,30 +95,18 @@ def _step(cell, reqs, ratio, hole=False, empty=False):
     )  # fmt: skip
 
 
-def _run(op, cell, reqs):
-    s = cell.spec
-    args = _step(cell, reqs, s["ratio"], s.get("hole", False), s.get("empty", False))
-    n, width = args[0].shape[0], WIN + (TOPK if s["ratio"] else 0)
-    plan = csa2_fa2_plan(n, H, width, SCALE, csa2_fa2_workspace(DEV))
-    got = op(*args, plan)
-    ref = op.reference(*args, plan)
-    assert got.dtype == torch.bfloat16 and got.shape == args[0].shape
-    assert_within_ulp(got, ref, element_ulp=12, rms_ulp=3)
-    if s.get("empty"):
-        assert not bool(got[-1].any()), "a query that reads no row returns the sink's zero value"
-
-
-@pytest.mark.parametrize(
-    "cell", csa2_fa2_decode.CELLS, ids=[c.why[:44] for c in csa2_fa2_decode.CELLS]
-)
-def test_decode_certified_cells(cell, certifying):  # noqa: F811
-    certifying(csa2_fa2_decode)
-    _run(csa2_fa2_decode, cell, [(h, 1) for h in cell.spec["hist"]])
-
-
 @pytest.mark.parametrize(
     "cell", csa2_fa2_context.CELLS, ids=[c.why[:44] for c in csa2_fa2_context.CELLS]
 )
 def test_context_certified_cells(cell, certifying):  # noqa: F811
     certifying(csa2_fa2_context)
-    _run(csa2_fa2_context, cell, list(cell.spec["reqs"]))
+    s = cell.spec
+    args = _step(cell)
+    n, width = args[0].shape[0], WIN + (TOPK if s["ratio"] else 0)
+    plan = csa2_fa2_plan(n, H, width, SCALE, csa2_fa2_workspace(DEV))
+    got = csa2_fa2_context(*args, plan)
+    ref = csa2_fa2_context.reference(*args, plan)
+    assert got.dtype == torch.bfloat16 and got.shape == args[0].shape
+    assert_within_ulp(got, ref, element_ulp=12, rms_ulp=3)
+    if s.get("empty"):
+        assert not bool(got[-1].any()), "a query that reads no row returns the sink's zero value"

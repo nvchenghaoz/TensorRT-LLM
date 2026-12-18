@@ -26,6 +26,26 @@ def gen_for(cell, salt: int = 0) -> torch.Generator:
     return torch.Generator(device=DEV).manual_seed((zlib.crc32(cell.why.encode()) + salt) % 2**31)
 
 
+def spread_rows(m: int, k: int, gen: torch.Generator) -> torch.Tensor:
+    """bf16 `[m, k]` activation rows whose RMS spans three decades (10^-1.5 .. 10^1.5, in shuffled order), as real
+    hidden states do, so every row gets its own quantization scales."""
+    rms = torch.logspace(-1.5, 1.5, m, device=DEV)[torch.randperm(m, generator=gen, device=DEV)]
+    return (torch.randn(m, k, generator=gen, device=DEV) * rms[:, None]).bfloat16()
+
+
+def e4m3_weight(n: int, k: int, gen: torch.Generator):
+    """A random E4M3 `[n, k]` weight and its per-row 1x32 UE8M0 scales, uint8 `[n, k / 32]`.
+
+    The scales are random 32x32 blocks (2^-6 .. 2^-1) expanded per row, the layout the loader produces from the
+    checkpoint's blocks; a test converts them to the layout its op reads. Returns `(weight, row_scales)`.
+    """
+    w = (torch.randn(n, k, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)
+    blocks = torch.randint(
+        121, 127, (n // 32, k // 32), generator=gen, device=DEV, dtype=torch.uint8
+    )
+    return w, blocks.repeat_interleave(32, 0).contiguous()
+
+
 def index_pool(ratio: int, nkeys: int, gen: torch.Generator):
     """An index-key pool holding `nkeys` random keys of one request, in shuffled pages.
 
@@ -131,6 +151,8 @@ __all__ = [
     "DEV",
     "IS_SM103",
     "gen_for",
+    "spread_rows",
+    "e4m3_weight",
     "index_pool",
     "fp4_grid",
     "csa2_scatter_rows",

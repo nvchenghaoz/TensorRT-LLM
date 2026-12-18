@@ -36,6 +36,16 @@ def mxfp8_weight_scales(scale: torch.Tensor) -> torch.Tensor:
     return out.view(scale.shape[0], -1) if scale.dim() == 3 else out
 
 
+def split_weight_scales(swizzled: torch.Tensor, rows: int, k: int) -> tuple:
+    """The swizzled scales of a weight of `k` columns (`mxfp8_weight_scales` of its `[N, k/32]` scales) split after
+    its first `rows` rows: `(first part's, rest's)`, each the swizzled scales of its own rows (views). The layout
+    stores 128-row tiles one after another, `128 * pad4(k/32)` bytes each, so a split at a multiple of 128 rows is a
+    byte offset. A setup helper: run once at load."""
+    assert rows % 128 == 0, "the split falls on a 128-row scale tile"
+    cut = rows * (-(-(k // _BLOCK) // 4) * 4)
+    return swizzled[:cut], swizzled[cut:]
+
+
 def unswizzle_sf(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     """The inverse of `mxfp8_weight_scales` for one matrix: the 128x4-swizzled scale bytes of a `[rows, cols]` scale
     matrix (`torch.ops.trtllm.block_scale_interleave`'s layout: `[rows/128, cols/4, 32, 4, 4]` over (row tile, column
