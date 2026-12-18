@@ -45,6 +45,11 @@ constexpr int LP_ALLREDUCE_MAX_ELTS_IN_WORKSPACE = 32 * 1024 * 1024;
 constexpr int LP_ALLREDUCE_MIN_ELTS_THRESHOLD = 8 * 1024 * 1024;
 constexpr int LP_ALLREDUCE_MAX_TP_SIZE = 8;
 constexpr int LP_ALLREDUCE_MAX_RANKS_PER_NODE = 16;
+// Flag capacity reserved for the grid of lowPrecisionTwoShotAllReduceKernel (ranks_per_node <= 4, 16 CTAs). Block b's
+// inter-stage barrier uses uint64 flag RANKS + b * RANKS + rank of peer_barrier_ptrs_in, so that buffer holds
+// RANKS * (1 + LP_TWOSHOT_MAX_CTAS) flags before the PUSH two-shot's flags (allreduce_helper.py
+// CustomAllReduceHelper.lowprecision_barrier_bytes mirrors this layout).
+constexpr int LP_TWOSHOT_MAX_CTAS = 128;
 
 struct StaticLowPrecisionBuffers
 {

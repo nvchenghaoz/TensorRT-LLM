@@ -100,3 +100,8 @@ def _(id, x, out, mode, pdl=False, trigger_early=False):
 @torch.library.register_fake(f"{_NS}::ipc_all_gather_bytes")
 def _(id, x, out, pdl=False, trigger_early=False):
     return None
+
+
+@torch.library.register_fake(f"{_NS}::mxfp8_ws_gemm_mm")
+def _(xq, xs, w, s, out, bn, bk, stages, epi, ctas):
+    return None

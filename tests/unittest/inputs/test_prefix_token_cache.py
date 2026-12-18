@@ -314,6 +314,28 @@ def test_a_split_is_moved_to_the_first_token_of_a_multi_token_character() -> Non
     _assert_checkpoints_are_valid(cache, tokenizer)
 
 
+def test_a_diverging_prompt_is_compared_only_with_recent_entries() -> None:
+    """Many prompts that share a preamble and then diverge share one bucket."""
+    tokenizer, cache = _MergeTokenizer(), _cache(max_entries=256)
+    preamble = _PREAMBLE * 8
+    for i in range(3 * prefix_token_cache.DIVERGENT_CANDIDATES):
+        prompt = preamble + f"question {i:03d}: what is in the cabinet? "
+        assert cache.encode(tokenizer, prompt) == tokenizer(prompt)["input_ids"]
+    assert len(cache._buckets) == 1
+    calls = []
+    real = prefix_token_cache._common_prefix_len
+
+    def counting(a: str, b: str) -> int:
+        calls.append(1)
+        return real(a, b)
+
+    prompt = preamble + "question 999: and what else is there? "
+    with patch.object(prefix_token_cache, "_common_prefix_len", counting):
+        assert cache.encode(tokenizer, prompt) == tokenizer(prompt)["input_ids"]
+    assert len(calls) == prefix_token_cache.DIVERGENT_CANDIDATES
+    assert cache.divergent_hits == 3 * prefix_token_cache.DIVERGENT_CANDIDATES
+
+
 def test_short_prompts_are_tokenized_but_not_cached() -> None:
     tokenizer, cache = _MergeTokenizer(), _cache()
     prompt = "the cab"
@@ -585,3 +607,118 @@ def test_qwen2vl_processor_skips_the_cache_for_special_token_tokenizers(
 ) -> None:
     processor = _qwen2vl_processor(monkeypatch, _NoSpecialTokensMergeTokenizer(num_special=1))
     assert processor._prefix_token_cache is None
+
+
+# --- Parallel tail tokenization ----------------------------------------------
+
+
+class _FastTokenizer:
+    """The HF fast-tokenizer call surface over a ``tokenizers.Tokenizer``."""
+
+    is_fast = True
+    split_special_tokens = False
+
+    def __init__(self, backend: Any) -> None:
+        self.backend_tokenizer = backend
+
+    def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
+        enc = self.backend_tokenizer.encode(text, add_special_tokens=False)
+        return {"input_ids": enc.ids, "offset_mapping": enc.offsets}
+
+
+_WORDS = ["alpha", "beta", "the", "fox", "\u4e2d\u6587", "\u3053\u3093", "\u00e9t\u00e9", "12345"]
+_WORDS += ["(paren)", "'quote'", "x.y", "foo_bar", "\n\n", "  ", "\t", "<|end|>"]
+
+
+def _byte_level_bpe(deepseek_split: bool) -> _FastTokenizer:
+    """A small byte-level BPE, pre-tokenized as DeepSeek-V3 or by ByteLevel's own regex."""
+    import random
+
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import Regex, decoders, models, pre_tokenizers, processors, trainers
+
+    backend = tokenizers.Tokenizer(models.BPE())
+    if deepseek_split:
+        backend.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(pattern), behavior="isolated")
+                for pattern in prefix_token_cache._DEEPSEEK_V3_SPLIT_PATTERNS
+            ]
+            + [pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
+        )
+    else:
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    rng = random.Random(0)
+    corpus = [" ".join(rng.choices(_WORDS, k=200)) for _ in range(100)]
+    trainer = trainers.BpeTrainer(
+        vocab_size=1000, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    backend.train_from_iterator(corpus, trainer)
+    return _FastTokenizer(backend)
+
+
+@pytest.mark.parametrize("deepseek_split", [True, False])
+def test_parallel_tails_are_identical_to_full_tokenization(deepseek_split: bool) -> None:
+    """Only a tokenizer whose U+0020 cuts are proven exact encodes tails in pieces."""
+    import random
+
+    tokenizer = _byte_level_bpe(deepseek_split)
+    cache = create_prefix_token_cache(tokenizer)
+    assert cache is not None
+    assert (cache._parallel_backend is not None) == deepseek_split
+    rng = random.Random(1)
+    preamble = " ".join(rng.choices(_WORDS, k=4000))
+    prompts = [preamble + " " + " ".join(rng.choices(_WORDS, k=600)) for _ in range(6)]
+    # A long tail on an extension and a deep divergence.
+    prompts += [prompts[-1] + " ".join(rng.choices(_WORDS, k=900)), preamble[:9000] + "#"]
+    for prompt in prompts:
+        assert cache.encode(tokenizer, prompt) == tokenizer(prompt)["input_ids"]
+    assert cache.hits > 0 and cache.resync_failures == 0 and not cache.disabled
+    assert (cache.parallel_tails > 0) == deepseek_split
+    assert cache.parallel_fallbacks == 0
+    _assert_checkpoints_are_valid(cache, tokenizer)
+    if deepseek_split:
+        text = prompts[0]
+        ids, offsets = prefix_token_cache._encode_pieces(tokenizer.backend_tokenizer, text, 8)
+        enc = tokenizer(text)
+        assert ids == enc["input_ids"]
+        assert list(offsets[0:]) == [tuple(o) for o in enc["offset_mapping"]]
+
+
+# --- DeepSeek-V4.1 text prompts ----------------------------------------------
+
+
+class _DeepseekV41StubTokenizer(_NoSpecialTokensMergeTokenizer):
+    unk_token_id = None
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return 129264
+
+
+@pytest.mark.parametrize("num_special", [0, 1])
+def test_deepseek_v41_processor_text_prompts_use_the_cache(
+    monkeypatch: pytest.MonkeyPatch, num_special: int
+) -> None:
+    from transformers import PretrainedConfig
+
+    from tensorrt_llm._torch.models.deepseek_v41_processor import DeepseekV41InputProcessor
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", str(_MIN_CHARS))
+    config = PretrainedConfig(text_config={"vocab_size": 129280}, image_token_id=129264)
+    processor = DeepseekV41InputProcessor(
+        "unused",
+        config,
+        _DeepseekV41StubTokenizer(num_special=num_special),
+        enable_tokenization_cache=True,
+    )
+    assert type(processor).supports_tokenization_cache
+    cache = processor._prefix_token_cache
+    assert (cache is not None) == (num_special == 0)
+    for prompt in _turns(4):
+        # Default SamplingParams add special tokens, a no-op for this tokenizer.
+        ids, extra = processor.call_with_text_prompt({"prompt": prompt}, SamplingParams())
+        assert ids == _MergeTokenizer()(prompt)["input_ids"]
+        assert not extra
+    assert cache is None or cache.hits > 0

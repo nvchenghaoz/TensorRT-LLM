@@ -18,10 +18,12 @@ which on an index source of 1..`QB_INDEX_MAX_ROWS` (4) rows also projects index-
 index-Q is a `fp8_splitk_linear`; `csa2_lowm_wo_a` + `csa2_lowm_gemm` O-A / O-B), 9..32 the Triton split-K GEMMs
 (`fp8_splitk_*`),
 33..128 one MXFP8 quantization and FlashInfer's MXFP8 runners at fixed tactics (`mxfp8_*`, with the split-K grouped
-O-A), above (and an empty step) the quantize + FlashInfer MXFP8 GEMM pair (`mxfp8_linear`). The index head weights:
-`bf16_small_n_linear`, which picks its kernel by row count. Attention: a generation step reads
-the packed pools in place with the mixed decode (`csa2_mixed_decode`); a context chunk stages its rows for FlashInfer's
-FA2 (`csa2_fa2_context`).
+O-A), above (and an empty step) the quantize + FlashInfer MXFP8 GEMM pair (`mxfp8_linear`; the grouped O-A's inverse
+RoPE, quantization and group split in one launch ahead of its GEMMs, `csa2_prefill_wo_a`). The index head weights:
+`bf16_small_n_linear`, which picks its kernel by row count. Attention: a generation step reads the packed pools in
+place with the mixed decode (`csa2_mixed_decode`); a context tile of at least 65 rows reads them in place with
+FlashInfer's SM120 sparse-MLA prefill (`csa2_fi_sparse_prefill`), a smaller one stages its rows for FlashInfer's FA2
+(`csa2_fa2_context`).
 """
 
 import collections
@@ -57,6 +59,8 @@ from tensorrt_llm._utils import maybe_pin_memory
 
 from ..swa_tables import swa_table_static
 from .ops.attention.csa2_fa2_attention import csa2_fa2_context, csa2_fa2_plan, csa2_fa2_workspace
+from .ops.attention.csa2_fi_sparse_prefill import MIN_ROWS as _FI_PREFILL_MIN_ROWS
+from .ops.attention.csa2_fi_sparse_prefill import csa2_fi_prefill_plan, csa2_fi_sparse_prefill
 from .ops.attention.csa2_indexer_rowpar import csa2_indexer_rowpar, publication_width
 from .ops.attention.csa2_indexer_sm120 import csa2_indexer_decode_plan, csa2_indexer_sm120
 from .ops.attention.csa2_indexer_splitkey import (
@@ -67,6 +71,7 @@ from .ops.attention.csa2_indexer_splitkey import (
 )
 from .ops.attention.csa2_lowm_wo_a import csa2_lowm_wo_a
 from .ops.attention.csa2_mixed_decode import csa2_main_slots, csa2_mixed_decode
+from .ops.attention.csa2_prefill_wo_a import csa2_prefill_wo_a
 from .ops.comm.ipc_comm import ipc_allgather_rows
 from .ops.gemm.bf16_small import bf16_small_n_linear
 from .ops.gemm.csa2_lowm_gemm import (
@@ -465,11 +470,11 @@ def _chunk_visible(ctx: StepCtx, ratio: int) -> torch.Tensor:
     )
 
 
-# The context chunks' FA2 plans (one per step geometry) and the generation steps' indexer plans live on the engine's
-# cache manager (`_SM120_PLANS` names the attribute) with the FA2 workspace the FA2 plans share, released with it as
-# the owners' plans are. A uniform generation step's indexer plans (what the CUDA graphs capture) are kept at the
-# addresses their graphs read, one per step shape; a context chunk's FA2 plans and a mixed-length generation step's
-# indexer plans are among the `_EAGER_PLANS` latest, the least recently used out.
+# The context chunks' FA2 plans and FlashInfer sparse-prefill wrappers (one per step geometry) and the generation
+# steps' indexer plans live on the engine's cache manager (`_SM120_PLANS` names the attribute) with the FA2 workspace
+# the FA2 plans share, released with it as the owners' plans are. A uniform generation step's indexer plans (what the
+# CUDA graphs capture) are kept at the addresses their graphs read, one per step shape; a context chunk's plans and a
+# mixed-length generation step's indexer plans are among the `_EAGER_PLANS` latest, the least recently used out.
 _SM120_PLANS = "_modeling_v2_v41_sm120_plans"
 _EAGER_PLANS = 4
 
@@ -506,6 +511,20 @@ def _fa2_plan(ctx: StepCtx, rows: int, heads: int, width: int, scale: float):
     if plan is None:
         plan = ctx.cache[key] = _kept_plan(
             ctx, key, lambda ws: csa2_fa2_plan(rows, heads, width, scale, ws)
+        )
+    return plan
+
+
+def _fi_prefill_plan(ctx: StepCtx, rows: int, heads: int, main_width: int):
+    """The FlashInfer sparse prefill's wrapper of `rows` queries over 128 window and `main_width` compressed slots,
+    once per step and width (kept as the FA2 plans are)."""
+    key = ("fi", ctx.pos.device.index, rows, heads, main_width)
+    plan = ctx.cache.get(key)
+    if plan is None:
+        plan = ctx.cache[key] = _kept_plan(
+            ctx,
+            key,
+            lambda _: csa2_fi_prefill_plan(rows, heads, _WINDOW_ROWS, main_width, ctx.pos.device),
         )
     return plan
 
@@ -713,6 +732,37 @@ class _Attention(nn.Module):
                     f"layer {self.layer}: the {name} weight scale bytes span [{a}, {b}]; the 1..8-row decode kernels "
                     f"apply UE8M0 bytes exactly only in [{lo}, {hi}] (2^{lo - 127}..2^{hi - 127})"
                 )
+
+    def prefetch_tensors(self) -> list:
+        """What this attention reads at 9..128 rows, in first-use order, for the L2 prefetch (`l2_prefetch_table`):
+        the compressor (side stream) and the index weights, the fused Q-A | KV and Q-B (| index Q-B) with both scale
+        forms (the split-K GEMMs' 32x32 bytes, the runners' swizzled ones), the norms and the sink, then O-A and
+        O-B. Views of a fused weight are covered by it."""
+        t = []
+        if self.ratio and self.is_owner:
+            t += [
+                self.c_wkvg_bf16 if self.ratio == 2 else self.c_wkv,
+                self.c_norm,
+                self.i_wk,
+                self.i_knorm,
+            ]
+        if self.ratio and self.is_index_source:
+            t.append(self.i_wproj)
+        t += [self.w_qkv, self.s32["q_a"], self.s32["kv"], self.sw["qkv"], self.q_norm]
+        if self.w_qb_i is not None:
+            t += [self.w_qb_i, self.s32["q_b"], self.s32["i_q_b"], self.sw["q_b_i"]]
+        else:
+            t += [self.wq_b, self.s32["q_b"], self.sw["q_b"]]
+        t += [
+            self.kv_norm,
+            self.attn_sink,
+            self.wo_a,
+            self.s32["o_a"],
+            self.wo_b,
+            self.s32["o_b"],
+            self.sw["o_b"],
+        ]
+        return [x.data if isinstance(x, nn.Parameter) else x for x in t]
 
     def _index_weights(self, x):
         # the engine's index weights: the bf16 projection, then `(proj * scale)` into fp32 in a second launch (the
@@ -948,9 +998,11 @@ class _Attention(nn.Module):
             latent = fp8_splitk_wo_a(att.view(n, self.gl, -1), self.wo_a, self.s32["o_a"], self.gl)
             lq, ls = mxfp8_act_quant(latent)
             return mxfp8_arm_gemm(lq, ls, self.wo_b, self.sw["o_b"])
-        # the grouped O-A (one MXFP8 GEMM per group of this rank) and O-B, each over its MXFP8-quantized input
-        csa2_rope_inplace(att, pos, rope_q, True)
-        latent = mxfp8_linear(att.view(n, -1), self.o_a_w, self.sw["o_a"])
+        # the inverse RoPE, MXFP8 quantization and group split in one launch, the grouped O-A (one MXFP8 GEMM per
+        # group of this rank), then O-B over its MXFP8-quantized input
+        latent = csa2_prefill_wo_a(
+            att.view(n, -1), pos, rope_q, self.o_a_w, self.sw["o_a"], self.hd, self.rd
+        )
         return mxfp8_linear(latent, self.wo_b, self.sw["o_b"])
 
     def _forward_fused(self, x: torch.Tensor, ctx: StepCtx) -> torch.Tensor:
@@ -1054,6 +1106,22 @@ class _Attention(nn.Module):
             att = csa2_mixed_decode(
                 q, self.attn_sink, swa_pool, _mixed_swa_slots(ctx, self.ratios)[L], main_flat, main_slots,
                 self.scale, merge_trigger_first=next_is_lowm_wo_a,
+            )  # fmt: skip
+        elif n >= _FI_PREFILL_MIN_ROWS:
+            # FlashInfer's SM120 sparse-MLA prefill reads the packed pools in place by int32 slot: the window's, and
+            # the selections mapped through the owner's page table (as the mixed decode takes them)
+            _note(self, ctx, "fi-sparse-prefill", "fused-rows")
+            main_slots = (
+                csa2_main_slots(
+                    ctx.topk, _table(ctx, self.owner, GLOBAL), ctx.rid, _chunk_visible(ctx, self.ratio),
+                    _WINDOW_ROWS // self.ratio, main_flat.shape[0],
+                )
+                if self.ratio
+                else None
+            )  # fmt: skip
+            plan = _fi_prefill_plan(ctx, n, self.hl, main_slots.shape[1] if self.ratio else 0)
+            att = csa2_fi_sparse_prefill(
+                q, self.attn_sink, swa_pool, ctx_reads.to(torch.int32), main_flat, main_slots, self.scale, plan,
             )  # fmt: skip
         else:
             # SM120 (the V1 path's `CSA2FlashInfer`): every query's window rows and its selections mapped through the

@@ -1455,14 +1455,14 @@ private:
 
         // For ONESHOT, TWOSHOT, LOWPRECISION, fallback is allowed.
         auto const message_size = seq_len * hidden_size;
+        auto const message_size_bytes = message_size * tensorrt_llm::common::getDTypeSize(mType);
 
-        // Check if LOWPRECISION is supported.
-        if (isUsingLowPrecision(hidden_size))
+        // Check if LOWPRECISION is supported. Its threshold is on the whole message, not on one row.
+        if (isUsingLowPrecision(message_size_bytes))
         {
             return AllReduceStrategyType::LOWPRECISION;
         }
 
-        auto const message_size_bytes = message_size * tensorrt_llm::common::getDTypeSize(mType);
         auto const max_workspace_size
             = tensorrt_llm::utils::customAllReduceUtils::getMaxRequiredWorkspaceSize(mGroup.size());
 
@@ -1473,8 +1473,8 @@ private:
 
         // This rule based heuristic only chooses between NCCL_SYMMETRIC and MIN_LATENCY strategies.
         // From this point, all fusion patterns are supported by all these strategies: NCCL_SYMMETRIC, ONESHOT, TWOSHOT
-        // and MIN_LATENCY.
-        if (mStrategy != AllReduceStrategyType::AUTO)
+        // and MIN_LATENCY. LOWPRECISION below its size threshold takes the AUTO choice.
+        if (mStrategy != AllReduceStrategyType::AUTO && mStrategy != AllReduceStrategyType::LOWPRECISION)
         {
             // Check TWOSHOT constraint: seq_len >= tp_size
             if (mStrategy == AllReduceStrategyType::TWOSHOT && seq_len < mGroup.size())
@@ -1495,9 +1495,25 @@ private:
     bool ifFallbackToNCCL(size_t seq_len, size_t message_size_bytes, size_t max_workspace_size)
     {
         // If messageSize is greater than maxWorkspaceSize or topology is unsuitable, use NCCL fallback.
-        if (message_size_bytes > max_workspace_size || !mIsP2PSupported || !mIsNVLINKSupported)
+        if (message_size_bytes > max_workspace_size || !mIsP2PSupported)
         {
             return true;
+        }
+        // PCIe-only group with peer access: the custom ONESHOT / TWOSHOT kernels run over PCIe P2P when they are asked
+        // for explicitly (the allreduce autotuner profiles them as tactics against NCCL and keeps the faster one per
+        // token bucket). AUTO's lookup table was tuned on NVLink, so AUTO and the other strategies keep NCCL here.
+        // Measured on 4x RTX PRO 6000 (PCIe Gen5, TP4, bf16 x 5120): one-shot beats NCCL up to ~32 tokens (320 KiB),
+        // two-shot near 64 tokens (49 vs 53 us), and at prefill sizes NCCL wins (2048 tokens: one-shot 1.71 ms,
+        // two-shot 0.90 ms, NCCL 0.78 ms).
+        if (!mIsNVLINKSupported)
+        {
+            // These GPUs may have no cluster launch (SM120/SM121), where one token's 16-byte accesses must fit one
+            // CTA of at most 1024 threads; wider tokens keep NCCL.
+            if (seq_len > 0 && message_size_bytes / seq_len > static_cast<size_t>(1024 * 16))
+            {
+                return true;
+            }
+            return mStrategy != AllReduceStrategyType::ONESHOT && mStrategy != AllReduceStrategyType::TWOSHOT;
         }
 
         return false;
