@@ -23,18 +23,32 @@ slots, compressor, RoPE and `csa2_q_norm`, `hc_post_mapping` / `hc_pre_mapping`,
 the attention projections `mxfp8_linear`, `csa2_lowm_gemm` / `csa2_lowm_qnorm_gemm` / `csa2_lowm_wo_a`, `fp8_splitk_*`,
 `mxfp8_act_quant` / `mxfp8_rmsnorm_quant` / `mxfp8_arm_gemm` by token count (`attention.py`), `bf16_small_n_linear`, the
 sparse attention `csa2_main_slots` + `csa2_mixed_decode` (generation) / `csa2_fa2_context`, `csa2_indexer_sm120`,
-the MoE `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128` and the decode MoE ops of `ops/moe`
-(kernels in `kernels/moe`)) and the shared catalog's (`norm/flashinfer_rmsnorm`, `quantization/mxfp8_quantize`), with
-the engine's `CSA2CacheManager` as the allocator of the cache pools. The target's native kernels (`csrc/`: the decode
-router, the low-M projections and the mixed decode) load with the package (`native_ops`). This file owns the trunk: the
-HC loop, the engram branch (hash, table lookup), weight routing and the registration shell. Not an entry: the engram
-n-gram hash and table lookup, the token embedding, the engine's all-reduce and all-gather, and the inherited
-`DecoderModel` shells (lm_head, logits gather).
+the MoE `dsv4_gate_route`, `cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`, the decode MoE ops of `ops/moe` (kernels
+in `kernels/moe`) and their all-reduce `ops/comm/moe_allreduce`) and the shared catalog's (`norm/flashinfer_rmsnorm`,
+`quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the cache pools. The target's
+native kernels (`csrc/`: the decode router, the low-M projections and the mixed decode) load with the package
+(`native_ops`). This file owns the trunk: the HC loop, the engram branch (hash, table lookup), weight routing and the
+registration shell. Not an entry: the engram n-gram hash and table lookup, the token embedding, the engine's all-reduce
+and all-gather, and the inherited `DecoderModel` shells (lm_head, logits gather).
+
 
 The MoE sub-layer picks its op sequence by the rows it computes, against boundaries fixed in this file (`_Layer._ffn`):
 1..128 rows FlashInfer's SM12x decode chain behind the fused router, whose launch also routes, with the shared
-expert's piece beside it (its decode MLP); above, the CUTLASS W4A8 MoE and the SM120 FP8 block-scale shared expert.
-Every sequence leaves this rank's partial sum for the layer's all-reduce.
+expert's piece beside it (its decode MLP) and, right behind the chain's fused kernel, the all-reduce that overlaps its
+fc2 (`ops/comm/moe_allreduce`, the SM120 MoE kernel team's) with the shared expert's piece as its addend: at 1..128 rows
+the sub-layer hands back the reduced sum. Above 128 rows: the CUTLASS W4A8 MoE and the SM120 FP8 block-scale shared
+expert, a partial sum for the layer's all-reduce.
+
+Decode sizes, by the step's token count against constants (no capture-state choice: an eager step of a size runs the
+ops its CUDA graph runs). Up to 128 rows the attention's partial sums are reduced over this target's peer-memory BF16
+wire (`ops/comm/ipc_comm`: one-shot below 8 rows, two-shot from 8; csrc/ipcComm*, set up collectively at load), the
+MoE's inside the sub-layer (above), each
+deferred Hyper-Connections boundary runs its post update, collapse and RMSNorm in one launch on the model stream
+(`hc_lagged_layer_input` at 1..8 rows with the generic coefficient half beside it, `hc_post_norm` / `hc_pre_norm` with
+`hc_mixes_split` beside it at 9..128; `ops/residual`) and the stream closes in one launch (`hc_post_collapse`), and a
+generation step's indexers select tensor-parallel from the paged index keys (`csa2_indexer_splitkey` at 1..8 rows,
+`csa2_indexer_rowpar` at 9..128, gathered over the same wire). Wider steps take the engine's all-reduce, the generic
+boundary and the dense indexer. Up to the Engram gather's slot the Engram layers project only this rank's WKV columns.
 
 Two execution paths, chosen per step by `ModelingV2Core._select_target`: `DecodeTarget` (generation-only steps of
 at most `_PAGED_MAX_ROWS` rows with equal request lengths: the indexer reads lengths on the device, so the step is
@@ -63,6 +77,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
@@ -148,14 +163,22 @@ from ..limits import checkpoint_dir, sm120_tp4_refused
 from ..loaders import load_head
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
-from .attention import StepCtx, _Attention
-from .ops.gemm.mxfp8_linear import mxfp8_linear, mxfp8_weight_scales
+from .attention import StepCtx, _Attention, tp_index_fits
+from .kernels.linear import mm_arms
+from .ops.comm.ipc_comm import IPC_MAX_ROWS, ipc_allreduce, ipc_workspace
+from .ops.comm.moe_allreduce import MoeAllreduceWorkspace, moe_allreduce
+from .ops.gemm.mxfp8_linear import ARM_MAX_ROWS, mxfp8_linear, mxfp8_weight_scales
 from .ops.moe.cutlass_w4a8_mxfp4_moe import cutlass_w4a8_mxfp4_moe
 from .ops.moe.dsv4_gate_route import dsv4_gate_route
 from .ops.moe.moe_decode import MAX_ROWS as _MOE_DECODE_MAX
-from .ops.moe.moe_decode import dsv4_fused_router_sm12x_moe, shared_decode_fp8_1x128
+from .ops.moe.moe_decode import dsv4_fused_router_sm12x_moe, routed_scratch, shared_decode_fp8_1x128
 from .ops.moe.shared_expert_fp8_1x128 import K_BLOCK as _SHARED_K
 from .ops.moe.shared_expert_fp8_1x128 import packed_row_scales, shared_expert_fp8_1x128
+from .ops.residual.hc_lagged_layer_input import SPLIT_MAX_ROWS, hc_lagged_layer_input
+from .ops.residual.hc_mixes_split import hc_mixes_split, hc_mixes_weight
+from .ops.residual.hc_post_collapse import hc_post_collapse
+from .ops.residual.hc_post_norm import hc_counters, hc_post_norm
+from .ops.residual.hc_pre_norm import hc_pre_norm
 
 _BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
 _HC_POST_MULT = 2.0  # post-mix scale of the Hyper-Connections (`post = 2 * sigmoid(.)`)
@@ -174,6 +197,13 @@ _UNIFORM_ROWS, _UNIFORM_MAX_L = (
 # query rows of an eager generation step on the paged path (the fused indexer has no row cap; a CUDA-graph step takes
 # it at any width)
 _PAGED_MAX_ROWS = 4096
+# Token-count boundaries of the decode-sized paths (constants; the peer-memory workspace is sized for
+# `_DECODE_MAX_ROWS` rows at load). Steps of at most `_SPLIT_MAX_ROWS` rows split a deferred Hyper-Connections boundary
+# into its critical half (K1) and its coefficient half (K2, beside the sub-layer); steps of at most `_DECODE_MAX_ROWS`
+# rows reduce over the peer-memory BF16 wire and run the single-launch boundaries with their mixes beside the sub-layer;
+# wider steps take the engine's all-reduce and the generic boundary.
+_SPLIT_MAX_ROWS = SPLIT_MAX_ROWS  # 8
+_DECODE_MAX_ROWS = IPC_MAX_ROWS  # 128
 
 
 class _Engram(nn.Module):
@@ -199,6 +229,8 @@ class _Engram(nn.Module):
         self.table = None
         self.wkv = None
         self.wkv_q = self.wkv_cols = self.gate_w = None  # see `load`
+        # Rows up to which the in-place path projects this rank's WKV columns and gathers the shards (`set_wkv_shard`)
+        self.wkv_shard_rows = 0
         self.q_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
         self.allreduce = engine_allreduce_create(mapping)
@@ -260,6 +292,20 @@ class _Engram(nn.Module):
         self.q_weight.data.copy_(weights[prefix + "q_weight"])
         self.k_weight.data.copy_(weights[prefix + "k_weight"])
         self.gate_w = (self.q_weight.float() * self.k_weight.float()).contiguous()
+
+    def set_wkv_shard(self, gather) -> None:
+        """At load: the largest step whose in-place WKV projection takes this rank's `out / tp` columns and the
+        peer-memory gather of the shards (the gather's slot holds `rows x out / tp` bf16), instead of the replicated
+        `[25600 -> 6144]` WKV, which is weight-bandwidth bound at decode sizes (the old SM120 stack's in-layer shard).
+        Every column is the same product of the same weight row, so the output is unchanged."""
+        self.wkv_shard_rows = 0
+        if self.wkv_q is not None and gather is not None:
+            rows = gather.max_shard_words * 4 // (self.wkv_cols * 2)
+            if rows > 0 and ll_allgather_takes(gather, rows, self.wkv_cols, torch.bfloat16):
+                self.wkv_shard_rows = rows
+        if self.wkv_q is not None:
+            # the shard's GEMM arm at every decode row count, fixed now (a decode graph captures that arm)
+            mm_arms.prime(*self.wkv_q, ARM_MAX_ROWS)
 
     def _lookup(self, ids: torch.Tensor) -> torch.Tensor:
         """ids [m, cols] bucket-local -> [m, cols, head_dim] bf16, partial:
@@ -338,11 +384,18 @@ class _Engram(nn.Module):
             x.contiguous(), kv, self.q_weight, self.k_weight, self.gate_w, self.eps
         )
 
-    def forward(self, x: torch.Tensor, ids: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, ids: torch.Tensor, all_rank_num_tokens, gather
+    ) -> torch.Tensor:
         """x [n, hc, d]; ids [n, cols] -> x + gate * value. Every rank holds the same tokens (attention TP): the
-        shards' partial lookups are summed over the group."""
+        shards' partial lookups are summed over the group. Up to `wkv_shard_rows` rows (decode sizes the precomputed
+        path's lookup gather does not take) each rank projects its WKV columns and the shards are gathered; wider steps
+        project the replicated WKV."""
         emb = engine_allreduce(self.allreduce, self._lookup(ids))
-        kv = mxfp8_linear(emb.flatten(-2), self.wkv, self.wkv_sw)
+        if x.shape[0] <= self.wkv_shard_rows:
+            kv = engram_ll_allgather(gather, mxfp8_linear(emb.flatten(-2), *self.wkv_q))
+        else:
+            kv = mxfp8_linear(emb.flatten(-2), self.wkv, self.wkv_sw)
         # stock's gate at every step size (`engram_gate` with the cached norm product, the residual added in fp32), as
         # the precomputed path: the family's two-norm Triton gate reduces in another order (bf16 ulps on a few rows)
         return engram_gate_fused(
@@ -411,7 +464,8 @@ class _Moe(nn.Module):
 
     * `forward_decode`, 1..128 rows: the fused router, whose launch also writes the route and q0 of FlashInfer's SM12x
       MXFP8 x MXFP4 decode chain, then the chain's persistent fc1 + fc2 launch (`dsv4_fused_router_sm12x_moe`). A bf16
-      partial.
+      partial, still being written when the call returns: the fused kernel raises a flag per finished column block for
+      the overlapped all-reduce launched right behind it (`moe_allreduce`).
     * `forward`, above 128 rows (prefill): the bf16 router GEMM (`dsv4_router_logits`), sqrtsoftplus routing
       (`dsv4_gate_route`), the rows' MXFP8 quantization (`mxfp8_quantize`) and the CUTLASS W4A8 MXFP4 x MXFP8 fused MoE
       (`cutlass_w4a8_mxfp4_moe`), in chunks of at most `_MOE_MAX_T` rows.
@@ -486,6 +540,8 @@ class _HcState:
     (`post` is set) has not applied the last FFN's post update yet: `x_prev` is that FFN's output, a
     tensor-parallel partial sum (a `MoeUnfinalized` when the next boundary also does the top-k combine) until
     `reduced_x_prev` all-reduces it with `allreduce`, and the next boundary's post mapping folds the update in.
+    `ready` (decode sizes under a multi-stream forward): the coefficient stream's work that produced `pre_mix` / `post`
+    / `comb` (and at 1..8 rows `residual`); `wait` joins it before any of them is read on this stream.
     """
 
     residual: torch.Tensor  # [n, hc, d] bf16
@@ -494,6 +550,12 @@ class _HcState:
     comb: Optional[torch.Tensor] = None  # [n, hc, hc] fp32
     x_prev: Optional[torch.Tensor] = None  # [n, d] bf16 or MoeUnfinalized
     allreduce: Optional[Callable] = None  # set while x_prev is still a partial sum
+    ready: Optional[torch.cuda.Event] = None
+
+    def wait(self) -> None:
+        if self.ready is not None:
+            torch.cuda.current_stream().wait_event(self.ready)
+            self.ready = None
 
     @property
     def deferred(self) -> bool:
@@ -548,12 +610,27 @@ class _Layer(nn.Module):
         self.allreduce = engine_allreduce_create(
             self.mapping, model_config.allreduce_strategy, torch.bfloat16
         )
+        # The decode boundaries' coefficient half runs on this stream beside the sub-layer (`_coefficients`).
+        self._coeff_stream = (aux_stream_dict or {}).get(AuxStreamType.MhcCoefficients)
+        self._hc_events = {w: (torch.cuda.Event(), torch.cuda.Event()) for w in ("attn", "ffn")}
+        # Set at load (`ModelingV2Core.post_load`): the group's peer-memory workspace, the PDL switch, the split-row
+        # boundary's arrival counters (one buffer of the model stream) and each boundary's split mixer weight.
+        self.ipc = self.hc_counters = self.moe_ar = None
+        self.pdl = False
+        self.hc_fn_split = {}
 
     def post_load(self) -> None:
         self.shared.post_load()
         self.attn.post_load()
+        self.hc_fn_split = {
+            w: hc_mixes_weight(getattr(self, f"hc_{w}_fn")) for w in ("attn", "ffn")
+        }
 
     def _reduce(self, x: torch.Tensor):
+        """The tensor-parallel sum of a sub-layer's bf16 partial: up to `_DECODE_MAX_ROWS` rows over the peer-memory
+        BF16 wire (one-shot below 8 rows, two-shot from 8), wider steps by the engine's all-reduce."""
+        if x.shape[0] <= _DECODE_MAX_ROWS:
+            return ipc_allreduce(self.ipc, x, self.pdl)
         return engine_allreduce(self.allreduce, x)
 
     def _shared_overlapped(self, shared, x: torch.Tensor):
@@ -579,43 +656,115 @@ class _Layer(nn.Module):
             torch.cuda.current_stream().wait_event(done)
 
     def _ffn(self, x: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
-        """This rank's partial sum of the routed and shared experts (both are split over the tensor-parallel group),
-        reduced by the next boundary. The op sequence follows the rows against the load-time boundary 128."""
+        """The routed and shared experts (both split over the tensor-parallel group): at 1..`_MOE_DECODE_MAX` rows
+        their sum, reduced here (`moe_allreduce` right behind the fused experts kernel, the shared expert's piece its
+        addend); above, this rank's partial sum, reduced by the next boundary. The op sequence follows the rows against
+        the load-time boundary 128."""
         x = x.contiguous()
         n = x.shape[0]
         if n <= _MOE_DECODE_MAX:
             shared, done = self._shared_overlapped(self.shared.forward_decode, x)
             routed = self.moe.forward_decode(x)
             self._join(done)
-            return torch.add(routed, shared)
+            # The fused kernel is still writing `routed`: the all-reduce, its programmatic dependent, waits per column
+            # block for the kernel's flags.
+            sync = routed_scratch(x.device)["sync"]
+            return moe_allreduce(self.moe_ar, routed, shared, sync)
         shared, done = self._shared_overlapped(self.shared, x)
         routed = self.moe(x)
         self._join(done)
         return torch.add(routed, shared)
 
-    def _boundary(self, which, x_prev, residual, post_prev, comb_prev, pre_mix):
+    def _fork(self, which: str, inputs: tuple) -> Optional[torch.cuda.Stream]:
+        """The coefficient stream, forked from this stream here, with `inputs` kept for it; None (the coefficient half
+        runs inline) outside a multi-stream forward."""
+        # MV2-EXCEPTION(target): graph-captured vs eager is this step's input (`do_multi_stream`): the engine's
+        # multi-stream (CUDA-graph) steps compute a boundary's coefficient half beside the sub-layer, eager steps
+        # inline; the ops are the same.
+        side = self._coeff_stream
+        if side is None or not do_multi_stream():
+            return None
+        fork = self._hc_events[which][0]
+        fork.record()
+        side.wait_event(fork)
+        for t in inputs:
+            t.record_stream(side)
+        return side
+
+    def _joined(self, which: str, side, outputs: tuple) -> Optional[torch.cuda.Event]:
+        """After the coefficient half was issued on `side`: the event its `outputs` are ready at (None inline)."""
+        if side is None:
+            return None
+        done = self._hc_events[which][1]
+        done.record(side)
+        for t in outputs:
+            t.record_stream(torch.cuda.current_stream())
+        return done
+
+    def _boundary(
+        self, which, x_prev, residual, post_prev, comb_prev, pre_mix, trigger_first=False
+    ):
         """One lagged boundary of the attention (`which = "attn"`) or FFN sub-layer: the previous sub-layer's post
         update (the post mapping, when `x_prev` is given), then this boundary's mixes and the collapsed, normalized
-        input (the pre-mapping). -> (residual with the update applied, own pre, own post, own comb, normalized input).
+        input (the pre-mapping). -> (residual with the update applied, own pre, own post, own comb, normalized input,
+        ready): `h` is ready at once; `ready` (None, or an event) must be waited on before the residual and the mixes
+        are read on this stream. The op sequence by token count:
+
+        - a post update of at most `_SPLIT_MAX_ROWS` rows: K1 (post update, collapse with the previous `pre` and
+          RMSNorm, `hc_lagged_layer_input`) here, K2 (the post mapping and the pre-mapping, its own `h` dropped) on
+          the coefficient stream;
+        - at most `_DECODE_MAX_ROWS` rows (a resolved stream from `_SPLIT_MAX_ROWS + 1` rows): the post update,
+          collapse and RMSNorm in one launch (`hc_post_norm`; `hc_pre_norm` without an update), the mixes
+          (`hc_mixes_split`) on the coefficient stream;
+        - otherwise: the post mapping and the pre-mapping.
         """
         norm = self.attn_norm if which == "attn" else self.ffn_norm
         fn = getattr(self, f"hc_{which}_fn")
         scale, base = getattr(self, f"hc_{which}_scale"), getattr(self, f"hc_{which}_base")
         args = (self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT)
+        n = residual.shape[0]
+        if x_prev is not None and n <= _SPLIT_MAX_ROWS:
+            side = self._fork(which, (x_prev, residual, post_prev, comb_prev, pre_mix))
+            h = hc_lagged_layer_input(
+                x_prev, residual, post_prev, comb_prev, pre_mix, norm, self.norm_eps, self.pdl, trigger_first
+            )  # fmt: skip
+            with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+                residual = hc_post_mapping(x_prev, residual, post_prev, comb_prev)
+                pre, post, comb, _ = hc_pre_mapping(residual, pre_mix, fn, scale, base, norm, *args)
+            ready = self._joined(which, side, (residual, pre, post, comb))
+            return residual, pre, post, comb, h, ready
+        if n <= _DECODE_MAX_ROWS and (x_prev is not None or n > _SPLIT_MAX_ROWS):
+            if x_prev is not None:
+                residual, h = hc_post_norm(
+                    x_prev, residual, post_prev, comb_prev, pre_mix, norm, self.norm_eps, self.hc_counters, self.pdl
+                )  # fmt: skip
+            else:
+                h = hc_pre_norm(residual, pre_mix, norm, self.norm_eps)
+            side = self._fork(which, (residual,))
+            with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+                pre, post, comb = hc_mixes_split(
+                    residual, self.hc_fn_split[which], scale, base, self.norm_eps, self.sinkhorn, self.hc_eps,
+                    _HC_POST_MULT, self.pdl,
+                )  # fmt: skip
+            ready = self._joined(which, side, (pre, post, comb))
+            return residual, pre, post, comb, h, ready
         if x_prev is not None:
             residual = hc_post_mapping(x_prev, residual, post_prev, comb_prev)
         pre, post, comb, h = hc_pre_mapping(residual, pre_mix, fn, scale, base, norm, *args)
-        return residual, pre, post, comb, h
+        return residual, pre, post, comb, h, None
 
     def publish_global(self, residual: torch.Tensor, pre_mix: torch.Tensor, ctx) -> None:
         """Bounded-replay boundary (the last unpooled KV owner, stock's `prepare_ced_global_kv`): publish the compressed
         KV and index-key rows of every row of the step from the resolved stream, normalized by the layer's own attention
         boundary, before the rows are narrowed to the final window."""
-        h = self._boundary("attn", None, residual, None, None, pre_mix)[4]
+        *_, h, ready = self._boundary("attn", None, residual, None, None, pre_mix)
+        if ready is not None:  # (its mixes are not read; join them all the same)
+            torch.cuda.current_stream().wait_event(ready)
         self.attn.publish_global(h, ctx)
 
     def forward(self, st: _HcState, ctx, attn_metadata, engram: "_EngramStep") -> _HcState:
         """`st` -> the state after this layer (deferred: the next boundary takes the FFN's post update)."""
+        st.wait()  # the previous boundary's coefficient half (its residual too at 1..8 rows)
         residual, pre_mix = st.residual, st.pre_mix
         deferred = st.deferred
         if self.engram is not None:
@@ -634,18 +783,26 @@ class _Layer(nn.Module):
                     residual,
                     engram.ids[:, self.engram.hash_index],
                     attn_metadata.all_rank_num_tokens,
+                    engram.gather,
                 )
         x_prev = st.reduced_x_prev() if deferred else None
-        residual, a_pre, a_post, a_comb, h = self._boundary(
-            "attn", x_prev, residual, st.post, st.comb, pre_mix
+        # the attention's input GEMM may launch ahead of K1's wait (PDL trigger first)
+        residual, a_pre, a_post, a_comb, h, a_ready = self._boundary(
+            "attn", x_prev, residual, st.post, st.comb, pre_mix, trigger_first=True
         )
         x_attn = self._reduce(self.attn(h, ctx))  # the heads' partial sums, summed over the group
-        residual, f_pre, f_post, f_comb, h = self._boundary(
+        if (
+            a_ready is not None
+        ):  # the attention boundary's coefficient half, computed beside the attention
+            torch.cuda.current_stream().wait_event(a_ready)
+        residual, f_pre, f_post, f_comb, h, f_ready = self._boundary(
             "ffn", x_attn, residual, a_post, a_comb, a_pre
         )
         x = self._ffn(h, attn_metadata.all_rank_num_tokens)
-        # Leave the partial sum and the post update to the next boundary (or the stream close).
-        return _HcState(residual, f_pre, f_post, f_comb, x, self._reduce)
+        # Leave the post update (and above `_MOE_DECODE_MAX` rows the partial sum's all-reduce) to the next boundary (or
+        # the stream close); the FFN boundary's coefficient half joins there.
+        reduce = None if x.shape[0] <= _MOE_DECODE_MAX else self._reduce
+        return _HcState(residual, f_pre, f_post, f_comb, x, reduce, f_ready)
 
 
 def _step_positions(attn_metadata, position_ids, n: int) -> torch.Tensor:
@@ -725,7 +882,7 @@ class ModelingV2Core(DecoderModel):
         self._step_inputs = (
             torch.cuda.Event()
         )  # the step's inputs (ids, positions) are ready: the Engram stream forks here
-        self.ll_gather = None  # see `post_load`
+        self.ll_gather = self.ipc = self.moe_ar = None  # see `post_load`
         # A captured decode step's mark (`mark_prologue_start`, as the built-in DeepseekV41Model): the n-gram hash with
         # the Engram lookups, and the embedding with the stacked residual on `_prologue_stream`, wait only for it --
         # beside the engine's remaining input corrections. The model stream joins the prologue stream before layer 0:
@@ -759,22 +916,37 @@ class ModelingV2Core(DecoderModel):
         _weights.load(self, weights)
 
     def post_load(self) -> None:
-        # The peer-memory all-gather of the Engram shards at decode sizes; collective over the group.
+        # The peer-memory all-gather of the Engram shards at decode sizes, and the peer-memory workspace of the
+        # decode-sized all-reduces and the TP indexers' gathers (`_DECODE_MAX_ROWS` rows); both collective over the
+        # group, before any warm-up or capture.
         self.ll_gather = ll_allgather_workspace(self.mapping)
-        if self.ll_gather is None:
+        self.ipc = ipc_workspace(
+            self.mapping, hidden=self.cfg.hidden_size, max_rows=_DECODE_MAX_ROWS
+        )
+        if self.ll_gather is None or self.ipc is None:
             # MV2-EXCEPTION(routing): whether the TP group has peer memory (CUDA IPC between the GPUs of the node) is
-            # known only when the group sets its buffers up collectively, here at load; routing runs without the GPUs
-            # and cannot decline it. Without the workspace every step takes the Engram path of wide steps (lookup and
-            # projection at the layer, the engine all-reduce), which is correct but slower at decode sizes; Modeling V1
-            # does not run DeepSeek-V4.1 on sm120, so there is no faster fallback to decline to.
-            logger.warning(
-                "modeling_v2 deepseek_v41 sm120: no peer memory in the tensor-parallel group (CUDA IPC unavailable); "
-                "the Engram layers run without the peer-memory all-gather, slower at decode sizes"
+            # known only when the group sets its buffers up collectively, here at load (routing runs without the GPUs
+            # and does not probe them), so it is declined at load: the decode all-reduces and the Engram gathers run on
+            # CUDA IPC peer memory, and Modeling V1 does not run DeepSeek-V4.1 on sm120
+            raise NoTarget(
+                "the deepseek_v41 sm120 target does not implement: a tensor-parallel group without peer memory (the "
+                "Engram gathers and the decode all-reduces run on CUDA IPC peer memory)"
             )
+        # The MoE all-reduce's buffers (CUDA IPC, collective over the group).
+        self.moe_ar = MoeAllreduceWorkspace(self.mapping, self.cfg.hidden_size)
+        # The engine's PDL switch, read once: the decode boundaries and the peer-memory collectives launch with it.
+        pdl = get_env_enable_pdl()
+        counters = hc_counters(
+            _DECODE_MAX_ROWS, torch.device("cuda")
+        )  # the model stream's split-row boundaries
         for layer in self.layers:
+            layer.ipc, layer.pdl, layer.hc_counters = self.ipc, pdl, counters
+            layer.moe_ar = self.moe_ar
+            layer.attn.ipc = self.ipc
             layer.post_load()
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
+                layer.engram.set_wkv_shard(self.ll_gather)
         logger.info(
             "modeling_v2 deepseek_v41 engram config: "
             + ", ".join(
@@ -1116,11 +1288,16 @@ class ModelingV2Core(DecoderModel):
         return out.new_zeros(n, out.shape[-1]).index_copy_(0, rows, out)
 
     def _close(self, st: _HcState) -> torch.Tensor:
-        """The stream's collapse and the final norm."""
+        """The stream's collapse and the final norm: up to `_DECODE_MAX_ROWS` rows the last post update and the
+        collapse in one launch (`hc_post_collapse`), otherwise the post mapping then the collapse."""
+        st.wait()
         x = st.residual
-        if st.deferred:
-            x = hc_post_mapping(st.reduced_x_prev(), x, st.post, st.comb)
-        h = hc_pre(x, st.pre_mix)
+        if st.deferred and x.shape[0] <= _DECODE_MAX_ROWS:
+            h = hc_post_collapse(st.reduced_x_prev(), x, st.post, st.comb, st.pre_mix)
+        else:
+            if st.deferred:
+                x = hc_post_mapping(st.reduced_x_prev(), x, st.post, st.comb)
+            h = hc_pre(x, st.pre_mix)
         return flashinfer_rmsnorm(h, self.norm, self.norm_eps)
 
     def _enter_decoder(self, layer, st: _HcState, ctx: StepCtx, plan, attn_metadata):
@@ -1132,6 +1309,7 @@ class ModelingV2Core(DecoderModel):
             attn_metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
         if not plan.updates_local_metadata:
             return st, ctx, None
+        st.wait()
         x = st.residual
         if st.deferred:
             x = hc_post_mapping(st.reduced_x_prev(), x, st.post, st.comb)
@@ -1304,12 +1482,20 @@ class ModelingV2Core(DecoderModel):
                 for v in self._recovery
             )
         swa = engine_swa_tables(attn_metadata, self.cfg.num_hidden_layers)
+        kvm = attn_metadata.kv_cache_manager
+        # Generation steps of at most `_DECODE_MAX_ROWS` rows select their index keys tensor-parallel (split-key or
+        # row-parallel) where every indexer layer's width splits (host integers of the configuration only).
+        tp_index = (
+            paged
+            and step.n <= _DECODE_MAX_ROWS
+            and tp_index_fits(self.cfg, kvm.max_seq_len, self.mapping.tp_size)
+        )
         return StepCtx(
             pos=step.positions, rid=step.tok_req, cs=step.cs, ce=step.ce, segs=segs,
-            kvm=KvPools(attn_metadata.kv_cache_manager, swa), rope=self.rope,
+            kvm=KvPools(kvm, swa), rope=self.rope,
             nreq=step.nreq, paged=paged, uniform=step.uniform,
             rows=None if step.uniform or not paged else tuple(b - a for a, b in step.bounds),
-            floor=floor, hist_end=hist_end, hist_rows=hist_rows,
+            floor=floor, hist_end=hist_end, hist_rows=hist_rows, tp_index=tp_index,
         )  # fmt: skip
 
 

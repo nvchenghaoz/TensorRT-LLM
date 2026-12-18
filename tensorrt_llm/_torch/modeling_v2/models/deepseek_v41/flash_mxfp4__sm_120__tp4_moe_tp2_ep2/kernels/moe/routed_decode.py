@@ -902,6 +902,11 @@ def make_args(
 #     read only rows of its own expert, which no other CTA writes during the copy. Rows past the
 #     expert's last row (q1: whatever the buffer held, sf1: zero-filled) reach only accumulator rows
 #     that the scatter skips (`store_wg_scatter_valid`).
+#   * Overlap with the MoE all-reduce (the SM120 MoE kernel team's MOSCA kit): the grid leaves
+#     GRID_RESERVE SMs free and triggers its PDL dependents once its CTAs are resident, fc2 runs
+#     its tiles column block by column block (n-major), and the last tile of each 128-column block
+#     raises that block's flag, so the all-reduce launched right behind the kernel
+#     (kernels/comm/moe_allreduce.py) sends each finished block while fc2 still runs.
 
 
 PHASE2_BIT = 24
@@ -919,7 +924,15 @@ MAX_GROUPS = 1024
 KCOLS_MAX = 32
 READ_BASE = 1
 KDONE_BASE = READ_BASE + MAX_GROUPS
-SYNC_WORDS = KDONE_BASE + MAX_GROUPS * KCOLS_MAX
+# Column-block completion for the overlapped all-reduce (``kernels/comm/moe_allreduce``): [NB_CNT + nb] counts the fc2
+# tiles finished in 128-column block nb of y (self-resetting); [NB_FLG + nb] is raised (+1) once the block is complete
+# and cleared by the all-reduce that consumes it.
+NB_CNT = KDONE_BASE + MAX_GROUPS * KCOLS_MAX
+NB_FLG = NB_CNT + 64
+NB_MAX = 64  # column blocks the flag rows hold (hidden <= 8192)
+SYNC_WORDS = NB_FLG + NB_MAX
+#: SMs the fused kernel leaves free for the overlapped all-reduce, which starts on them while fc2 still runs.
+GRID_RESERVE = 8
 #: KACQ (per-SF-cycle fc2 acquire): fc1 releases per (expert, column tile); fc2's q1 loader
 #: waits per SF cycle only for the column tiles that cycle reads (its SFA pack spans several),
 #: and in no-prefetch launches the weight loader waits only for cycle 0.
@@ -1819,6 +1832,9 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
 
             if warp_idx == c1.sched_warp:
                 prod = FusedSchedProducer.create(c1.sched_stages)
+                # The overlapped all-reduce is a programmatic dependent of this grid: it may start (on the
+                # GRID_RESERVE SMs holding no CTA) as soon as every CTA is resident; it polls the column-block flags.
+                cute.arch.griddepcontrol_launch_dependents()
                 # First claim before the tile counts: its round trip overlaps the wait and their loads.
                 old = i32(0)
                 if lane == i32(0):
@@ -1885,15 +1901,20 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                             FusedWorkTile(n_tile, m_tile, e, m_off, m_bnd, valid, u),
                         )
                     else:
+                        # n-major fc2 order (column block by column block, so blocks complete early for the
+                        # all-reduce): unit w -> (m-tile w % A, n-block w // A), A = m-tiles in all groups
+                        a_cnt = T2 // i32(nnb2)
+                        w2u = u - U1
+                        idx2 = (w2u % a_cnt) * i32(nnb2) + w2u // a_cnt
                         sch2 = moe_scheduler.MoeTileScheduler.create(
-                            pm2, num_groups, nnb2, 1, u - U1, offsets
+                            pm2, num_groups, nnb2, 1, idx2, offsets
                         )
                         has2, e2, m_tile2, n_tile2, m_off2, m_bnd2 = sch2.get_next_block(offsets)
                         prod.publish(
                             sWork,
                             sfull,
                             sempty,
-                            FusedWorkTile(m_tile2, n_tile2, e2, m_off2, m_bnd2, fc2_flags, u),
+                            FusedWorkTile(m_tile2, n_tile2, e2, m_off2, m_bnd2, fc2_flags, a_cnt),
                         )
                     # Claim the next unit only once this one's mainloop is done: a CTA busy
                     # with fc1 must not hoard fc2 tiles that idle CTAs could start (and
@@ -1906,12 +1927,24 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                     v = cute.arch.shuffle_sync(old, i32(0))
                     u = v + claim_off
                     did_claim = i32(1)
+                if cutlass.const_expr(c1.enable_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
                 # Every claiming CTA ends with exactly one failing claim, so the claim values
                 # run 0..last_v: whoever draws last_v is the last claimer of this launch.
                 if did_claim != i32(0):
                     if v == last_v:
                         if lane == i32(0):
                             st_i32(sync_base, i32(0))
+                        # no fc2 tile on this rank (no routed local expert): no tile will raise the
+                        # column-block flags, so the last claimer raises them all
+                        if T2 == i32(0):
+                            atom_add_release_i32(
+                                sync_base + Int64(NB_FLG + lane) * Int64(4), i32(1)
+                            )
+                            if lane + i32(32) < i32(nnb2):
+                                atom_add_release_i32(
+                                    sync_base + Int64(NB_FLG + 32 + lane) * Int64(4), i32(1)
+                                )
                 prod.publish_sentinel(sWork, sfull, sempty)
 
             if warp_idx == c1.load_warp_0:
@@ -2221,6 +2254,17 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                     c2.mma_threads,
                     tidx,
                 )
+                # column block n_block of y gets one more finished tile; the last one raises its flag
+                cute.arch.barrier(barrier_id=c2.epi_bar_id, number_of_threads=c2.mma_threads)
+                if tidx == i32(0):
+                    nb_old = atom_add_release_i32(
+                        sync_base + Int64(NB_CNT + tile.n_block) * Int64(4), i32(1)
+                    )
+                    if nb_old == tile.unit - i32(1):
+                        st_i32(sync_base + Int64(NB_CNT + tile.n_block) * Int64(4), i32(0))
+                        atom_add_release_i32(
+                            sync_base + Int64(NB_FLG + tile.n_block) * Int64(4), i32(1)
+                        )
                 tile = cons.get_next_tile(sWork, sfull, sempty)
 
         # No exit protocol: the last claimer resets the claim counter, and the last fc2 loader
@@ -2259,11 +2303,14 @@ def cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4(
     split_scratch: torch.Tensor,
     split_counters: torch.Tensor,
 ):
-    """fc1 (+ SwiGLU + MXFP8 q1) and fc2 (+ routing-weight scatter) in one PDL launch (decode shapes: <= 32 rows
-    per expert). ``out_sf`` and ``out`` must start zeroed (the route kernel zero-fills them); ``out_q`` /
-    ``out_sf`` hold each expert's rows followed by Q1_GAP free rows (``out_buffers``). w1_scale /
-    w2_scale: TensorRT-LLM's stored 128x4-swizzled UE8M0 weight scales, read in place. ``sync`` / ``split_*``: the
-    load-time workspaces (``make_sync_workspace``, ``make_workspace``), zero between launches."""
+    """fc1 (+ SwiGLU + MXFP8 q1) and fc2 (+ routing-weight scatter) in one PDL launch (decode shapes: <= 32 rows per
+    expert). ``out_sf`` and ``out`` must start zeroed (the route kernel zero-fills them); ``out_q`` / ``out_sf`` hold
+    each expert's rows followed by Q1_GAP free rows (``out_buffers``). The kernel leaves ``GRID_RESERVE`` SMs free, triggers its
+    dependents once its CTAs are resident and raises the column-block flags ``sync[NB_FLG : NB_FLG + H / 128]`` (+1
+    each) as fc2 completes y block by block, for the overlapped all-reduce launched right behind it
+    (``kernels/comm/moe_allreduce``), which clears them. w1_scale / w2_scale: TensorRT-LLM's stored 128x4-swizzled
+    UE8M0 weight scales, read in place. ``sync`` / ``split_*``: the load-time workspaces (``make_sync_workspace``,
+    ``make_workspace``), zero between launches except the column-block flags."""
     swiglu_limit = fc1h._normalize_swiglu_limit(ActivationType.Swiglu, swiglu_limit)
     m, n1, k1 = int(a_q.shape[0]), int(w1.shape[1]) // 2, int(w1.shape[2]) * 2
     n2, k2 = int(w2.shape[1]), int(w2.shape[2]) * 2
@@ -2315,6 +2362,8 @@ def cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4(
         op2.cfg.epi,
         op2.cfg.TILE,
     )
+    grid_x -= GRID_RESERVE
+    assert sync.numel() >= SYNC_WORDS and ceil_div(n2, 128) <= NB_MAX
     sync_t = from_dlpack(sync, assumed_align=16).mark_layout_dynamic()
     args = (*args1[:9], *args2[:7], sync_t, args1[9])
     assert ceil_div(n1, 128) <= KCOLS_MAX, "KACQ: more fc1 column tiles than KCOLS_MAX"

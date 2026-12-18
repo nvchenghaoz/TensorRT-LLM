@@ -44,6 +44,9 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
     # before the target import, which loads the sm_120 native library
     pytest.skip("the sm_120 target's native router and MoE decode kernels", allow_module_level=True)
 
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.kernels.moe.routed_decode import (  # noqa: E402,E501
+    NB_FLG,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe import (  # noqa: E402,E501
     moe_decode,
 )
@@ -147,6 +150,9 @@ def test_dsv4_fused_router_sm12x_moe_cells(cell, certifying):  # noqa: F811
     torch.cuda.synchronize()
     ws = routed_scratch(x.device)
     assert not bool(ws["router_counter"].any()), "the kernel resets its arrival words"
+    flags = ws["sync"][NB_FLG : NB_FLG + s["hidden"] // 128]
+    assert bool((flags == 1).all()), "every column-block flag raised once (the all-reduce's signal)"
+    flags.zero_()  # the all-reduce's part
     assert not bool(ws["sync"].any()) and not bool(ws["split_counters"].any()), (
         "control words left set"
     )
